@@ -413,10 +413,21 @@ void LauncherDialog::OpenPicker(bool folder) {
   auto* sdl_window = dynamic_cast<WindowSDL*>(window_);
   // SDL owns a copy of nothing: the userdata must outlive the dialog, hence a heap shared_ptr.
   auto* holder = new std::shared_ptr<PickerState>(picker_);
+  // Start in the game's folder, or the nearest one that exists: SDL's Windows dialog fails on a
+  // folder that doesn't exist (then falls back to the old-style dialog; issue #6).
   std::string start;
   if (!game_path_.empty()) {
-    start = (std::filesystem::is_directory(game_path_) ? game_path_ : game_path_.parent_path())
-                .string();
+    std::error_code ec;
+    std::filesystem::path folder =
+        std::filesystem::is_directory(game_path_, ec) ? game_path_ : game_path_.parent_path();
+    while (!folder.empty() && !std::filesystem::is_directory(folder, ec)) {
+      const std::filesystem::path up = folder.parent_path();
+      folder = up == folder ? std::filesystem::path() : up;
+    }
+    if (folder.is_absolute()) {
+      const auto u8 = folder.u8string();
+      start.assign(u8.begin(), u8.end());
+    }
   }
   // Called once with the choice (or none, or an error), on whichever thread SDL uses.
   const SDL_DialogFileCallback done =
@@ -429,11 +440,19 @@ void LauncherDialog::OpenPicker(bool folder) {
             state.error = SDL_GetError();
           } else if (files[0]) {
             state.result = std::filesystem::u8path(files[0]);
+            state.error.clear();
           }
           state.open = false;
           state.done = true;
         }
-        delete state_holder;
+        // On Windows SDL calls this a second time after a failure: when the modern dialog can't
+        // open it reports "no file" (files == NULL), then shows the old-style dialog and reports
+        // again. Freeing the holder on the first call crashed on the second (issue #6), so it is
+        // freed only on an answer (a choice or a cancel, files != NULL); after a failure it stays
+        // (a few bytes, once per failed dialog).
+        if (files) {
+          delete state_holder;
+        }
       };
   SDL_Window* parent = sdl_window ? sdl_window->sdl_window() : nullptr;
   const char* start_at = start.empty() ? nullptr : start.c_str();
@@ -734,6 +753,15 @@ std::vector<LauncherDialog::Choice> LauncherDialog::RefreshChoices() const {
 }
 
 void LauncherDialog::OnDraw(ImGuiIO& io) {
+  // This menu sizes everything, text included, from the window's height (laid out for 1080p,
+  // scaled with the screen). The drawer's FontScaleDpi (the OS display scale, for dialogs authored
+  // in logical units) would enlarge the text a second time: at 4K and 175% Windows scaling it no
+  // longer fit its rows and buttons (issue #7). Off while this menu draws.
+  struct FontDpiOff {
+    float saved = ImGui::GetStyle().FontScaleDpi;
+    FontDpiOff() { ImGui::GetStyle().FontScaleDpi = 1.0f; }
+    ~FontDpiOff() { ImGui::GetStyle().FontScaleDpi = saved; }
+  } font_dpi_off;
   if (first_frame_) {
     saved_config_flags_ = io.ConfigFlags;
     saved_backend_flags_ = io.BackendFlags;

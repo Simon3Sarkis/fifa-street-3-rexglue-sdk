@@ -20,6 +20,7 @@
 
 #include <rex/assert.h>
 #include <rex/chrono/clock.h>
+#include <rex/cvar.h>
 #include <rex/logging.h>
 #include <rex/ui/fonts_inter.h>
 #include <rex/ui/imgui_dialog.h>
@@ -31,6 +32,12 @@
 #include <imgui.h>
 #include <misc/freetype/imgui_freetype.h>
 
+
+REXCVAR_DEFINE_DOUBLE(ui_test_dpi_scale, 0.0, "UI",
+                      "Testing: use this as the OS display scale for the UI (e.g. 1.75 = Windows 175%); 0 = "
+                      "the real one")
+    .range(0.0, 4.0)
+    .debug_only();
 namespace rex {
 namespace ui {
 
@@ -645,7 +652,9 @@ void ImGuiDrawer::Draw(UIDrawContext& ui_draw_context) {
   // ImDrawList::AddText sizes (the settings overlay) are unaffected by it.
   // Per-frame because the window can move between monitors with different
   // scales.
-  ImGui::GetStyle().FontScaleDpi = float(window_->GetDpi()) / float(window_->GetMediumDpi());
+  ImGui::GetStyle().FontScaleDpi = REXCVAR_GET(ui_test_dpi_scale) > 0.0
+                                      ? float(REXCVAR_GET(ui_test_dpi_scale))
+                                      : float(window_->GetDpi()) / float(window_->GetMediumDpi());
 
   uint64_t current_frame_time_ticks = rex::chrono::Clock::QueryHostTickCount();
   io.DeltaTime =
