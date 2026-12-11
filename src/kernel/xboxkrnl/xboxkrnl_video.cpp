@@ -483,8 +483,10 @@ void VdSwap_entry(mapped_void buffer_ptr,      // ptr into primary ringbuffer
   assert_true(frontbuffer_physical_address != UINT32_MAX);
   if (frontbuffer_physical_address == UINT32_MAX) {
     // Xenia-specific safety check.
-    REXKRNL_ERROR("VdSwap: Invalid front buffer virtual address 0x{:08X}",
-                  frontbuffer_virtual_address);
+    REXKRNL_ERROR("VdSwap: Invalid front buffer virtual address 0x{:08X} (texture header at "
+                  "0x{:08X}, front buffer pointer at 0x{:08X}, {}x{})",
+                  frontbuffer_virtual_address, fetch_ptr.guest_address(),
+                  frontbuffer_ptr.guest_address(), uint32_t(*width), uint32_t(*height));
     return;
   }
   gpu_fetch.base_address = frontbuffer_physical_address >> 12;

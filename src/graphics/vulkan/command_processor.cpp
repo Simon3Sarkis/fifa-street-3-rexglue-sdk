@@ -2773,6 +2773,13 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontb
     if (!max_consecutive_skips ||
         async_placeholder_consecutive_frame_skips_ < max_consecutive_skips) {
       ++async_placeholder_consecutive_frame_skips_;
+      // Each held-back frame shows as a repeated frame on screen: log them (first-use stutter).
+      static uint32_t skipped_incomplete_frames_logged = 0;
+      if (skipped_incomplete_frames_logged < 1000) {
+        ++skipped_incomplete_frames_logged;
+        REXGPU_INFO("[first use] frame held back: a pipeline is still being built ({} in a row)",
+                    async_placeholder_consecutive_frame_skips_);
+      }
       static bool skipped_incomplete_frame_logged = false;
       if (!skipped_incomplete_frame_logged) {
         skipped_incomplete_frame_logged = true;

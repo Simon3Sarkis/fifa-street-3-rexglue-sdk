@@ -400,6 +400,8 @@ u32 MmAllocatePhysicalMemoryEx_entry(u32 flags, u32 region_size, u32 protect_bit
   if (!heap->AllocRange(heap_min_addr, heap_max_addr, adjusted_size, adjusted_alignment,
                         allocation_type, protect, top_down, &base_address)) {
     // Failed - assume no memory available.
+    REXKRNL_WARN("MmAllocatePhysicalMemoryEx: no room for {:#x} bytes (range {:#x}-{:#x})",
+                 uint32_t(region_size), uint32_t(min_addr_range), uint32_t(max_addr_range));
     return 0;
   }
   REXKRNL_IMPORT_RESULT("MmAllocatePhysicalMemoryEx", "addr={:#x}", base_address);

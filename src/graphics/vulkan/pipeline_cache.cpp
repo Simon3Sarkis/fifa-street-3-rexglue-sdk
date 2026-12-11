@@ -3585,7 +3585,14 @@ void VulkanPipelineCache::CreationThread(size_t thread_index) {
       ++creation_threads_busy_;
     }
 
+    const auto create_start = std::chrono::steady_clock::now();
     bool created = EnsurePipelineCreated(creation_arguments);
+    const double create_ms = std::chrono::duration<double, std::milli>(
+                                 std::chrono::steady_clock::now() - create_start)
+                                 .count();
+    if (create_ms >= 5.0) {
+      REXGPU_INFO("[first use] background pipeline took {:.1f} ms", create_ms);
+    }
     if (!created) {
       bool has_placeholder =
           creation_arguments.pipeline->second.is_placeholder.load(std::memory_order_acquire);
