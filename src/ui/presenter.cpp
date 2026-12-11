@@ -21,6 +21,7 @@
 #include <rex/cvar.h>
 #include <rex/logging.h>
 #include <rex/platform.h>
+#include <rex/ui/flags.h>
 #include <rex/ui/presenter.h>
 #include <rex/ui/window.h>
 
@@ -177,8 +178,14 @@ static int64_t PacingHoldNs() {
   if (period_us < 2500.0 || period_us > 12000.0) {
     return 0;
   }
-  const double n = std::round(16683.0 / period_us);
-  if (n < 2.0 || std::abs(n * period_us - 16683.0) > 0.03 * 16683.0) {
+  // The guest frame period: 60 Hz as on the console, or the frame rate chosen in the options
+  // (video_mode_refresh_rate, fixed for the session).
+  static const double guest_period_us = [] {
+    const double rate = REXCVAR_GET(video_mode_refresh_rate);
+    return std::abs(rate - 60.0) < 0.5 ? 16683.0 : 1.0e6 / std::clamp(rate, 24.0, 360.0);
+  }();
+  const double n = std::round(guest_period_us / period_us);
+  if (n < 2.0 || std::abs(n * period_us - guest_period_us) > 0.03 * guest_period_us) {
     return 0;
   }
   return int64_t((n - 0.5) * period_us * 1000.0);

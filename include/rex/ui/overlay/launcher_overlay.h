@@ -102,6 +102,9 @@ class LauncherDialog final : public ImGuiDialog {
   bool DrawCombo(const char* id, int& index, const std::vector<Choice>& choices, bool enabled,
                  float width);
   std::vector<Choice> RefreshChoices() const;
+  // Frame rates offered: 60 (the console), the common display rates up to 240, and the current
+  // display's own rate.
+  std::vector<int> FrameRates() const;
 
   Window* window_;
   Options options_;
@@ -120,7 +123,10 @@ class LauncherDialog final : public ImGuiDialog {
   int vsync_index_ = 0;        // 0 off, 1 on
   int resolution_index_ = 0;   // see kResolutions in the .cpp
   int scale_index_ = 0;        // render scale - 1 (1x..4x)
-  int frame_rate_index_ = 0;   // 60 only
+  int aspect_index_ = 0;       // see kAspects in the .cpp (0 = 16:9, the original)
+  bool has_aspect_ = false;    // the game defines the aspect_ratio cvar
+  bool has_render_height_ = false;  // the game defines render_height (low-end sizes)
+  int frame_rate_index_ = 0;   // into FrameRates() (0 = 60, as on the console)
   int upscale_index_ = 0;      // see kUpscalers in the .cpp (0 = bilinear, the original)
   int sharpness_index_ = 3;    // see kSharpness in the .cpp
   int aniso_index_ = 0;        // 0 = the game's own filtering, then 2x..16x

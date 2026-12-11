@@ -55,14 +55,39 @@ struct ResolutionPreset {
   const char* resolution;  // the `resolution` cvar
   int width;
   int height;
+  int render_height;  // the game's render_height cvar (0 = its own); only for games that have it
 };
 constexpr ResolutionPreset kResolutions[] = {
-    {"1280 x 720 (720p, original)", "The game's 720p mode, as on the console.", "720p", 1280, 720},
-    {"1920 x 1080 (1080p)", "The game's own 1080p mode.", "1080p", 1920, 1080},
+    {"1280 x 720 (720p, original)", "The game's 720p mode, as on the console.", "720p", 1280, 720,
+     0},
+    {"1920 x 1080 (1080p)", "The game's own 1080p mode.", "1080p", 1920, 1080, 0},
+    // Low-end sizes last, so the list is the first two for games without render_height.
+    {"960 x 540 (weak GPUs)",
+     "Draws fewer pixels and scales the picture up: about 1.7x faster on integrated graphics.",
+     "720p", 960, 540, 540},
+    {"640 x 360 (very weak GPUs)",
+     "Draws a quarter of the pixels and scales the picture up: about 3x faster on integrated "
+     "graphics, softer picture.",
+     "720p", 640, 360, 360},
 };
+constexpr int kFirstLowEndResolution = 2;
 constexpr int kMaxRenderScale = 4;
 
 const char* const kScreenModes[] = {"Windowed", "Borderless fullscreen", "Exclusive fullscreen"};
+
+// Picture shapes for games that define the aspect_ratio cvar (their render size and UI follow it).
+struct AspectChoice {
+  const char* value;
+  const char* label;
+  const char* tooltip;
+};
+const AspectChoice kAspects[] = {
+    {"16:9", "16:9 (original)", "The console's picture."},
+    {"auto", "Auto (your display)", "The shape of the display the game is on."},
+    {"16:10", "16:10", "Taller picture (Steam Deck, many laptops); the menus keep 16:9."},
+    {"21:9", "21:9 (ultrawide)", "Wider view of the pitch; the menus and HUD keep 16:9."},
+    {"32:9", "32:9 (super ultrawide)", "Widest view; the menus and HUD keep 16:9."},
+};
 
 // Upscaling filter: how the game's picture is fitted to the window (present_effect). Bilinear is
 // what the SDK always did, so it stays the default.
@@ -305,10 +330,37 @@ void LauncherDialog::LoadFromSettings() {
 
   vsync_index_ = rex::cvar::Query<bool>("vulkan_allow_present_mode_immediate") ? 0 : 1;
 
+  has_aspect_ = rex::cvar::GetFlagInfo("aspect_ratio") != nullptr;
+  aspect_index_ = 0;
+  if (has_aspect_) {
+    std::string aspect = rex::cvar::Query<std::string>("aspect_ratio");
+    std::transform(aspect.begin(), aspect.end(), aspect.begin(),
+                   [](unsigned char c) { return char(std::tolower(c)); });
+    for (size_t i = 0; i < std::size(kAspects); ++i) {
+      if (aspect == kAspects[i].value) {
+        aspect_index_ = int(i);
+      }
+    }
+  }
+
+  frame_rate_index_ = 0;
+  {
+    const int rate = int(std::lround(rex::cvar::Query<double>("video_mode_refresh_rate")));
+    const auto rates = FrameRates();
+    for (size_t i = 0; i < rates.size(); ++i) {
+      if (rates[i] == rate) {
+        frame_rate_index_ = int(i);
+      }
+    }
+  }
+
   const std::string resolution = rex::cvar::Query<std::string>("resolution");
+  has_render_height_ = rex::cvar::GetFlagInfo("render_height") != nullptr;
+  const int render_height = has_render_height_ ? rex::cvar::Query<int32_t>("render_height") : 0;
   resolution_index_ = 0;
   for (size_t i = 0; i < std::size(kResolutions); ++i) {
-    if (resolution == kResolutions[i].resolution) {
+    if (resolution == kResolutions[i].resolution &&
+        render_height == kResolutions[i].render_height) {
       resolution_index_ = int(i);
     }
   }
@@ -546,8 +598,15 @@ void LauncherDialog::SaveForNextStart() {
   table.insert_or_assign("vulkan_allow_present_mode_immediate", !vsync);
   table.insert_or_assign("vulkan_allow_present_mode_mailbox", !vsync);
   table.insert_or_assign("resolution", std::string(kResolutions[resolution_index_].resolution));
+  if (has_render_height_) {
+    table.insert_or_assign("render_height", int64_t(kResolutions[resolution_index_].render_height));
+  }
   table.insert_or_assign("draw_resolution_scale_x", int64_t(scale));
   table.insert_or_assign("draw_resolution_scale_y", int64_t(scale));
+  table.insert_or_assign("video_mode_refresh_rate", double(FrameRates()[frame_rate_index_]));
+  if (has_aspect_) {
+    table.insert_or_assign("aspect_ratio", std::string(kAspects[aspect_index_].value));
+  }
   std::error_code ec;
   const auto temp = options_.settings_path.string() + ".tmp";
   {
@@ -575,8 +634,16 @@ void LauncherDialog::SaveAll() {
   rex::cvar::SetFlagByName("vulkan_allow_present_mode_mailbox", vsync ? "false" : "true");
   const auto& preset = kResolutions[resolution_index_];
   rex::cvar::SetFlagByName("resolution", preset.resolution);
+  if (has_render_height_) {
+    rex::cvar::SetFlagByName("render_height", std::to_string(preset.render_height));
+  }
   rex::cvar::SetFlagByName("draw_resolution_scale_x", std::to_string(scale_index_ + 1));
   rex::cvar::SetFlagByName("draw_resolution_scale_y", std::to_string(scale_index_ + 1));
+  rex::cvar::SetFlagByName("video_mode_refresh_rate",
+                           std::to_string(FrameRates()[frame_rate_index_]));
+  if (has_aspect_) {
+    rex::cvar::SetFlagByName("aspect_ratio", kAspects[aspect_index_].value);
+  }
   if (!game_path_.empty()) {
     rex::cvar::SetFlagByName("game_data_root", game_path_.string());
   }
@@ -589,9 +656,16 @@ void LauncherDialog::SaveAll() {
                                            "vulkan_allow_present_mode_mailbox",
                                            "resolution",
                                            "draw_resolution_scale_x",
-                                           "draw_resolution_scale_y"};
+                                           "draw_resolution_scale_y",
+                                           "video_mode_refresh_rate"};
     if (!game_path_.empty()) {
       names.push_back("game_data_root");
+    }
+    if (has_aspect_) {
+      names.push_back("aspect_ratio");
+    }
+    if (has_render_height_) {
+      names.push_back("render_height");
     }
     names.insert(names.end(), kLiveCvars.begin(), kLiveCvars.end());
     if (!options_.update_check_cvar.empty()) {
@@ -733,6 +807,19 @@ bool LauncherDialog::DrawCombo(const char* id, int& index, const std::vector<Cho
   }
   ImGui::EndDisabled();
   return changed;
+}
+
+std::vector<int> LauncherDialog::FrameRates() const {
+  std::vector<int> rates = {60, 120, 144, 165, 240};
+  if (!displays_.empty()) {
+    const int display_hz = int(std::lround(displays_[display_index_].refresh_hz));
+    if (display_hz > 60 && display_hz <= 240 &&
+        std::find(rates.begin(), rates.end(), display_hz) == rates.end()) {
+      rates.push_back(display_hz);
+      std::sort(rates.begin(), rates.end());
+    }
+  }
+  return rates;
 }
 
 std::vector<LauncherDialog::Choice> LauncherDialog::RefreshChoices() const {
@@ -1135,6 +1222,20 @@ void LauncherDialog::OnDraw(ImGuiIO& io) {
                {"On", "No tearing; slightly more latency."}},
               true, field_w);
 
+    if (has_aspect_) {
+      std::vector<Choice> aspects;
+      for (const auto& a : kAspects) {
+        aspects.push_back({a.label, a.tooltip});
+      }
+      if (!displays_.empty() && displays_[display_index_].height > 0) {
+        const auto& d = displays_[display_index_];
+        aspects[1].label = fmt::format("Auto (your display, {:.2f}:1)",
+                                       double(d.width) / double(d.height));
+      }
+      row_label("Aspect ratio", Applies::kRestart);
+      DrawCombo("##aspect", aspect_index_, aspects, true, field_w);
+    }
+
     row_label("FPS counter", Applies::kNow);
     if (DrawCombo("##fps", fps_index_,
                   {{"Off (original)", "No counter (F2 toggles it too)."},
@@ -1148,8 +1249,11 @@ void LauncherDialog::OnDraw(ImGuiIO& io) {
   } else if (tab_ == 1) {
     // Graphics.
     std::vector<Choice> resolutions;
-    for (const auto& r : kResolutions) {
-      resolutions.push_back({r.label, r.tooltip});
+    for (size_t i = 0; i < std::size(kResolutions); ++i) {
+      if (int(i) >= kFirstLowEndResolution && !has_render_height_) {
+        break;
+      }
+      resolutions.push_back({kResolutions[i].label, kResolutions[i].tooltip});
     }
     row_label("Game resolution", Applies::kRestart);
     DrawCombo("##resolution", resolution_index_, resolutions, true, field_w);
@@ -1220,10 +1324,28 @@ void LauncherDialog::OnDraw(ImGuiIO& io) {
       ApplyLive();
     }
 
-    row_label("Frame rate", Applies::kNone);
-    DrawCombo("##framerate", frame_rate_index_,
-              {{"60 FPS (locked, as on the console)", "The game's speed is tied to 60 FPS."}},
-              true, field_w);
+    // The game runs at the video mode's refresh rate and keeps its speed (match clock checked
+    // at 60, 120, 144 and 240).
+    const auto rates = FrameRates();
+    const int display_hz = displays_.empty()
+                               ? 0
+                               : int(std::lround(displays_[display_index_].refresh_hz));
+    std::vector<Choice> frame_rates;
+    for (const int rate : rates) {
+      std::string label = rate == 60 ? "60 FPS (as on the console)" : fmt::format("{} FPS", rate);
+      if (rate == display_hz) {
+        label += "  - your display";
+      }
+      std::string tip =
+          rate == 60 ? "The console's frame rate."
+                     : fmt::format("The game runs {} times a second at its normal speed. Smooth "
+                                   "when your display runs at {} Hz (or a multiple of it); the "
+                                   "PC must keep up, or it drops below.",
+                                   rate, rate);
+      frame_rates.push_back({std::move(label), std::move(tip)});
+    }
+    row_label("Frame rate", Applies::kRestart);
+    DrawCombo("##framerate", frame_rate_index_, frame_rates, true, field_w);
   } else if (options_.update_notice) {
     // Updates: what this is, what's newest, and the choice to install it.
     using UpdateState = UpdateNotice::State;

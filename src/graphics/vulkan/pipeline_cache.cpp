@@ -42,6 +42,7 @@
 #include <rex/graphics/util/draw.h>
 #include <rex/graphics/vulkan/command_processor.h>
 #include <rex/graphics/vulkan/pipeline_cache.h>
+#include <chrono>
 #include <rex/graphics/vulkan/shader.h>
 #include <rex/graphics/xenos.h>
 #include <rex/hash.h>
@@ -1057,8 +1058,20 @@ bool VulkanPipelineCache::ConfigurePipeline(
 #endif  // XE_GPU_FINE_GRAINED_DRAW_SCOPES
 
   // Ensure shaders are translated - needed now for GetCurrentStateDescription.
+  const auto translate_start = std::chrono::steady_clock::now();
+  const bool vs_new = !vertex_shader->is_translated();
+  const bool ps_new = pixel_shader && !pixel_shader->is_translated();
   if (!EnsureShadersTranslated(vertex_shader, pixel_shader)) {
     return false;
+  }
+  if (vs_new || ps_new) {
+    const double ms = std::chrono::duration<double, std::milli>(
+                          std::chrono::steady_clock::now() - translate_start)
+                          .count();
+    if (ms >= 5.0) {
+      REXGPU_INFO("[first use] shader translation took {:.1f} ms (new vs {}, new ps {})", ms,
+                  vs_new, ps_new);
+    }
   }
   if (shader_storage_file_ &&
       vertex_shader->shader().ucode_storage_index() != shader_storage_index_) {
@@ -1164,7 +1177,16 @@ bool VulkanPipelineCache::ConfigurePipeline(
     if (TryGetPipelineCreationArgumentsForDescription(description, &pipeline,
                                                       creation_arguments_placeholder, true)) {
       pipeline.second.is_placeholder.store(true, std::memory_order_release);
-      if (EnsurePipelineCreated(creation_arguments_placeholder, placeholder_pixel_shader_)) {
+      const auto placeholder_start = std::chrono::steady_clock::now();
+      const bool placeholder_created =
+          EnsurePipelineCreated(creation_arguments_placeholder, placeholder_pixel_shader_);
+      const double placeholder_ms = std::chrono::duration<double, std::milli>(
+                                        std::chrono::steady_clock::now() - placeholder_start)
+                                        .count();
+      if (placeholder_ms >= 5.0) {
+        REXGPU_INFO("[first use] placeholder pipeline took {:.1f} ms", placeholder_ms);
+      }
+      if (placeholder_created) {
         {
           std::lock_guard<std::mutex> lock(creation_request_lock_);
           creation_queue_.push(creation_arguments_real);
@@ -1177,9 +1199,20 @@ bool VulkanPipelineCache::ConfigurePipeline(
     }
   }
 
-  if (!queued_async_creation && !EnsurePipelineCreated(creation_arguments_real)) {
-    pipelines_.erase(description);
-    return false;
+  if (!queued_async_creation) {
+    const auto sync_start = std::chrono::steady_clock::now();
+    const bool created = EnsurePipelineCreated(creation_arguments_real);
+    const double sync_ms = std::chrono::duration<double, std::milli>(
+                               std::chrono::steady_clock::now() - sync_start)
+                               .count();
+    if (sync_ms >= 5.0) {
+      REXGPU_INFO("[first use] pipeline created on the GPU thread in {:.1f} ms (async {})",
+                  sync_ms, use_async);
+    }
+    if (!created) {
+      pipelines_.erase(description);
+      return false;
+    }
   }
   if (!queued_async_creation) {
     pipeline.second.is_placeholder.store(false, std::memory_order_release);

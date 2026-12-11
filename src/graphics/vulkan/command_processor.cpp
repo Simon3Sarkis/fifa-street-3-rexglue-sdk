@@ -120,6 +120,9 @@ REXCVAR_DEFINE_BOOL(vulkan_submit_on_primary_buffer_end, true, "GPU/Vulkan",
 REXCVAR_DEFINE_STRING(debug_skip_draws_ps, "", "GPU/Debug",
                       "Comma-separated pixel shader ucode hashes (hex) whose draws are skipped, to "
                       "find which draws produce an effect. Debug only: breaks the picture.");
+REXCVAR_DEFINE_BOOL(present_frontbuffer_aspect, false, "GPU",
+                    "Present the guest frame at its own width:height instead of the video mode's "
+                    "display aspect (set by games that render wide or tall frames themselves)");
 REXCVAR_DEFINE_STRING(debug_log_draws_ps, "", "GPU/Debug",
                       "Comma-separated pixel shader ucode hashes (hex, or * for all) whose draws log "
                       "their render-backend state (targets, formats, depth/stencil, blend)");
@@ -2901,6 +2904,13 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontb
   // frontbuffer aspect and present pillarboxed.
   const bool native_wide_output = ApplyNativeGuestOutputWideAspect(
       guest_output_width, guest_output_height, display_width, display_height);
+  // A game that renders a wider (or taller) frame than its video mode's 16:9 (a game-side
+  // ultrawide / 16:10 option) presents it at the frame's own aspect.
+  if (!native_wide_output && REXCVAR_GET(present_frontbuffer_aspect) && guest_output_width &&
+      guest_output_height) {
+    display_width = guest_output_width;
+    display_height = guest_output_height;
+  }
 
   presenter->RefreshGuestOutput(
       guest_output_width, guest_output_height, display_width, display_height,
@@ -4670,6 +4680,26 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
           r[XE_GPU_REG_RB_STENCILREFMASK], r[XE_GPU_REG_RB_STENCILREFMASK_BF],
           r[XE_GPU_REG_RB_BLENDCONTROL0], r[XE_GPU_REG_RB_BLENDCONTROL1],
           r[XE_GPU_REG_PA_SC_WINDOW_OFFSET], normalized_color_mask);
+      auto f = [r](uint32_t reg) {
+        float v;
+        std::memcpy(&v, &r[reg], 4);
+        return v;
+      };
+      REXGPU_INFO(
+          "[draw state+] vte={:08X} vport x {:.3f}+{:.3f} y {:.3f}+{:.3f} | c0 {:.5f} {:.5f} {:.5f} "
+          "{:.5f} | c1 {:.5f} {:.5f} {:.5f} {:.5f} | c2 {:.5f} {:.5f} {:.5f} {:.5f} | c3 {:.5f} "
+          "{:.5f} {:.5f} {:.5f}",
+          r[XE_GPU_REG_PA_CL_VTE_CNTL], f(XE_GPU_REG_PA_CL_VPORT_XSCALE),
+          f(XE_GPU_REG_PA_CL_VPORT_XOFFSET), f(XE_GPU_REG_PA_CL_VPORT_YSCALE),
+          f(XE_GPU_REG_PA_CL_VPORT_YOFFSET), f(XE_GPU_REG_SHADER_CONSTANT_000_X + 0),
+          f(XE_GPU_REG_SHADER_CONSTANT_000_X + 1), f(XE_GPU_REG_SHADER_CONSTANT_000_X + 2),
+          f(XE_GPU_REG_SHADER_CONSTANT_000_X + 3), f(XE_GPU_REG_SHADER_CONSTANT_000_X + 4),
+          f(XE_GPU_REG_SHADER_CONSTANT_000_X + 5), f(XE_GPU_REG_SHADER_CONSTANT_000_X + 6),
+          f(XE_GPU_REG_SHADER_CONSTANT_000_X + 7), f(XE_GPU_REG_SHADER_CONSTANT_000_X + 8),
+          f(XE_GPU_REG_SHADER_CONSTANT_000_X + 9), f(XE_GPU_REG_SHADER_CONSTANT_000_X + 10),
+          f(XE_GPU_REG_SHADER_CONSTANT_000_X + 11), f(XE_GPU_REG_SHADER_CONSTANT_000_X + 12),
+          f(XE_GPU_REG_SHADER_CONSTANT_000_X + 13), f(XE_GPU_REG_SHADER_CONSTANT_000_X + 14),
+          f(XE_GPU_REG_SHADER_CONSTANT_000_X + 15));
     }
     if (HashInList(REXCVAR_GET(debug_skip_draws_ps), debug_ps_hash)) {
       return true;
