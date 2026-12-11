@@ -11,6 +11,9 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdlib>
+#include <initializer_list>
+#include <string>
 #include <filesystem>
 
 #include <rex/assert.h>
@@ -19,6 +22,8 @@
 #include <rex/filesystem.h>
 #include <rex/input/flags.h>
 #include <rex/input/sdl/sdl_input_driver.h>
+#include <rex/input/sdl/dualsense_haptics.h>
+#include <rex/input/sdl/virtual_pad.h>
 #include <rex/logging.h>
 #include <rex/ui/virtual_key.h>
 
@@ -30,8 +35,89 @@ REXCVAR_DEFINE_BOOL(hid_hide_steam_input_duplicates, true, "Input",
                     "pad does not show up as two players");
 REXCVAR_DEFINE_UINT32(hid_sdl_rumble_duration_ms, 100, "Input",
                       "SDL rumble pulse duration for nonzero XInput vibration");
+REXCVAR_DEFINE_STRING(hid_trigger_effect, "off", "Input",
+                      "Trigger effects: off; resistance (DualSense: the triggers push back); "
+                      "rumble (DualSense and Xbox One triggers vibrate with the game's rumble)")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_STRING(hid_light_bar, "default", "Input",
+                      "DualSense / DualShock 4 light bar: default (left to the controller), off, "
+                      "or a colour as RRGGBB")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(hid_nintendo_button_labels, false, "Input",
+                    "Nintendo controllers: buttons by their labels (A confirms, as on a Switch) "
+                    "instead of by position (the bottom button confirms, as on an Xbox pad)")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_INT32(hid_stick_deadzone, 0, "Input",
+                     "Extra stick deadzone in percent (0 = the game's own only), for worn sticks "
+                     "that drift")
+    .range(0, 40)
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
 namespace rex::input::sdl {
+
+namespace {
+
+// DualSense effect report (SDL_SendGamepadEffect), as SDL's PS5 driver lays it out
+// (DS5EffectsState_t): byte 0 says what changes, the trigger effects are 11 bytes each.
+constexpr size_t kDs5EffectSize = 47;
+constexpr size_t kDs5RightTrigger = 10;
+constexpr size_t kDs5LeftTrigger = 21;
+constexpr uint8_t kDs5EnableTriggers = 0x04 | 0x08;  // right, left
+
+bool IsDualSense(SDL_Gamepad* pad) {
+  const auto type = SDL_GetGamepadType(pad);
+  return type == SDL_GAMEPAD_TYPE_PS5;
+}
+
+// Sends one trigger effect to both triggers: mode byte, then its parameters.
+void SendDs5Triggers(SDL_Gamepad* pad, std::initializer_list<uint8_t> effect) {
+  uint8_t report[kDs5EffectSize] = {};
+  report[0] = kDs5EnableTriggers;
+  size_t i = 0;
+  for (uint8_t b : effect) {
+    report[kDs5RightTrigger + i] = b;
+    report[kDs5LeftTrigger + i] = b;
+    ++i;
+  }
+  SDL_SendGamepadEffect(pad, report, int(sizeof(report)));
+}
+
+// The resting trigger effect for a setting.
+void SendDs5RestingTriggers(SDL_Gamepad* pad, const std::string& mode) {
+  if (mode == "resistance") {
+    // Continuous resistance from a little way in, light force.
+    SendDs5Triggers(pad, {0x01, 0x20, 0x50});
+  } else {
+    SendDs5Triggers(pad, {0x05});  // no effect
+  }
+}
+
+bool ParseColour(const std::string& text, uint8_t& r, uint8_t& g, uint8_t& b) {
+  if (text.size() != 6) {
+    return false;
+  }
+  char* end = nullptr;
+  const unsigned long v = std::strtoul(text.c_str(), &end, 16);
+  if (end != text.c_str() + 6) {
+    return false;
+  }
+  r = uint8_t(v >> 16);
+  g = uint8_t(v >> 8);
+  b = uint8_t(v);
+  return true;
+}
+
+int16_t Deadzone(int32_t v, int32_t dz) {
+  // Axial with rescale, so full deflection still reaches full.
+  const int32_t mag = v < 0 ? -v : v;
+  if (mag <= dz) {
+    return 0;
+  }
+  const int32_t scaled = (mag - dz) * 32767 / (32767 - dz);
+  return int16_t(v < 0 ? -std::min(scaled, 32768) : std::min(scaled, 32767));
+}
+
+}  // namespace
 
 SDLInputDriver::SDLInputDriver(rex::ui::Window* window, size_t window_z_order)
     : InputDriver(window, window_z_order),
@@ -123,6 +209,7 @@ void SDLInputDriver::OnWindowAvailable(rex::ui::Window* window) {
         }
       }
       REXLOG_INFO("SDL input driver initialized successfully");
+      AttachVirtualPadFromCvar();
     });
   }
 }
@@ -136,8 +223,10 @@ void SDLInputDriver::OnClosing(rex::ui::UIEvent&) {
     }
     for (auto& controller : controllers_) {
       StopRumbleLocked(controller);
+      HapticsPadRemoved(controller.sdl);
       SDL_CloseGamepad(controller.sdl);
     }
+    HapticsShutdown();
     controllers_.clear();
     if (SDL_Gamepad_initialized_) {
       SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
@@ -247,7 +336,20 @@ X_RESULT SDLInputDriver::GetDeviceState(DeviceId id, X_INPUT_STATE* out_state) {
     controller->is_active = is_active;
     controller->state_changed = false;
   }
+  ApplyPadSettingsLocked(*controller);
+  // Keep a held rumble going (see SendRumbleLocked).
+  if ((controller->rumble_left || controller->rumble_right) &&
+      SDL_GetTicks() - controller->rumble_sent_ms >=
+          std::max<uint32_t>(1, REXCVAR_GET(hid_sdl_rumble_duration_ms) / 2)) {
+    SendRumbleLocked(*controller, controller->rumble_left, controller->rumble_right);
+    if (REXCVAR_GET(hid_trigger_effect) == "rumble" && !IsDualSense(controller->sdl)) {
+      SDL_RumbleGamepadTriggers(controller->sdl, uint16_t(controller->rumble_left / 2),
+                                uint16_t(controller->rumble_right / 2),
+                                REXCVAR_GET(hid_sdl_rumble_duration_ms));
+    }
+  }
   std::memcpy(out_state, &controller->state, sizeof(*out_state));
+  AdjustGuestState(*controller, out_state->gamepad);
   if (!is_active) {
     // Simulate an "untouched" controller. When we become active again the
     // pressed buttons aren't lost and will be visible again.
@@ -285,16 +387,33 @@ X_RESULT SDLInputDriver::SetDeviceVibration(DeviceId id, X_INPUT_VIBRATION* vibr
     return X_ERROR_DEVICE_NOT_CONNECTED;
   }
 
-  // Pulse rather than hold: a nonzero request rumbles for
-  // hid_sdl_rumble_duration_ms, and a zero request stops immediately.
-  const bool has_rumble = vibration->left_motor_speed || vibration->right_motor_speed;
-  const uint32_t duration_ms =
-      has_rumble ? std::clamp(REXCVAR_GET(hid_sdl_rumble_duration_ms), uint32_t(1),
-                              uint32_t(1000))
-                 : 0;
-  if (!SDL_RumbleGamepad(controller->sdl, vibration->left_motor_speed,
-                         vibration->right_motor_speed, duration_ms)) {
+  // Settings first, so a changed trigger setting's resting effect doesn't land after this rumble.
+  ApplyPadSettingsLocked(*controller);
+
+  const uint16_t left = static_cast<uint16_t>(vibration->left_motor_speed);
+  const uint16_t right = static_cast<uint16_t>(vibration->right_motor_speed);
+  if (!SendRumbleLocked(*controller, left, right)) {
     return X_ERROR_FUNCTION_FAILED;
+  }
+  // Trigger rumble: the DualSense's trigger motors (an effect report), or the impulse triggers of
+  // Xbox One / Series pads. Gentler than the main motors.
+  if (REXCVAR_GET(hid_trigger_effect) == "rumble") {
+    const uint32_t level =
+        std::max<uint32_t>(static_cast<uint16_t>(vibration->left_motor_speed),
+                           static_cast<uint16_t>(vibration->right_motor_speed));
+    if (IsDualSense(controller->sdl)) {
+      if (level) {
+        // Vibration mode: frequency (Hz), amplitude, start position.
+        SendDs5Triggers(controller->sdl, {0x06, 40, uint8_t(1 + level * 62 / 0xFFFF), 0});
+        controller->trigger_rumbling = true;
+      } else if (controller->trigger_rumbling) {
+        SendDs5Triggers(controller->sdl, {0x05});
+        controller->trigger_rumbling = false;
+      }
+    } else {
+      SDL_RumbleGamepadTriggers(controller->sdl, uint16_t(left / 2), uint16_t(right / 2),
+                                left || right ? REXCVAR_GET(hid_sdl_rumble_duration_ms) : 0);
+    }
   }
   return X_ERROR_SUCCESS;
 }
@@ -497,7 +616,28 @@ void SDLInputDriver::ProcessEventLocked(const SDL_Event& event) {
 void SDLInputDriver::StopRumbleLocked(ControllerState& state) {
   if (state.sdl) {
     SDL_RumbleGamepad(state.sdl, 0, 0, 0);
+    HapticsVibrate(state.sdl, 0, 0);
   }
+  state.rumble_left = state.rumble_right = 0;
+}
+
+bool SDLInputDriver::SendRumbleLocked(ControllerState& state, uint16_t left, uint16_t right) {
+  state.rumble_left = left;
+  state.rumble_right = right;
+  state.rumble_sent_ms = SDL_GetTicks();
+  // A DualSense with HD haptics plays it on its voice coils instead.
+  if (HapticsVibrate(state.sdl, left, right)) {
+    return true;
+  }
+  // Pulse rather than hold: a nonzero request rumbles for hid_sdl_rumble_duration_ms and is
+  // renewed while the game runs (GetDeviceState), so it lasts until the game changes it, as on
+  // the console, but stops on its own when the game pauses or stops polling. Zero stops at once.
+  const bool has_rumble = left || right;
+  const uint32_t duration_ms =
+      has_rumble ? std::clamp(REXCVAR_GET(hid_sdl_rumble_duration_ms), uint32_t(1),
+                              uint32_t(1000))
+                 : 0;
+  return SDL_RumbleGamepad(state.sdl, left, right, duration_ms);
 }
 
 void SDLInputDriver::OnControllerDeviceAddedLocked(const SDL_Event& event) {
@@ -526,6 +666,7 @@ void SDLInputDriver::OnControllerDeviceAddedLocked(const SDL_Event& event) {
   state.state_changed = true;  // XInput starts with packet_number = 1
   UpdateXCapabilities(state);
   controllers_.push_back(state);
+  HapticsPadAdded(controller);
 
   const int ordinal = static_cast<int>(controllers_.size()) - 1;
   SDL_SetGamepadPlayerIndex(controller, ordinal);
@@ -541,6 +682,7 @@ void SDLInputDriver::OnControllerDeviceRemovedLocked(const SDL_Event& event) {
     return;
   }
   StopRumbleLocked(controllers_.at(*idx));
+  HapticsPadRemoved(controllers_.at(*idx).sdl);
   SDL_CloseGamepad(controllers_.at(*idx).sdl);
   controllers_.erase(controllers_.begin() + static_cast<ptrdiff_t>(*idx));
 
@@ -647,6 +789,57 @@ void SDLInputDriver::OnControllerDeviceButtonChangedLocked(const SDL_Event& even
   }
   controller.state.gamepad.buttons = xbuttons;
   controller.state_changed = true;
+}
+
+void SDLInputDriver::ApplyPadSettingsLocked(ControllerState& state) {
+  const std::string light = REXCVAR_GET(hid_light_bar);
+  if (light != state.applied_light_bar) {
+    const bool first = state.applied_light_bar.empty();
+    state.applied_light_bar = light;
+    uint8_t r = 0, g = 0, b = 0;
+    if (light == "off") {
+      SDL_SetGamepadLED(state.sdl, 0, 0, 0);
+    } else if (ParseColour(light, r, g, b)) {
+      SDL_SetGamepadLED(state.sdl, r, g, b);
+    } else if (!first) {
+      // Back to default: PlayStation blue.
+      SDL_SetGamepadLED(state.sdl, 0x00, 0x00, 0x40);
+    }
+  }
+  const std::string trigger = REXCVAR_GET(hid_trigger_effect);
+  if (trigger != state.applied_trigger_effect) {
+    const bool first = state.applied_trigger_effect.empty();
+    state.applied_trigger_effect = trigger;
+    if (IsDualSense(state.sdl) && (!first || trigger == "resistance")) {
+      SendDs5RestingTriggers(state.sdl, trigger);
+      state.trigger_rumbling = false;
+    }
+  }
+}
+
+void SDLInputDriver::AdjustGuestState(const ControllerState& controller,
+                                      X_INPUT_GAMEPAD& pad) const {
+  if (REXCVAR_GET(hid_nintendo_button_labels) &&
+      SDL_GetGamepadButtonLabel(controller.sdl, SDL_GAMEPAD_BUTTON_SOUTH) ==
+          SDL_GAMEPAD_BUTTON_LABEL_B) {
+    // The bottom button is labelled B on Nintendo pads: give the game the label instead.
+    uint16_t b = static_cast<uint16_t>(pad.buttons);
+    const auto swap = [&b](uint16_t x, uint16_t y) {
+      const bool hx = (b & x) != 0, hy = (b & y) != 0;
+      b = uint16_t((b & ~(x | y)) | (hx ? y : 0) | (hy ? x : 0));
+    };
+    swap(X_INPUT_GAMEPAD_A, X_INPUT_GAMEPAD_B);
+    swap(X_INPUT_GAMEPAD_X, X_INPUT_GAMEPAD_Y);
+    pad.buttons = b;
+  }
+  const int32_t dz_percent = std::clamp(REXCVAR_GET(hid_stick_deadzone), 0, 40);
+  if (dz_percent > 0) {
+    const int32_t dz = 32767 * dz_percent / 100;
+    pad.thumb_lx = Deadzone(static_cast<int16_t>(pad.thumb_lx), dz);
+    pad.thumb_ly = Deadzone(static_cast<int16_t>(pad.thumb_ly), dz);
+    pad.thumb_rx = Deadzone(static_cast<int16_t>(pad.thumb_rx), dz);
+    pad.thumb_ry = Deadzone(static_cast<int16_t>(pad.thumb_ry), dz);
+  }
 }
 
 std::optional<size_t> SDLInputDriver::GetControllerIndexFromInstanceID(SDL_JoystickID instance_id) {
@@ -781,6 +974,35 @@ inline uint64_t SDLInputDriver::AnalogToKeyfield(const X_INPUT_GAMEPAD& gamepad)
     thumb_y = static_cast<int16_t>(gamepad.thumb_ry);
   }
   return f;
+}
+
+std::string FirstPadFamily() {
+  if (!SDL_WasInit(SDL_INIT_GAMEPAD)) {
+    return {};
+  }
+  int count = 0;
+  SDL_JoystickID* ids = SDL_GetGamepads(&count);
+  std::string family;
+  if (ids && count > 0) {
+    switch (SDL_GetGamepadTypeForID(ids[0])) {
+      case SDL_GAMEPAD_TYPE_PS3:
+      case SDL_GAMEPAD_TYPE_PS4:
+      case SDL_GAMEPAD_TYPE_PS5:
+        family = "playstation";
+        break;
+      case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_PRO:
+      case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_LEFT:
+      case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_RIGHT:
+      case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_PAIR:
+        family = "nintendo";
+        break;
+      default:
+        family = "xbox";
+        break;
+    }
+  }
+  SDL_free(ids);
+  return family;
 }
 
 }  // namespace rex::input::sdl

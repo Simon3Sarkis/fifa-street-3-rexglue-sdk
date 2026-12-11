@@ -31,9 +31,22 @@ target_include_directories(rexinput PUBLIC
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
 )
 if(WIN32)
-    target_sources(rexinput PRIVATE sdl/sdl_input_driver.cpp xinput/xinput_input_driver.cpp)
+    target_sources(rexinput PRIVATE sdl/sdl_input_driver.cpp sdl/virtual_pad.cpp
+        sdl/dualsense_haptics.cpp xinput/xinput_input_driver.cpp)
+    # DualSense HD haptics: the RenHDrum bridge (C, MIT), which loads the optional renhdrum.dll.
+    # SDL is static here, so the bridge gets SDL's functions from a table (RH_SDL_STATIC).
+    set(REX_RENHDRUM_DIR ${PROJECT_SOURCE_DIR}/thirdparty/renhdrum)
+    target_sources(rexinput PRIVATE
+        ${REX_RENHDRUM_DIR}/renhdrum_recomp_bridge.c
+        ${REX_RENHDRUM_DIR}/rh_sdl_static.c)
+    set_source_files_properties(
+        ${REX_RENHDRUM_DIR}/renhdrum_recomp_bridge.c
+        ${REX_RENHDRUM_DIR}/rh_sdl_static.c
+        PROPERTIES SKIP_PRECOMPILE_HEADERS ON COMPILE_DEFINITIONS RH_SDL_STATIC=1)
+    target_include_directories(rexinput PRIVATE ${REX_RENHDRUM_DIR})
 else()
-    target_sources(rexinput PRIVATE sdl/sdl_input_driver.cpp)
+    target_sources(rexinput PRIVATE sdl/sdl_input_driver.cpp sdl/virtual_pad.cpp
+        sdl/dualsense_haptics.cpp)
 endif()
 
 target_link_libraries(rexinput PUBLIC rexcore rexui SDL3::SDL3)

@@ -329,7 +329,9 @@ uint32_t InputScript::ApplyLocked(uint32_t user_index, X_INPUT_GAMEPAD& pad,
           REXSYS_INFO("input_script: t={} ms (line {}): {}", now, ev.line, ev.text);
           break;
         case Kind::kSet: {
-          const bool ok = rex::cvar::SetFlagByName(ev.text, ev.value);
+          // A command (e.g. hid_test_rumble) runs with the value as its arguments.
+          const bool ok = rex::cvar::SetFlagByName(ev.text, ev.value) ||
+                          rex::cvar::InvokeCommand(ev.text, ev.value);
           REXSYS_INFO("input_script: t={} ms (line {}): set {} = {}{}", now, ev.line, ev.text,
                       ev.value, ok ? "" : " (FAILED: unknown setting or bad value)");
           break;

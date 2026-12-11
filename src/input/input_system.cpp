@@ -27,6 +27,7 @@
 #include <rex/input/mnk/mnk_input_driver.h>
 #include <rex/input/nop/nop_input_driver.h>
 #include <rex/input/sdl/sdl_input_driver.h>
+#include <rex/input/sdl/virtual_pad.h>
 #include <rex/input/state_merge.h>
 #include <rex/input/xinput/xinput_input_driver.h>
 #include <rex/logging.h>
@@ -76,11 +77,48 @@ REXCVAR_DEFINE_BOOL(input_ignore_held_after_menu, true, "Input",
                     "After a host menu closes, buttons still held reach the guest only once "
                     "released and pressed again")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+namespace rex::input {
+void TestRumbleCommand();
+}  // namespace rex::input
 REXCVAR_DEFINE_BOOL(hid_rumble_enabled, true, "Input", "Enable controller vibration");
 REXCVAR_DEFINE_UINT32(hid_rumble_min_motor_speed, 0x1000, "Input",
                       "Minimum XInput motor speed forwarded to host controllers")
     .range(0, 0xFFFF);
+REXCVAR_DEFINE_INT32(hid_rumble_strength, 100, "Input",
+                     "Controller vibration strength in percent of the game's request")
+    .range(0, 200)
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_COMMAND(hid_test_rumble, []() { rex::input::TestRumbleCommand(); }, "Input",
+                       "Rumble player 1's controllers briefly, as the game does on a hit");
+REXCVAR_DEFINE_BOOL(hid_log_rumble, false, "Input",
+                    "Log every change of the game's vibration request (for testing)")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 namespace rex::input {
+namespace {
+InputSystem* g_input_system = nullptr;
+std::atomic<bool> g_test_rumble_running{false};
+
+// A short rumble on player 1's controllers, shaped like the game's own (a hit that fades over
+// ~0.4 s), through the same path as the game's: strength, trigger effects, logging.
+void TestRumble() {
+  if (!g_input_system || g_test_rumble_running.exchange(true)) {
+    return;
+  }
+  std::thread([]() {
+    for (int i = 0; i <= 26; ++i) {
+      X_INPUT_VIBRATION v = {};
+      const uint16_t level = i == 26 ? 0 : uint16_t(0xFFFF * std::pow(0.885, i));
+      v.left_motor_speed = level;
+      v.right_motor_speed = level;
+      if (g_input_system) {
+        g_input_system->SetState(0, &v);
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(16));
+    }
+    g_test_rumble_running = false;
+  }).detach();
+}
+}  // namespace
 
 namespace {
 
@@ -127,9 +165,19 @@ constexpr uint32_t kSyntheticOrdinal = UINT32_MAX;
 
 }  // namespace
 
-InputSystem::InputSystem(rex::ui::Window* window) : window_(window) {}
+InputSystem::InputSystem(rex::ui::Window* window) : window_(window) { g_input_system = this; }
 
-InputSystem::~InputSystem() = default;
+void TestRumbleCommand() { TestRumble(); }
+
+InputSystem::~InputSystem() {
+  if (g_input_system == this) {
+    g_input_system = nullptr;
+  }
+  virtual_pad_pump_stop_ = true;
+  if (virtual_pad_pump_.joinable()) {
+    virtual_pad_pump_.join();
+  }
+}
 
 X_STATUS InputSystem::Setup() {
   return X_STATUS_SUCCESS;
@@ -477,8 +525,25 @@ X_RESULT InputSystem::GetState(uint32_t user_index, X_INPUT_STATE* out_state) {
     std::memset(&merged.gamepad, 0, sizeof(merged.gamepad));
   }
 
+  // With a virtual test pad, the script presses its buttons instead (user 0), so the input goes
+  // through SDL like a real controller's: menus, detection and rumble see it.
+  bool script_to_pad = false;
+  if (script_ && user_index == 0 && sdl::VirtualPadActive()) {
+    if (!virtual_pad_pump_.joinable()) {
+      virtual_pad_pump_ = std::thread([this]() {
+        while (!virtual_pad_pump_stop_) {
+          X_INPUT_GAMEPAD scripted = {};
+          script_->Apply(0, scripted);
+          sdl::SetVirtualPadState(scripted);
+          std::this_thread::sleep_for(std::chrono::milliseconds(4));
+        }
+        sdl::DetachVirtualPad();
+      });
+    }
+    script_to_pad = true;
+  }
   // Scripted test input goes on top, after the focus gate, so background runs still play it.
-  if (script_) {
+  if (script_ && !script_to_pad) {
     const uint32_t changes = script_->Apply(user_index, merged.gamepad);
     merged.packet_number = static_cast<uint32_t>(merged.packet_number) + changes;
     // A scripted chord counts too, so test scripts can open the menu.
@@ -551,11 +616,29 @@ X_RESULT InputSystem::SetState(uint32_t user_index, X_INPUT_VIBRATION* vibration
     return X_ERROR_DEVICE_NOT_CONNECTED;
   }
 
+  if (REXCVAR_GET(hid_log_rumble)) {
+    static uint32_t last_left = 0xFFFFFFFF, last_right = 0xFFFFFFFF;
+    static uint64_t calls = 0;
+    ++calls;
+    const uint32_t l = static_cast<uint16_t>(vibration->left_motor_speed);
+    const uint32_t r = static_cast<uint16_t>(vibration->right_motor_speed);
+    if (l != last_left || r != last_right) {
+      REXLOG_INFO("[rumble] user {} left {:#06x} right {:#06x} (call {})", user_index, l, r,
+                  calls);
+      last_left = l;
+      last_right = r;
+    }
+  }
+
   X_INPUT_VIBRATION filtered_vibration = {};
   if (REXCVAR_GET(hid_rumble_enabled)) {
     const uint32_t min_motor_speed = REXCVAR_GET(hid_rumble_min_motor_speed);
-    const auto filter_motor = [min_motor_speed](uint16_t speed) -> uint16_t {
-      return speed >= min_motor_speed ? speed : 0;
+    const int strength = std::clamp(REXCVAR_GET(hid_rumble_strength), 0, 200);
+    const auto filter_motor = [min_motor_speed, strength](uint16_t speed) -> uint16_t {
+      if (speed < min_motor_speed) {
+        return 0;
+      }
+      return static_cast<uint16_t>(std::min<uint32_t>(0xFFFF, uint32_t(speed) * strength / 100));
     };
     filtered_vibration.left_motor_speed =
         filter_motor(static_cast<uint16_t>(vibration->left_motor_speed));

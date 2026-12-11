@@ -14,6 +14,7 @@
 #include <atomic>
 #include <mutex>
 #include <optional>
+#include <string>
 #include <vector>
 
 #include <rex/input/input_driver.h>
@@ -68,6 +69,14 @@ class SDLInputDriver final : public InputDriver, public rex::ui::WindowListener 
     DeviceId id;
     // Per pad rather than per guest user, so it survives reassignment.
     KeystrokeState keystroke;
+    // Light bar and trigger settings last sent to this pad (hid_light_bar, hid_trigger_effect).
+    std::string applied_light_bar;
+    std::string applied_trigger_effect;
+    bool trigger_rumbling = false;
+    // The game's current rumble request, renewed while it holds (SendRumbleLocked).
+    uint16_t rumble_left = 0;
+    uint16_t rumble_right = 0;
+    uint64_t rumble_sent_ms = 0;
   };
 
   // WindowListener
@@ -79,6 +88,12 @@ class SDLInputDriver final : public InputDriver, public rex::ui::WindowListener 
   std::unique_lock<std::mutex> DrainAndLock();
   void ProcessEventLocked(const SDL_Event& event);
   void StopRumbleLocked(ControllerState& state);
+  // Starts / renews a rumble: HD haptics on a DualSense that has them, SDL rumble otherwise.
+  bool SendRumbleLocked(ControllerState& state, uint16_t left, uint16_t right);
+  // Sends the light bar colour and resting trigger effect when their settings change.
+  void ApplyPadSettingsLocked(ControllerState& state);
+  // The pad's state as the guest gets it: Nintendo label swap, extra stick deadzone.
+  void AdjustGuestState(const ControllerState& controller, X_INPUT_GAMEPAD& pad) const;
   void OnControllerDeviceAddedLocked(const SDL_Event& event);
   void OnControllerDeviceRemovedLocked(const SDL_Event& event);
   void OnControllerDeviceAxisMotionLocked(const SDL_Event& event);
@@ -106,5 +121,9 @@ class SDLInputDriver final : public InputDriver, public rex::ui::WindowListener 
   // Never rewound, so a handle held past a disconnect resolves to nothing.
   uint64_t next_device_id_ = 1;
 };
+
+/// The kind of the first connected controller, for button pictures: "xbox" (and everything else),
+/// "playstation" or "nintendo"; empty with none connected. Any thread.
+std::string FirstPadFamily();
 
 }  // namespace rex::input::sdl

@@ -6,10 +6,13 @@
 
 #include <rex/ui/overlay/launcher_overlay.h>
 
+#include <rex/input/sdl/dualsense_haptics.h>
+
 #include <algorithm>
 #include <cctype>
 #include <cfloat>
 #include <cmath>
+#include <cstdlib>
 #include <fstream>
 #include <mutex>
 
@@ -37,8 +40,8 @@ REXCVAR_DEFINE_INT32(options_menu_focus_row, -1, "UI",
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
 REXCVAR_DEFINE_INT32(options_menu_tab, 0, "UI",
-                     "Options menu tab shown when it opens: 0 Display, 1 Graphics, 2 Audio, "
-                     "3 Controls (follows the last tab used)")
+                     "Options menu tab shown when it opens: 0 Display, 1 Graphics, 2 Controls, "
+                     "3 Updates (follows the last tab used)")
     .range(0, 3)
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
@@ -73,6 +76,41 @@ constexpr ResolutionPreset kResolutions[] = {
 constexpr int kFirstLowEndResolution = 2;
 constexpr int kMaxRenderScale = 4;
 
+// The game's render size for a resolution preset at a picture shape, as the game's aspect hook
+// computes it (FIFA Street 3: the width follows a wider shape, the height a taller one, and no
+// more pixels than 1920 x 1080 in the game's own mode).
+void GameSizeFor(const ResolutionPreset& p, double aspect, int& w, int& h) {
+  w = p.width;
+  h = p.height;
+  if (aspect <= 0.0 || std::abs(aspect - 16.0 / 9.0) < 0.01) {
+    return;
+  }
+  const double a = std::clamp(aspect, 1.2, 4.0);
+  if (a > 16.0 / 9.0) {
+    w = int(std::lround(h * a / 8.0)) * 8;
+  } else {
+    h = int(std::lround(w / a / 8.0)) * 8;
+  }
+  constexpr double kMaxPixels = 1920.0 * 1080.0;
+  if (double(w) * double(h) > kMaxPixels) {
+    h = int(std::sqrt(kMaxPixels / a) / 8.0) * 8;
+    w = int(h * a / 8.0) * 8;
+  }
+}
+
+// A short name for an output height: 1440p, 4K and so on.
+std::string HeightName(int h) {
+  switch (h) {
+    case 720: return "720p";
+    case 1080: return "1080p";
+    case 1440: return "1440p";
+    case 2160: return "4K";
+    case 2880: return "5K";
+    case 4320: return "8K";
+    default: return "";
+  }
+}
+
 const char* const kScreenModes[] = {"Windowed", "Borderless fullscreen", "Exclusive fullscreen"};
 
 // Picture shapes for games that define the aspect_ratio cvar (their render size and UI follow it).
@@ -87,6 +125,16 @@ const AspectChoice kAspects[] = {
     {"16:10", "16:10", "Taller picture (Steam Deck, many laptops); the menus keep 16:9."},
     {"21:9", "21:9 (ultrawide)", "Wider view of the pitch; the menus and HUD keep 16:9."},
     {"32:9", "32:9 (super ultrawide)", "Widest view; the menus and HUD keep 16:9."},
+};
+
+// Button pictures for games that define the button_pictures cvar.
+const AspectChoice kButtonPictures[] = {
+    {"auto", "Auto (your controller)",
+     "The buttons of the first connected controller; Xbox ones with none."},
+    {"xbox", "Xbox (original)", "A, B, X, Y, LB, RB, LT, RT."},
+    {"playstation", "PlayStation", "Cross, circle, square, triangle, L1, R1, L2, R2."},
+    {"nintendo", "Nintendo",
+     "Switch letters for the same buttons (see Nintendo buttons), L, R, ZL, ZR, + and -."},
 };
 
 // Upscaling filter: how the game's picture is fitted to the window (present_effect). Bilinear is
@@ -132,13 +180,51 @@ constexpr AnisoLevel kAniso[] = {
 
 const char* const kFxaa[] = {"none", "fxaa", "fxaa_extreme"};
 
-const char* const kTabs[] = {"Display", "Graphics", "Updates"};
+const char* const kTabs[] = {"Display", "Graphics", "Controls", "Updates"};
+
+// Controls tab choices.
+struct VibrationLevel {
+  const char* label;
+  int strength;  // hid_rumble_strength; 0 = hid_rumble_enabled off
+};
+constexpr VibrationLevel kVibration[] = {
+    {"Off", 0},   {"25%", 25},   {"50%", 50}, {"75%", 75}, {"100% (original)", 100},
+    {"150%", 150}, {"200%", 200},
+};
+constexpr int kVibrationDefault = 4;
+struct NamedValue {
+  const char* label;
+  const char* tooltip;
+  const char* value;
+};
+constexpr NamedValue kTriggerEffects[] = {
+    {"Off (original)", "The triggers feel as on the console.", "off"},
+    {"Resistance (DualSense)", "The DualSense's triggers push back a little, like a real pedal.",
+     "resistance"},
+    {"Vibrate with the game",
+     "The triggers buzz with the game's rumble: DualSense trigger motors, Xbox One / Series "
+     "impulse triggers.",
+     "rumble"},
+};
+constexpr NamedValue kLightBars[] = {
+    {"Controller default", "Left as the controller sets it.", "default"},
+    {"Off", "No light.", "off"},
+    {"White", "", "FFFFFF"},
+    {"Red", "", "FF1010"},
+    {"Blue", "", "1030FF"},
+    {"Green", "", "10C030"},
+    {"Yellow", "", "FFC000"},
+    {"Purple", "", "8020FF"},
+};
+constexpr int kDeadzones[] = {0, 5, 10, 15, 20, 25, 30};
 
 // The cvars LauncherDialog::ApplyLive sets; saved with the rest.
 const std::vector<std::string_view> kLiveCvars = {
     "present_effect",       "present_fsr_sharpness_reduction", "present_cas_additional_sharpness",
     "anisotropic_override", "swap_post_effect",                "show_fps_counter",
-    "show_fps_counter_detail"};
+    "show_fps_counter_detail", "hid_rumble_enabled",            "hid_rumble_strength",
+    "hid_trigger_effect",     "hid_light_bar",                   "hid_nintendo_button_labels",
+    "hid_stick_deadzone"};
 
 // Colours (0-1 RGBA), after FIFA Street 3's own menus: a parchment panel with ragged paint edges,
 // dark ink, the selected row in a red pill. Drawn with shapes only (no game art).
@@ -160,6 +246,19 @@ constexpr ImVec4 kInk{0.24f, 0.18f, 0.13f, 0.92f};  // dark tabs and the title o
 
 constexpr double kOpenSeconds = 0.20;
 constexpr double kCloseSeconds = 0.14;
+
+bool strcasecmp_ascii(std::string_view a, std::string_view b) {
+  if (a.size() != b.size()) {
+    return false;
+  }
+  for (size_t i = 0; i < a.size(); ++i) {
+    if (std::tolower(static_cast<unsigned char>(a[i])) !=
+        std::tolower(static_cast<unsigned char>(b[i]))) {
+      return false;
+    }
+  }
+  return true;
+}
 
 ImVec4 Lerp(const ImVec4& a, const ImVec4& b, float t) {
   return ImVec4(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t,
@@ -330,6 +429,16 @@ void LauncherDialog::LoadFromSettings() {
 
   vsync_index_ = rex::cvar::Query<bool>("vulkan_allow_present_mode_immediate") ? 0 : 1;
 
+  has_button_pictures_ = rex::cvar::GetFlagInfo("button_pictures") != nullptr;
+  if (has_button_pictures_) {
+    const std::string pictures = rex::cvar::Query<std::string>("button_pictures");
+    button_pictures_index_ = 0;
+    for (int i = 0; i < int(std::size(kButtonPictures)); ++i) {
+      if (pictures == kButtonPictures[i].value) {
+        button_pictures_index_ = i;
+      }
+    }
+  }
   has_aspect_ = rex::cvar::GetFlagInfo("aspect_ratio") != nullptr;
   aspect_index_ = 0;
   if (has_aspect_) {
@@ -409,6 +518,40 @@ void LauncherDialog::LoadFromSettings() {
                    ? 0
                    : 1 + std::clamp(rex::cvar::Query<int32_t>("show_fps_counter_detail"), 0, 2);
 
+  has_controls_ = rex::cvar::GetFlagInfo("hid_trigger_effect") != nullptr;
+  if (has_controls_) {
+    const bool rumble = rex::cvar::Query<bool>("hid_rumble_enabled");
+    const int strength = rex::cvar::Query<int32_t>("hid_rumble_strength");
+    vibration_index_ = 0;
+    if (rumble) {
+      vibration_index_ = kVibrationDefault;
+      for (size_t i = 1; i < std::size(kVibration); ++i) {
+        if (kVibration[i].strength == strength) {
+          vibration_index_ = int(i);
+        }
+      }
+    }
+    auto find = [](const auto& table, const std::string& value) {
+      for (size_t i = 0; i < std::size(table); ++i) {
+        if (strcasecmp_ascii(table[i].value, value)) {
+          return int(i);
+        }
+      }
+      return 0;
+    };
+    trigger_index_ = find(kTriggerEffects, rex::cvar::Query<std::string>("hid_trigger_effect"));
+    light_index_ = find(kLightBars, rex::cvar::Query<std::string>("hid_light_bar"));
+    nintendo_index_ = rex::cvar::Query<bool>("hid_nintendo_button_labels") ? 1 : 0;
+    hd_haptics_index_ = rex::cvar::Query<bool>("hid_dualsense_hd_haptics") ? 1 : 0;
+    deadzone_index_ = 0;
+    const int dz = rex::cvar::Query<int32_t>("hid_stick_deadzone");
+    for (size_t i = 0; i < std::size(kDeadzones); ++i) {
+      if (kDeadzones[i] == dz) {
+        deadzone_index_ = int(i);
+      }
+    }
+  }
+
   tab_ = std::clamp(rex::cvar::Query<int32_t>("options_menu_tab"), 0, TabCount() - 1);
 
   if (!options_.update_check_cvar.empty()) {
@@ -435,6 +578,35 @@ void LauncherDialog::ApplyLive() {
     rex::cvar::SetFlagByName("show_fps_counter_detail", std::to_string(fps_index_ - 1));
   }
   rex::cvar::SetFlagByName("show_fps_counter", fps_index_ > 0 ? "true" : "false");
+  if (has_controls_) {
+    const auto& v = kVibration[vibration_index_];
+    rex::cvar::SetFlagByName("hid_rumble_enabled", v.strength > 0 ? "true" : "false");
+    if (v.strength > 0) {
+      rex::cvar::SetFlagByName("hid_rumble_strength", std::to_string(v.strength));
+    }
+    rex::cvar::SetFlagByName("hid_trigger_effect", kTriggerEffects[trigger_index_].value);
+    rex::cvar::SetFlagByName("hid_light_bar", kLightBars[light_index_].value);
+    rex::cvar::SetFlagByName("hid_nintendo_button_labels", nintendo_index_ ? "true" : "false");
+    rex::cvar::SetFlagByName("hid_stick_deadzone", std::to_string(kDeadzones[deadzone_index_]));
+  }
+}
+
+std::string LauncherDialog::ConnectedPads() const {
+  int count = 0;
+  std::string out;
+  if (SDL_WasInit(SDL_INIT_GAMEPAD)) {
+    if (SDL_JoystickID* ids = SDL_GetGamepads(&count)) {
+      for (int i = 0; i < count; ++i) {
+        const char* name = SDL_GetGamepadNameForID(ids[i]);
+        if (!out.empty()) {
+          out += ", ";
+        }
+        out += name ? name : "Controller";
+      }
+      SDL_free(ids);
+    }
+  }
+  return out.empty() ? std::string("None found (keyboard: see the readme)") : out;
 }
 
 void LauncherDialog::SetGame(const std::filesystem::path& path) {
@@ -604,6 +776,13 @@ void LauncherDialog::SaveForNextStart() {
   table.insert_or_assign("draw_resolution_scale_x", int64_t(scale));
   table.insert_or_assign("draw_resolution_scale_y", int64_t(scale));
   table.insert_or_assign("video_mode_refresh_rate", double(FrameRates()[frame_rate_index_]));
+  if (has_controls_) {
+    table.insert_or_assign("hid_dualsense_hd_haptics", hd_haptics_index_ == 1);
+  }
+  if (has_button_pictures_) {
+    table.insert_or_assign("button_pictures",
+                           std::string(kButtonPictures[button_pictures_index_].value));
+  }
   if (has_aspect_) {
     table.insert_or_assign("aspect_ratio", std::string(kAspects[aspect_index_].value));
   }
@@ -639,8 +818,14 @@ void LauncherDialog::SaveAll() {
   }
   rex::cvar::SetFlagByName("draw_resolution_scale_x", std::to_string(scale_index_ + 1));
   rex::cvar::SetFlagByName("draw_resolution_scale_y", std::to_string(scale_index_ + 1));
+  if (has_controls_) {
+    rex::cvar::SetFlagByName("hid_dualsense_hd_haptics", hd_haptics_index_ ? "true" : "false");
+  }
   rex::cvar::SetFlagByName("video_mode_refresh_rate",
                            std::to_string(FrameRates()[frame_rate_index_]));
+  if (has_button_pictures_) {
+    rex::cvar::SetFlagByName("button_pictures", kButtonPictures[button_pictures_index_].value);
+  }
   if (has_aspect_) {
     rex::cvar::SetFlagByName("aspect_ratio", kAspects[aspect_index_].value);
   }
@@ -658,8 +843,14 @@ void LauncherDialog::SaveAll() {
                                            "draw_resolution_scale_x",
                                            "draw_resolution_scale_y",
                                            "video_mode_refresh_rate"};
+    if (has_controls_) {
+      names.push_back("hid_dualsense_hd_haptics");
+    }
     if (!game_path_.empty()) {
       names.push_back("game_data_root");
+    }
+    if (has_button_pictures_) {
+      names.push_back("button_pictures");
     }
     if (has_aspect_) {
       names.push_back("aspect_ratio");
@@ -699,11 +890,35 @@ void LauncherDialog::PollGamepad(ImGuiIO& io) {
     return;
   }
   io.BackendFlags |= ImGuiBackendFlags_HasGamepad;
+  switch (SDL_GetGamepadType(pad)) {
+    case SDL_GAMEPAD_TYPE_PS3:
+    case SDL_GAMEPAD_TYPE_PS4:
+    case SDL_GAMEPAD_TYPE_PS5:
+      pad_family_ = PadFamily::kPlayStation;
+      break;
+    case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_PRO:
+    case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_LEFT:
+    case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_RIGHT:
+    case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_PAIR:
+      pad_family_ = PadFamily::kNintendo;
+      break;
+    default:
+      pad_family_ = PadFamily::kXbox;
+      break;
+  }
+  // As the game gets it (hid_nintendo_button_labels): on a Nintendo pad by label, A (right)
+  // confirms and B (bottom) goes back.
+  pad_swap_ab_ = rex::cvar::Query<bool>("hid_nintendo_button_labels") &&
+                 SDL_GetGamepadButtonLabel(pad, SDL_GAMEPAD_BUTTON_SOUTH) ==
+                     SDL_GAMEPAD_BUTTON_LABEL_B;
+  const SDL_GamepadButton confirm =
+      pad_swap_ab_ ? SDL_GAMEPAD_BUTTON_EAST : SDL_GAMEPAD_BUTTON_SOUTH;
+  const SDL_GamepadButton back = pad_swap_ab_ ? SDL_GAMEPAD_BUTTON_SOUTH : SDL_GAMEPAD_BUTTON_EAST;
   auto button = [&](ImGuiKey key, SDL_GamepadButton b) {
     io.AddKeyEvent(key, SDL_GetGamepadButton(pad, b));
   };
-  button(ImGuiKey_GamepadFaceDown, SDL_GAMEPAD_BUTTON_SOUTH);
-  button(ImGuiKey_GamepadFaceRight, SDL_GAMEPAD_BUTTON_EAST);
+  button(ImGuiKey_GamepadFaceDown, confirm);
+  button(ImGuiKey_GamepadFaceRight, back);
   button(ImGuiKey_GamepadFaceLeft, SDL_GAMEPAD_BUTTON_WEST);
   button(ImGuiKey_GamepadFaceUp, SDL_GAMEPAD_BUTTON_NORTH);
   button(ImGuiKey_GamepadDpadUp, SDL_GAMEPAD_BUTTON_DPAD_UP);
@@ -711,7 +926,7 @@ void LauncherDialog::PollGamepad(ImGuiIO& io) {
   button(ImGuiKey_GamepadDpadLeft, SDL_GAMEPAD_BUTTON_DPAD_LEFT);
   button(ImGuiKey_GamepadDpadRight, SDL_GAMEPAD_BUTTON_DPAD_RIGHT);
   button(ImGuiKey_GamepadStart, SDL_GAMEPAD_BUTTON_START);
-  const bool b_down = SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_EAST);
+  const bool b_down = SDL_GetGamepadButton(pad, back);
   if (options_.in_game && b_down && !pad_b_was_down_ &&
       !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId)) {
     close_requested_ = true;
@@ -809,6 +1024,84 @@ bool LauncherDialog::DrawCombo(const char* id, int& index, const std::vector<Cho
   return changed;
 }
 
+std::vector<LauncherDialog::ResolutionOption> LauncherDialog::ResolutionOptions() const {
+  double aspect = 16.0 / 9.0;
+  if (has_aspect_) {
+    const std::string_view value = kAspects[aspect_index_].value;
+    if (value == "auto") {
+      if (display_index_ >= 0 && display_index_ < int(displays_.size()) &&
+          displays_[display_index_].height > 0) {
+        aspect = double(displays_[display_index_].width) / displays_[display_index_].height;
+      }
+    } else if (value == "21:9") {
+      aspect = 64.0 / 27.0;  // as the game reads it: 2560 x 1080 displays
+    } else {
+      const auto colon = value.find(':');
+      const double x = std::atof(std::string(value.substr(0, colon)).c_str());
+      const double y = std::atof(std::string(value.substr(colon + 1)).c_str());
+      if (x > 0.0 && y > 0.0) {
+        aspect = x / y;
+      }
+    }
+  }
+  const int presets = has_render_height_ ? int(std::size(kResolutions)) : kFirstLowEndResolution;
+  std::vector<ResolutionOption> out;
+  for (int p = 0; p < presets; ++p) {
+    // Low-end sizes only at 1x: scaled up they are just a slower way to an existing size.
+    const int max_scale = p >= kFirstLowEndResolution ? 1 : kMaxRenderScale;
+    for (int scale = 1; scale <= max_scale; ++scale) {
+      int w = 0, h = 0;
+      GameSizeFor(kResolutions[p], aspect, w, h);
+      ResolutionOption o;
+      o.preset = p;
+      o.scale = scale;
+      o.width = w * scale;
+      o.height = h * scale;
+      const bool current = p == resolution_index_ && scale == scale_index_ + 1;
+      bool duplicate = false;
+      for (auto& e : out) {
+        if (e.width == o.width && e.height == o.height) {
+          duplicate = true;
+          // Keep the one in use, so opening the menu never changes the setting.
+          if (current) {
+            e = o;
+          }
+        }
+      }
+      if (!duplicate) {
+        out.push_back(o);
+      }
+    }
+  }
+  std::sort(out.begin(), out.end(), [](const ResolutionOption& a, const ResolutionOption& b) {
+    return double(a.width) * a.height < double(b.width) * b.height;
+  });
+  const double base_pixels = 1280.0 * 720.0;
+  for (auto& o : out) {
+    const auto& preset = kResolutions[o.preset];
+    std::string name = HeightName(o.height);
+    if (o.preset >= kFirstLowEndResolution) {
+      name = o.height <= 360 ? "very weak GPUs" : "weak GPUs";
+    }
+    if (o.preset == 0 && o.scale == 1) {
+      name = name.empty() ? "original" : name + ", original";
+    }
+    o.label = fmt::format("{} x {}{}", o.width, o.height, name.empty() ? "" : "  (" + name + ")");
+    const double cost = double(o.width) * o.height / base_pixels;
+    if (o.preset >= kFirstLowEndResolution) {
+      o.tooltip = preset.tooltip;
+    } else if (o.scale == 1) {
+      o.tooltip = fmt::format("{} Draws {} x {} directly.", preset.tooltip, o.width, o.height);
+    } else {
+      o.tooltip = fmt::format(
+          "The game's {} mode drawn {}x larger, so the picture, HUD and menus are all sharper; "
+          "about {:.0f}x the GPU work of 720p.",
+          preset.resolution, o.scale, cost);
+    }
+  }
+  return out;
+}
+
 std::vector<int> LauncherDialog::FrameRates() const {
   std::vector<int> rates = {60, 120, 144, 165, 240};
   if (!displays_.empty()) {
@@ -890,7 +1183,8 @@ void LauncherDialog::OnDraw(ImGuiIO& io) {
 
   const ImVec2 display = io.DisplaySize;
   // Laid out for 1080p; scaled with the window, kept readable on the Deck's 800p panel.
-  const float s = std::clamp(display.y / 1080.0f, 0.75f, 3.0f);
+  // At 720 lines the launcher's page only fits a little smaller.
+  const float s = std::clamp(display.y / 1080.0f, display.y < 760.0f ? 0.70f : 0.75f, 3.0f);
   ImGuiDrawer* drawer = imgui_drawer();
   ImFont* font = drawer->ui_font();
   ImFont* font_semibold = drawer->ui_font_semibold() ? drawer->ui_font_semibold() : font;
@@ -996,7 +1290,7 @@ void LauncherDialog::OnDraw(ImGuiIO& io) {
       ImGui::PopStyleColor();
       ImGui::SameLine();
       if (ImGui::SmallButton("Updates")) {
-        tab_request_ = 2;
+        tab_request_ = 3;
       }
     }
   }
@@ -1034,10 +1328,22 @@ void LauncherDialog::OnDraw(ImGuiIO& io) {
                         hgt * 0.5f);
       const ImVec2 c(p0.x + hgt * 0.5f, p0.y + hgt * 0.5f);
       dl->AddCircleFilled(c, 9.0f * s, ImGui::GetColorU32(kTextLight));
-      const float gs = 13.0f * s;
-      const ImVec2 gsz = font_bold->CalcTextSizeA(gs, FLT_MAX, 0.0f, "A");
-      dl->AddText(font_bold, gs, ImVec2(c.x - gsz.x * 0.5f, c.y - gsz.y * 0.5f),
-                  ImGui::GetColorU32(kAccent), "A");
+      if (pad_family_ == PadFamily::kPlayStation) {
+        // The cross button.
+        const float r = 4.2f * s;
+        dl->AddLine(ImVec2(c.x - r, c.y - r), ImVec2(c.x + r, c.y + r),
+                    ImGui::GetColorU32(kAccent), 2.2f * s);
+        dl->AddLine(ImVec2(c.x - r, c.y + r), ImVec2(c.x + r, c.y - r),
+                    ImGui::GetColorU32(kAccent), 2.2f * s);
+      } else {
+        // Xbox A; on a Nintendo pad the confirm button's own label.
+        const char* glyph =
+            pad_family_ == PadFamily::kNintendo && !pad_swap_ab_ ? "B" : "A";
+        const float gs = 13.0f * s;
+        const ImVec2 gsz = font_bold->CalcTextSizeA(gs, FLT_MAX, 0.0f, glyph);
+        dl->AddText(font_bold, gs, ImVec2(c.x - gsz.x * 0.5f, c.y - gsz.y * 0.5f),
+                    ImGui::GetColorU32(kAccent), glyph);
+      }
       ImGui::SetCursorPosX(ImGui::GetCursorPosX() + hgt * 0.5f + 16.0f * s);
       ImGui::PushStyleColor(ImGuiCol_Text, kTextLight);
     }
@@ -1174,7 +1480,7 @@ void LauncherDialog::OnDraw(ImGuiIO& io) {
 
   const float row_h = ImGui::GetFrameHeight() + ImGui::GetStyle().ItemSpacing.y;
   ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0, 0, 0, 0));
-  ImGui::BeginChild("##tabbody", ImVec2(content_w, row_h * 7.0f + 8.0f * s),
+  ImGui::BeginChild("##tabbody", ImVec2(content_w, row_h * 8.0f + 8.0f * s),
                     ImGuiChildFlags_NavFlattened, ImGuiWindowFlags_NoScrollbar);
   ImGui::Dummy(ImVec2(0, 4.0f * s));
   first_tab_row_ = row_counter_;
@@ -1248,28 +1554,24 @@ void LauncherDialog::OnDraw(ImGuiIO& io) {
 
   } else if (tab_ == 1) {
     // Graphics.
+    // One list of the sizes the game draws at: the game's 720p / 1080p mode (or a low-end size)
+    // times the render scale, sorted by size, each size once (the lower scale wins). The HUD and
+    // menus are drawn at this size too, so they stay sharp.
+    const auto options = ResolutionOptions();
     std::vector<Choice> resolutions;
-    for (size_t i = 0; i < std::size(kResolutions); ++i) {
-      if (int(i) >= kFirstLowEndResolution && !has_render_height_) {
-        break;
+    int selected = -1;
+    for (size_t i = 0; i < options.size(); ++i) {
+      resolutions.push_back({options[i].label, options[i].tooltip});
+      if (options[i].preset == resolution_index_ && options[i].scale == scale_index_ + 1) {
+        selected = int(i);
       }
-      resolutions.push_back({kResolutions[i].label, kResolutions[i].tooltip});
     }
-    row_label("Game resolution", Applies::kRestart);
-    DrawCombo("##resolution", resolution_index_, resolutions, true, field_w);
-
-    const auto& base = kResolutions[resolution_index_];
-    std::vector<Choice> scales;
-    for (int scale = 1; scale <= kMaxRenderScale; ++scale) {
-      std::string label = fmt::format("{}x  ({} x {}{})", scale, base.width * scale,
-                                      base.height * scale, scale == 1 ? ", native" : "");
-      scales.push_back({std::move(label),
-                        scale == 1 ? "Draws at the game resolution."
-                                   : "Draws everything larger, then fits it to the screen: a "
-                                     "sharper picture for more GPU work."});
+    int pick = std::max(selected, 0);
+    row_label("Resolution", Applies::kRestart);
+    if (DrawCombo("##resolution", pick, resolutions, true, field_w)) {
+      resolution_index_ = options[pick].preset;
+      scale_index_ = options[pick].scale - 1;
     }
-    row_label("Render scale", Applies::kRestart);
-    DrawCombo("##scale", scale_index_, scales, true, field_w);
 
     std::vector<Choice> upscalers;
     for (const auto& u : kUpscalers) {
@@ -1346,7 +1648,88 @@ void LauncherDialog::OnDraw(ImGuiIO& io) {
     }
     row_label("Frame rate", Applies::kRestart);
     DrawCombo("##framerate", frame_rate_index_, frame_rates, true, field_w);
-  } else if (options_.update_notice) {
+  } else if (tab_ == 2) {
+    // Controls: vibration and the extras of PlayStation / Nintendo / Xbox One pads (SDL input).
+    std::vector<Choice> vibration;
+    for (const auto& v : kVibration) {
+      vibration.push_back(
+          {v.label, v.strength == 0 ? "No vibration."
+                                    : v.strength == 100
+                                          ? "The game's own vibration, as on the console."
+                                          : "The game's vibration, weaker or stronger."});
+    }
+    row_label("Vibration", Applies::kNow);
+    const float test_w = 92.0f * s;
+    if (DrawCombo("##vibration", vibration_index_, vibration, true,
+                  field_w - test_w - ImGui::GetStyle().ItemSpacing.x)) {
+      ApplyLive();
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Test##rumble", ImVec2(test_w, 0))) {
+      // Through the game's own rumble path, so strength and trigger effects apply.
+      rex::cvar::InvokeCommand("hid_test_rumble", "");
+    }
+    if (ImGui::GetIO().NavVisible ? ImGui::IsItemFocused() : ImGui::IsItemHovered()) {
+      hot_row_next_ = current_row_;
+    }
+    std::vector<Choice> triggers;
+    for (const auto& t : kTriggerEffects) {
+      triggers.push_back({t.label, t.tooltip});
+    }
+    row_label("Trigger effects", Applies::kNow);
+    if (DrawCombo("##triggers", trigger_index_, triggers, true, field_w)) {
+      ApplyLive();
+    }
+    std::vector<Choice> lights;
+    for (const auto& l : kLightBars) {
+      lights.push_back({l.label, *l.tooltip ? l.tooltip : "DualSense and DualShock 4 light bar."});
+    }
+    row_label("Light bar", Applies::kNow);
+    if (DrawCombo("##lightbar", light_index_, lights, true, field_w)) {
+      ApplyLive();
+    }
+    if (has_button_pictures_) {
+      std::vector<Choice> pictures;
+      for (const AspectChoice& p : kButtonPictures) {
+        pictures.push_back({p.label, p.tooltip});
+      }
+      row_label("Button pictures", Applies::kRestart);
+      DrawCombo("##buttonpictures", button_pictures_index_, pictures, true, field_w);
+    }
+    row_label("Nintendo buttons", Applies::kNow);
+    if (DrawCombo("##nintendo", nintendo_index_,
+                  {{"By position (original)",
+                    "Switch Pro / Joy-Con: the bottom button confirms, as on an Xbox pad."},
+                   {"By label", "Switch Pro / Joy-Con: A confirms and B goes back, as on a "
+                                "Switch (also in this menu)."}},
+                  true, field_w)) {
+      ApplyLive();
+    }
+    std::vector<Choice> deadzones;
+    for (const int d : kDeadzones) {
+      deadzones.push_back(
+          {d == 0 ? std::string("Game's own (original)") : fmt::format("{}%", d),
+           d == 0 ? "Only the game's own deadzone."
+                  : "Ignores small stick movements: for worn sticks that drift."});
+    }
+    row_label("Stick deadzone", Applies::kNow);
+    if (DrawCombo("##deadzone", deadzone_index_, deadzones, true, field_w)) {
+      ApplyLive();
+    }
+    const std::string haptics_now = "Now: " + rex::input::sdl::HapticsStatus();
+    row_label("HD haptics", Applies::kRestart);
+    DrawCombo("##hdhaptics", hd_haptics_index_,
+              {{"Off", "DualSense HD haptics off: standard rumble on every controller.\n" + haptics_now},
+               {"DualSense (needs renhdrum.dll)",
+                "A DualSense plays the rumble on its voice coils, like a PS5 game: a low thump "
+                "on the left, a fast buzz on the right. Needs renhdrum.dll (RenHDrum 0.7.2) "
+                "beside the game; Windows; Steam Input off for this game.\n" +
+                    haptics_now}},
+              true, field_w);
+    row_label("Controllers");
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted(ConnectedPads().c_str());
+  } else if (tab_ == 3 && options_.update_notice) {
     // Updates: what this is, what's newest, and the choice to install it.
     using UpdateState = UpdateNotice::State;
     UpdateState state;

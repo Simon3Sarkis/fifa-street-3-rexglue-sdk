@@ -87,7 +87,10 @@ class LauncherDialog final : public ImGuiDialog {
   };
 
   // Display, Graphics, and Updates when the app has an updater (Options::update_notice).
-  int TabCount() const { return options_.update_notice ? 3 : 2; }
+  // Display, Graphics, Controls, and Updates when the app has an updater.
+  int TabCount() const { return options_.update_notice ? 4 : 3; }
+  // The controllers SDL sees, by name, for the Controls tab.
+  std::string ConnectedPads() const;
   void LoadFromSettings();
   void SetGame(const std::filesystem::path& path);
   void OpenPicker(bool folder);  // a disc image file, or an extracted game folder
@@ -105,6 +108,17 @@ class LauncherDialog final : public ImGuiDialog {
   // Frame rates offered: 60 (the console), the common display rates up to 240, and the current
   // display's own rate.
   std::vector<int> FrameRates() const;
+  // The sizes offered in the Resolution list: a game resolution preset times a render scale,
+  // sized for the picture shape chosen, smallest first, each size once.
+  struct ResolutionOption {
+    int preset = 0;  // into kResolutions in the .cpp
+    int scale = 1;
+    int width = 0;
+    int height = 0;
+    std::string label;
+    std::string tooltip;
+  };
+  std::vector<ResolutionOption> ResolutionOptions() const;
 
   Window* window_;
   Options options_;
@@ -124,6 +138,8 @@ class LauncherDialog final : public ImGuiDialog {
   int resolution_index_ = 0;   // see kResolutions in the .cpp
   int scale_index_ = 0;        // render scale - 1 (1x..4x)
   int aspect_index_ = 0;       // see kAspects in the .cpp (0 = 16:9, the original)
+  bool has_button_pictures_ = false;  // the game defines the button_pictures cvar
+  int button_pictures_index_ = 0;     // see kButtonPictures
   bool has_aspect_ = false;    // the game defines the aspect_ratio cvar
   bool has_render_height_ = false;  // the game defines render_height (low-end sizes)
   int frame_rate_index_ = 0;   // into FrameRates() (0 = 60, as on the console)
@@ -135,6 +151,18 @@ class LauncherDialog final : public ImGuiDialog {
   int tab_ = 0;                // Display, Graphics, Audio, Controls
   int tab_request_ = -1;       // tab to select on the next frame (LB / RB, PgUp / PgDn)
   int update_check_index_ = 1; // 0 off, 1 on (Options::update_check_cvar)
+  // Controls tab (SDL input's hid_* settings).
+  bool has_controls_ = false;
+  int vibration_index_ = 4;    // see kVibration in the .cpp (4 = 100%, the original)
+  int trigger_index_ = 0;      // see kTriggerEffects
+  int light_index_ = 0;        // see kLightBars
+  int nintendo_index_ = 0;     // 0 by position, 1 by label
+  int deadzone_index_ = 0;     // see kDeadzones (0 = the game's own)
+  int hd_haptics_index_ = 1;   // hid_dualsense_hd_haptics (restart)
+  // The controller driving the menu: its family picks the confirm glyph.
+  enum class PadFamily { kXbox, kPlayStation, kNintendo };
+  PadFamily pad_family_ = PadFamily::kXbox;
+  bool pad_swap_ab_ = false;   // Nintendo pad by label: A (right) confirms
 
   bool pad_opened_ = false;
   bool first_frame_ = true;

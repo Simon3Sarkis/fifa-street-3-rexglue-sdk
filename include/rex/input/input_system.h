@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <thread>
 /**
  ******************************************************************************
  * Xenia : Xbox 360 Emulator Research Project                                 *
@@ -126,6 +127,10 @@ class InputSystem : public system::IInputSystem {
   std::vector<CachedCapabilities> cached_capabilities_;
 
   std::unique_ptr<InputScript> script_;
+  // Plays the script's user 0 into the virtual test pad (sdl/virtual_pad.h) on its own clock, so it
+  // keeps going while a host menu holds the guest.
+  std::thread virtual_pad_pump_;
+  std::atomic<bool> virtual_pad_pump_stop_{false};
 };
 
 /// Create a default InputSystem with SDL + NOP drivers.
