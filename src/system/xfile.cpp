@@ -155,15 +155,17 @@ X_STATUS XFile::ReadInternal(uint32_t buffer_guest_address, uint32_t buffer_leng
                                         memory::PageAccess::kReadWrite) {
           result = X_STATUS_ACCESS_VIOLATION;
         } else {
-          result = file_->ReadSync(
-              std::span<uint8_t>(
-                  buffer_physical_heap
-                      ? memory()->TranslatePhysical(
-                            buffer_physical_heap->GetPhysicalAddress(buffer_guest_address))
-                      : memory()->TranslateVirtual(buffer_guest_address),
-                  buffer_length),
-              size_t(byte_offset), &bytes_read);
+          const std::span<uint8_t> buffer(
+              buffer_physical_heap
+                  ? memory()->TranslatePhysical<uint8_t*>(
+                        buffer_physical_heap->GetPhysicalAddress(buffer_guest_address))
+                  : memory()->TranslateVirtual<uint8_t*>(buffer_guest_address),
+              buffer_length);
+          result = file_->ReadSync(buffer, size_t(byte_offset), &bytes_read);
           if (XSUCCEEDED(result)) {
+            if (file_->entry() && file_->entry()->read_filter()) {
+              file_->entry()->read_filter()(size_t(byte_offset), buffer.first(bytes_read));
+            }
             if (buffer_physical_heap) {
               buffer_physical_heap->TriggerCallbacks(
                   rex::thread::global_critical_region::AcquireDirect(), buffer_guest_address,

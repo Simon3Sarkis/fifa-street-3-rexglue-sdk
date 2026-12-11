@@ -12,7 +12,9 @@
 #pragma once
 
 #include <filesystem>
+#include <functional>
 #include <memory>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -123,6 +125,13 @@ class Entry {
   // file->Destroy()
   virtual X_STATUS Open(uint32_t desired_access, File** out_file) = 0;
 
+  /// Lets the host change what the guest reads from this file (the file itself stays as it is):
+  /// called after each guest read with the offset and the bytes read. Set it before the guest
+  /// runs. Host-side reads (File::ReadSync) are not filtered.
+  using ReadFilter = std::function<void(size_t offset, std::span<uint8_t> data)>;
+  void SetReadFilter(ReadFilter filter) { read_filter_ = std::move(filter); }
+  const ReadFilter& read_filter() const { return read_filter_; }
+
   virtual bool can_map() const { return false; }
   virtual std::unique_ptr<memory::MappedMemory> OpenMapped(memory::MappedMemory::Mode mode,
                                                            size_t offset = 0, size_t length = 0) {
@@ -151,6 +160,7 @@ class Entry {
     return X_STATUS_NOT_SUPPORTED;
   }
 
+  ReadFilter read_filter_;
   rex::thread::global_critical_region global_critical_region_;
   Device* device_;
   Entry* parent_;
