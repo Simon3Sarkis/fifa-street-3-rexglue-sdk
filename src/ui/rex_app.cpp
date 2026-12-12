@@ -581,10 +581,8 @@ bool ReXApp::ConstructRuntime(const PathConfig& paths) {
     return false;
   }
 
-  if (REXCVAR_GET(frame_rate_match_display) && window_) {
-    const double rate = ui::EvenFrameRateForGameDisplay();
-    REXCVAR_SET(video_mode_refresh_rate, rate);
-    REXLOG_INFO("Frame rate: {:.2f} FPS, matched to the display", rate);
+  if (window_) {
+    ui::ResolveFrameRateForDisplay();
   }
 
   game_data_root_ = paths.game_data_root;

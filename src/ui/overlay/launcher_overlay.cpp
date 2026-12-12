@@ -81,27 +81,38 @@ constexpr ResolutionPreset kResolutions[] = {
 };
 constexpr int kFirstLowEndResolution = 2;
 constexpr int kMaxRenderScale = 4;
+constexpr int kAutomaticFrameRate = -1;
 
 // The game's render size for a resolution preset at a picture shape, as the game's aspect hook
-// computes it (FIFA Street 3: the width follows a wider shape, the height a taller one, and no
-// more pixels than 1920 x 1080 in the game's own mode).
-void GameSizeFor(const ResolutionPreset& p, double aspect, int& w, int& h) {
+// computes it (FIFA Street 3: the width follows a wider shape, the height a taller one), times the
+// render scale. The game has no memory for more pixels than 1920 x 1080, so a 1080p size above that
+// is drawn as 720 or 540 lines at a larger scale (the same rule as the game's PlanRenderSize).
+void DrawnSizeFor(const ResolutionPreset& p, double aspect, int scale, int& w, int& h) {
   w = p.width;
   h = p.height;
   if (aspect <= 0.0 || std::abs(aspect - 16.0 / 9.0) < 0.01) {
+    w *= scale;
+    h *= scale;
     return;
   }
   const double a = std::clamp(aspect, 1.2, 4.0);
-  if (a > 16.0 / 9.0) {
-    w = int(std::lround(h * a / 8.0)) * 8;
-  } else {
-    h = int(std::lround(w / a / 8.0)) * 8;
+  auto shape = [a, &w, &h]() {
+    if (a > 16.0 / 9.0) {
+      w = int(std::lround(h * a / 8.0)) * 8;
+    } else {
+      h = int(std::lround(w / a / 8.0)) * 8;
+    }
+  };
+  shape();
+  if (double(w) * double(h) > 1920.0 * 1080.0) {
+    const int lines = p.height * scale;
+    h = lines % 720 == 0 ? 720 : 540;
+    w = h * 16 / 9;
+    scale = lines / h;
+    shape();
   }
-  constexpr double kMaxPixels = 1920.0 * 1080.0;
-  if (double(w) * double(h) > kMaxPixels) {
-    h = int(std::sqrt(kMaxPixels / a) / 8.0) * 8;
-    w = int(h * a / 8.0) * 8;
-  }
+  w *= scale;
+  h *= scale;
 }
 
 // A short name for an output height: 1440p, 4K and so on.
@@ -479,6 +490,11 @@ void SettingsModel::LoadFromSettings() {
   frame_rate_ = Setting<bool>("frame_rate_match_display")
                     ? 0
                     : int(std::lround(Setting<double>("video_mode_refresh_rate")));
+  if (frame_rate_ != 0 &&
+      (defaults_.empty() ? FrameRateIsAutomatic()
+                         : frame_rate_ == 60 && Setting<bool>("frame_rate_even"))) {
+    frame_rate_ = kAutomaticFrameRate;
+  }
   has_smooth_pacing_ = rex::cvar::GetFlagInfo("smooth_frame_pacing") != nullptr;
   if (has_smooth_pacing_) {
     smooth_pacing_index_ = Setting<bool>("smooth_frame_pacing") ? 1 : 0;
@@ -641,8 +657,8 @@ void SettingsModel::RestoreDefaults() {
   std::vector<std::string_view> names = {
       "fullscreen", "fullscreen_mode", "fullscreen_refresh_rate",
       "vulkan_allow_present_mode_immediate", "button_pictures", "aspect_ratio",
-      "video_mode_refresh_rate", "frame_rate_match_display", "async_shader_compilation",
-      "resolution", "render_height", "draw_resolution_scale_x",
+      "video_mode_refresh_rate", "frame_rate_match_display", "frame_rate_even",
+      "async_shader_compilation", "resolution", "render_height", "draw_resolution_scale_x",
       "hid_dualsense_hd_haptics", "audio_force_stereo"};
   names.insert(names.end(), kLiveCvars.begin(), kLiveCvars.end());
   for (std::string_view name : names) {
@@ -965,7 +981,8 @@ void SettingsModel::SaveForNextStart() {
   table.insert_or_assign("draw_resolution_scale_x", int64_t(scale));
   table.insert_or_assign("draw_resolution_scale_y", int64_t(scale));
   table.insert_or_assign("frame_rate_match_display", frame_rate_ == 0);
-  table.insert_or_assign("video_mode_refresh_rate", double(frame_rate_ ? frame_rate_ : 60));
+  table.insert_or_assign("frame_rate_even", frame_rate_ == kAutomaticFrameRate);
+  table.insert_or_assign("video_mode_refresh_rate", double(frame_rate_ > 0 ? frame_rate_ : 60));
   table.insert_or_assign("async_shader_compilation", async_shaders_index_ == 1);
   if (has_controls_) {
     table.insert_or_assign("hid_dualsense_hd_haptics", hd_haptics_index_ == 1);
@@ -1014,8 +1031,10 @@ void SettingsModel::SaveAll() {
     rex::cvar::SetFlagByName("hid_dualsense_hd_haptics", hd_haptics_index_ ? "true" : "false");
   }
   rex::cvar::SetFlagByName("frame_rate_match_display", frame_rate_ == 0 ? "true" : "false");
+  rex::cvar::SetFlagByName("frame_rate_even",
+                           frame_rate_ == kAutomaticFrameRate ? "true" : "false");
   rex::cvar::SetFlagByName("video_mode_refresh_rate",
-                           std::to_string(frame_rate_ ? frame_rate_ : 60));
+                           std::to_string(frame_rate_ > 0 ? frame_rate_ : 60));
   rex::cvar::SetFlagByName("async_shader_compilation", async_shaders_index_ ? "true" : "false");
   if (has_button_pictures_) {
     rex::cvar::SetFlagByName("button_pictures", kButtonPictures[button_pictures_index_].value);
@@ -1039,6 +1058,7 @@ void SettingsModel::SaveAll() {
                                            "draw_resolution_scale_y",
                                            "video_mode_refresh_rate",
                                            "frame_rate_match_display",
+                                           "frame_rate_even",
                                            "async_shader_compilation",
                                            "audio_force_stereo"};
     if (has_controls_) {
@@ -1249,12 +1269,12 @@ std::vector<SettingsModel::ResolutionOption> SettingsModel::ResolutionOptions() 
     const int max_scale = p >= kFirstLowEndResolution ? 1 : kMaxRenderScale;
     for (int scale = 1; scale <= max_scale; ++scale) {
       int w = 0, h = 0;
-      GameSizeFor(kResolutions[p], aspect, w, h);
+      DrawnSizeFor(kResolutions[p], aspect, scale, w, h);
       ResolutionOption o;
       o.preset = p;
       o.scale = scale;
-      o.width = w * scale;
-      o.height = h * scale;
+      o.width = w;
+      o.height = h;
       const bool current = p == resolution_index_ && scale == scale_index_ + 1;
       bool duplicate = false;
       for (auto& e : out) {
@@ -1301,7 +1321,7 @@ std::vector<SettingsModel::ResolutionOption> SettingsModel::ResolutionOptions() 
 }
 
 std::vector<int> SettingsModel::FrameRates() const {
-  std::vector<int> rates = {0, 60, 120, 144, 165, 240};
+  std::vector<int> rates = {kAutomaticFrameRate, 0, 60, 120, 144, 165, 240};
   // The display's own rate and its whole fractions: every frame stays up for the same number of
   // refreshes (60 FPS on a 144 Hz display alternates between 2 and 3).
   const float hz = displays_.empty() ? 0.0f : displays_[display_index_].refresh_hz;
@@ -1321,7 +1341,7 @@ std::vector<int> SettingsModel::FrameRates() const {
 int SettingsModel::FrameRateIndex() const {
   const auto rates = FrameRates();
   const auto it = std::find(rates.begin(), rates.end(), frame_rate_);
-  return it == rates.end() ? 1 : int(it - rates.begin());
+  return it == rates.end() ? 0 : int(it - rates.begin());
 }
 
 int SettingsModel::DisplayHz() const {
@@ -1329,8 +1349,13 @@ int SettingsModel::DisplayHz() const {
 }
 
 std::string SettingsModel::FrameRateLabel(int rate) const {
-  if (rate) {
+  if (rate > 0) {
     return fmt::format("{} FPS", rate);
+  }
+  if (rate == kAutomaticFrameRate) {
+    const double hz = displays_.empty() ? 0.0 : displays_[display_index_].refresh_hz;
+    return fmt::format("Automatic ({:.4g})",
+                       variable_refresh_index_ ? 60.0 : EvenFrameRateNear60(hz));
   }
   return DisplayHz() ? fmt::format("Match display ({})",
                                    std::lround(EvenFrameRateFor(displays_[display_index_].refresh_hz)))
@@ -1437,11 +1462,11 @@ std::vector<SettingsModel::Row> SettingsModel::Rows() const {
     }
     add("Performance", "frame_rate", "Frame rate",
         DisplayHz() > 60
-            ? fmt::format("60 as on the console. Smoothest on your display: rates that divide its "
-                          "{} Hz evenly. The game keeps its normal speed.",
+            ? fmt::format("Automatic: 60 as on the console, or the nearest rate above it that your "
+                          "{} Hz display shows evenly. The game keeps its normal speed.",
                           DisplayHz())
-            : std::string("60 as on the console. Higher rates need a display that runs at them; "
-                          "the game keeps its normal speed."),
+            : std::string("Automatic: 60 as on the console. Higher rates need a display that runs "
+                          "at them; the game keeps its normal speed."),
         true, std::move(rates), FrameRateIndex());
   }
   if (has_smooth_pacing_) {
@@ -2139,11 +2164,15 @@ void LauncherDialog::OnDraw(ImGuiIO& io) {
     const float display_hz = displays_.empty() ? 0.0f : displays_[display_index_].refresh_hz;
     std::vector<Choice> frame_rates;
     for (const int rate : rates) {
-      const float refreshes = rate ? display_hz / float(rate) : 0.0f;
+      const float refreshes = rate > 0 ? display_hz / float(rate) : 0.0f;
       const bool even = refreshes > 0.97f && std::abs(refreshes - std::round(refreshes)) < 0.03f;
       std::string label = rate == 60 ? "60 FPS (as on the console)" : FrameRateLabel(rate);
       std::string tip;
-      if (rate == 0) {
+      if (rate == kAutomaticFrameRate) {
+        tip = "60 as on the console if your display can show that evenly. If not, the nearest rate "
+              "above it that it can: 72 on a 144 Hz display, 82.5 on 165 Hz. The game keeps its "
+              "normal speed.";
+      } else if (rate == 0) {
         tip = "Your display's own rate, found at each start (up to 240). Smoothest when the PC "
               "keeps up; when it can't, the frame rate drops and the motion stays even.";
       } else {

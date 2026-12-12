@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstdlib>
 #include <iterator>
 
 #include <rex/assert.h>
@@ -81,6 +82,15 @@ REXCVAR_DEFINE_BOOL(frame_rate_match_display, false, "Display",
                     "its refresh rate, or the highest whole fraction of it up to 240")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
+REXCVAR_DEFINE_BOOL(frame_rate_even, false, "Display",
+                    "With video_mode_refresh_rate 60: on a display whose refresh rate isn't a "
+                    "multiple of 60, run at its lowest whole fraction above 60 instead (72 on "
+                    "144 Hz, 82.5 on 165 Hz), so every frame is up equally long. Not with "
+                    "present_variable_refresh, which makes 60 even")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+
+REXCVAR_DECLARE(bool, present_variable_refresh);
+
 namespace rex {
 namespace ui {
 
@@ -101,10 +111,17 @@ double EvenFrameRateFor(double display_hz) {
   return std::min(rate, 240.0);
 }
 
-double EvenFrameRateForGameDisplay() {
+double EvenFrameRateNear60(double display_hz) {
+  // 2% below 60 still counts as 60 (59.94 Hz displays).
+  const double refreshes = std::floor(display_hz / 58.8);
+  const double rate = refreshes >= 1.0 ? display_hz / refreshes : 60.0;
+  return std::abs(rate - 60.0) < 1.2 ? 60.0 : rate;
+}
+
+double GameDisplayRefreshHz() {
   const auto displays = EnumerateDisplays();
   if (displays.empty()) {
-    return 60.0;
+    return 0.0;
   }
   const int32_t wanted = REXCVAR_GET(monitor);
   const size_t index = wanted > 0 && size_t(wanted) <= displays.size() ? size_t(wanted - 1) : 0;
@@ -113,7 +130,37 @@ double EvenFrameRateForGameDisplay() {
       REXCVAR_GET(fullscreen_refresh_rate) > 0.0) {
     hz = REXCVAR_GET(fullscreen_refresh_rate);
   }
-  return EvenFrameRateFor(hz);
+  return hz;
+}
+
+namespace {
+bool g_frame_rate_automatic = false;  // UI thread
+}  // namespace
+
+bool FrameRateIsAutomatic() {
+  return REXCVAR_GET(frame_rate_even) && !REXCVAR_GET(frame_rate_match_display) &&
+         (g_frame_rate_automatic || std::abs(REXCVAR_GET(video_mode_refresh_rate) - 60.0) < 0.5);
+}
+
+void ResolveFrameRateForDisplay() {
+  const double hz = GameDisplayRefreshHz();
+  if (hz <= 0.0) {
+    return;
+  }
+  double rate = 0.0;
+  if (REXCVAR_GET(frame_rate_match_display)) {
+    rate = EvenFrameRateFor(hz);
+  } else if (REXCVAR_GET(frame_rate_even) && !REXCVAR_GET(present_variable_refresh) &&
+             std::abs(REXCVAR_GET(video_mode_refresh_rate) - 60.0) < 0.5 &&
+             // gamescope (Steam Deck) has its own frame limit and refresh rate control.
+             !std::getenv("GAMESCOPE_WAYLAND_DISPLAY")) {
+    rate = EvenFrameRateNear60(hz);
+    g_frame_rate_automatic = true;
+  } else {
+    return;
+  }
+  REXCVAR_SET(video_mode_refresh_rate, rate);
+  REXLOG_INFO("Frame rate: {:.2f} FPS, for the display's {:.2f} Hz", rate, hz);
 }
 
 float Window::CachedDisplayRefreshHz() {

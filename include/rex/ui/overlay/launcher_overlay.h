@@ -107,7 +107,9 @@ class SettingsModel {
   int button_pictures_index_ = 0;     // see kButtonPictures
   bool has_aspect_ = false;    // the game defines the aspect_ratio cvar
   bool has_render_height_ = false;  // the game defines render_height (low-end sizes)
-  int frame_rate_ = 60;        // frames per second (60 as on the console); 0 = match the display
+  // Frames per second (60 as on the console); 0 = match the display, -1 = automatic: 60, or the
+  // nearest rate above that is even on the display (frame_rate_even)
+  int frame_rate_ = 60;
   // Performance.
   bool has_smooth_pacing_ = false;  // the game defines the smooth_frame_pacing cvar
   int smooth_pacing_index_ = 1;     // 0 as on the console, 1 even

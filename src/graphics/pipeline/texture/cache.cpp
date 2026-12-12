@@ -75,6 +75,13 @@ REXCVAR_DEFINE_INT32(draw_resolution_scale_y, 2, "GPU", "Draw resolution scale Y
     .range(1, 8)
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
+REXCVAR_DEFINE_INT32(draw_resolution_scale_override, 0, "GPU",
+                     "Set by the game's code at start, not a setting: the scale to use instead of "
+                     "draw_resolution_scale_x / _y when the game draws at another size than its "
+                     "video mode (0 = none)")
+    .range(0, 7)
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+
 REXCVAR_DEFINE_INT32(resolution_scale, 2, "GPU",
                      "Draw resolution scale for both X and Y axes (same as setting "
                      "draw_resolution_scale_x and draw_resolution_scale_y)")
@@ -266,6 +273,10 @@ TextureCache::~TextureCache() {
 }
 
 bool TextureCache::GetConfigDrawResolutionScale(uint32_t& x_out, uint32_t& y_out) {
+  if (const int32_t scale = REXCVAR_GET(draw_resolution_scale_override); scale > 0) {
+    x_out = y_out = std::min(kMaxDrawResolutionScaleAlongAxis, uint32_t(scale));
+    return true;
+  }
   uint32_t shared_scale = uint32_t(std::max(INT32_C(1), REXCVAR_GET(resolution_scale)));
   bool use_shared_scale = rex::cvar::HasNonDefaultValue("resolution_scale");
   uint32_t config_x = use_shared_scale && !rex::cvar::HasNonDefaultValue("draw_resolution_scale_x")

@@ -43,8 +43,17 @@ std::vector<DisplayInfo> EnumerateDisplays();
 // The frame rate that is even on a display running at `display_hz`: its refresh rate, or the
 // highest whole fraction of it the game can run at (up to 240). 60 if unknown.
 double EvenFrameRateFor(double display_hz);
-// The same for the display the game is shown on (monitor, fullscreen_refresh_rate).
-double EvenFrameRateForGameDisplay();
+// The frame rate nearest to the console's 60 that is even on a display: 60, or its lowest whole
+// fraction above (72 on 144 Hz).
+double EvenFrameRateNear60(double display_hz);
+// The refresh rate of the display the game is shown on (monitor, fullscreen_refresh_rate). 0 if
+// unknown.
+double GameDisplayRefreshHz();
+// At the game's start: sets video_mode_refresh_rate as frame_rate_match_display and
+// frame_rate_even ask.
+void ResolveFrameRateForDisplay();
+// Whether the frame rate is the automatic one (frame_rate_even), also after the start has set it.
+bool FrameRateIsAutomatic();
 
 class Window {
  public:
