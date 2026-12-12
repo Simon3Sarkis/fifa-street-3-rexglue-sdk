@@ -9,6 +9,7 @@
 
 #include <filesystem>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -21,7 +22,114 @@ struct ImFont;
 
 namespace rex::ui {
 
-class LauncherDialog final : public ImGuiDialog {
+// The settings the launcher and a game's own settings menu offer: read from the cvars, changed
+// by index, applied (now, or saved for the next start) and saved to the player's settings file.
+class SettingsModel {
+ public:
+  struct Config {
+    std::filesystem::path settings_path;  // the player's settings file
+    std::filesystem::path defaults_path;  // the shipped one (Restore defaults)
+    std::string update_check_cvar;        // saved with the rest when set
+    bool in_game = false;                 // the game runs: restart settings only go to the file
+  };
+  // One setting for a game's own menu: short texts, its choices and the current one.
+  struct Row {
+    std::string key;    // stable id, e.g. "screen_mode"
+    std::string page;   // "Display", "Graphics", "Audio" or "Controller"
+    std::string label;
+    std::string help;   // one line on what it does
+    bool restart = false;  // takes effect the next time the game starts
+    std::vector<std::string> choices;
+    int index = 0;
+  };
+
+  SettingsModel(Window* window, Config config);
+  virtual ~SettingsModel() = default;
+
+  // Every setting, page by page, with its current choice.
+  std::vector<Row> Rows() const;
+  // Picks choice `index` of the row `key` and applies it as the launcher's rows do (now, or on
+  // the next start). False if there is no such row.
+  bool Choose(std::string_view key, int index);
+  // Every choice back to its default (the monitor and the game location stay), applied.
+  void RestoreDefaults();
+  // Saves the choices to the player's settings file.
+  void SaveAll();
+
+ protected:
+  struct Choice {
+    std::string label;
+    std::string tooltip;
+  };
+
+  void LoadFromSettings();
+  // A setting as LoadFromSettings sees it: the cvar, or its default while RestoreDefaults runs.
+  template <typename T>
+  T Setting(std::string_view name) const;
+  void ApplyDisplay();
+  // The options that change while the game runs (upscaling filter, sharpening, texture
+  // filtering, FXAA, FPS counter, controller, volume): set their cvars now.
+  void ApplyLive();
+  void SaveForNextStart();
+  std::vector<Choice> RefreshChoices() const;
+  // Frame rates offered: 60 (the console), the common display rates up to 240, and the current
+  // display's own rate.
+  std::vector<int> FrameRates() const;
+  // The sizes offered in the Resolution list: a game resolution preset times a render scale,
+  // sized for the picture shape chosen, smallest first, each size once.
+  struct ResolutionOption {
+    int preset = 0;  // into kResolutions in the .cpp
+    int scale = 1;
+    int width = 0;
+    int height = 0;
+    std::string label;
+    std::string tooltip;
+  };
+  std::vector<ResolutionOption> ResolutionOptions() const;
+
+  Window* window_;
+  Config config_;
+  std::filesystem::path game_path_;
+
+  std::vector<DisplayInfo> displays_;
+  int display_index_ = 0;      // into displays_
+  int screen_mode_index_ = 1;  // 0 windowed, 1 borderless, 2 exclusive
+  int refresh_index_ = 0;      // 0 = the display's current rate, then displays_[i].refresh_rates
+  int vsync_index_ = 0;        // 0 off, 1 on
+  int resolution_index_ = 0;   // see kResolutions in the .cpp
+  int scale_index_ = 0;        // render scale - 1 (1x..4x)
+  int aspect_index_ = 0;       // see kAspects in the .cpp (0 = 16:9, the original)
+  bool has_button_pictures_ = false;  // the game defines the button_pictures cvar
+  int button_pictures_index_ = 0;     // see kButtonPictures
+  bool has_aspect_ = false;    // the game defines the aspect_ratio cvar
+  bool has_render_height_ = false;  // the game defines render_height (low-end sizes)
+  int frame_rate_index_ = 0;   // into FrameRates() (0 = 60, as on the console)
+  int upscale_index_ = 0;      // see kUpscalers in the .cpp (0 = bilinear, the original)
+  int sharpness_index_ = 3;    // see kSharpness in the .cpp
+  int aniso_index_ = 0;        // 0 = the game's own filtering, then 2x..16x
+  int fxaa_index_ = 0;         // 0 off, 1 FXAA, 2 FXAA (extreme)
+  int fps_index_ = 0;          // 0 off, 1 FPS, 2 FPS + frame time, 3 detailed
+  int update_check_index_ = 1; // 0 off, 1 on (Options::update_check_cvar)
+  // Controls tab (SDL input's hid_* settings).
+  bool has_controls_ = false;
+  int vibration_index_ = 4;    // see kVibration in the .cpp (4 = 100%, the original)
+  int trigger_index_ = 0;      // see kTriggerEffects
+  int light_index_ = 0;        // see kLightBars
+  int nintendo_index_ = 0;     // 0 by position, 1 by label
+  int deadzone_index_ = 0;     // see kDeadzones (0 = the game's own)
+  int hd_haptics_index_ = 1;   // hid_dualsense_hd_haptics (restart)
+  // Audio tab.
+  bool has_audio_volume_ = false;
+  int volume_index_ = 10;      // audio_volume / 10
+  int speakers_index_ = 0;     // 0 stereo, 1 surround (audio_force_stereo off; restart)
+  std::map<std::string, std::string, std::less<>> defaults_;  // set while RestoreDefaults runs
+  // The lists the last Rows() offered, so Choose's indices mean what the player saw.
+  mutable std::vector<ResolutionOption> resolution_rows_;
+  mutable std::vector<int> frame_rate_rows_;
+  mutable int refresh_rows_ = 1;
+};
+
+class LauncherDialog final : public ImGuiDialog, public SettingsModel {
  public:
   // Filled in by the app's update check (any thread, possibly after the dialog is gone): when
   // `version` is set the launcher shows one line with it and a button that opens `url` in the
@@ -66,6 +174,9 @@ class LauncherDialog final : public ImGuiDialog {
     // A display face (condensed, like the game's menus) for the title, tabs, row labels and
     // buttons; the built-in UI fonts when empty or missing.
     std::filesystem::path display_font_path;
+    // The shipped settings file (under the user's): "Restore defaults" sets its values, and the
+    // built-in defaults for what it doesn't set.
+    std::filesystem::path defaults_path;
   };
   using CheckGameCallback = std::function<GameCheck(const std::filesystem::path&)>;
   using PlayCallback = std::function<void(const std::filesystem::path& game_path)>;
@@ -81,84 +192,28 @@ class LauncherDialog final : public ImGuiDialog {
 
  private:
   struct PickerState;
-  struct Choice {
-    std::string label;
-    std::string tooltip;
-  };
-
   // Display, Graphics, and Updates when the app has an updater (Options::update_notice).
   // Display, Graphics, Controls, and Updates when the app has an updater.
-  int TabCount() const { return options_.update_notice ? 4 : 3; }
+  int TabCount() const { return options_.update_notice ? 5 : 4; }
   // The controllers SDL sees, by name, for the Controls tab.
   std::string ConnectedPads() const;
-  void LoadFromSettings();
   void SetGame(const std::filesystem::path& path);
   void OpenPicker(bool folder);  // a disc image file, or an extracted game folder
   void PollPicker();
-  void ApplyDisplay();
-  // The options that change while the game runs (upscaling filter, sharpening, texture
-  // filtering, FXAA, FPS counter): set their cvars now.
-  void ApplyLive();
-  void SaveAll();
-  void SaveForNextStart();
   void PollGamepad(ImGuiIO& io);
   bool DrawCombo(const char* id, int& index, const std::vector<Choice>& choices, bool enabled,
                  float width);
-  std::vector<Choice> RefreshChoices() const;
-  // Frame rates offered: 60 (the console), the common display rates up to 240, and the current
-  // display's own rate.
-  std::vector<int> FrameRates() const;
-  // The sizes offered in the Resolution list: a game resolution preset times a render scale,
-  // sized for the picture shape chosen, smallest first, each size once.
-  struct ResolutionOption {
-    int preset = 0;  // into kResolutions in the .cpp
-    int scale = 1;
-    int width = 0;
-    int height = 0;
-    std::string label;
-    std::string tooltip;
-  };
-  std::vector<ResolutionOption> ResolutionOptions() const;
-
-  Window* window_;
   Options options_;
   CheckGameCallback check_game_;
   PlayCallback play_;
   QuitCallback quit_;
 
-  std::filesystem::path game_path_;
   GameCheck game_check_;
   std::shared_ptr<PickerState> picker_;
 
-  std::vector<DisplayInfo> displays_;
-  int display_index_ = 0;      // into displays_
-  int screen_mode_index_ = 1;  // 0 windowed, 1 borderless, 2 exclusive
-  int refresh_index_ = 0;      // 0 = the display's current rate, then displays_[i].refresh_rates
-  int vsync_index_ = 0;        // 0 off, 1 on
-  int resolution_index_ = 0;   // see kResolutions in the .cpp
-  int scale_index_ = 0;        // render scale - 1 (1x..4x)
-  int aspect_index_ = 0;       // see kAspects in the .cpp (0 = 16:9, the original)
-  bool has_button_pictures_ = false;  // the game defines the button_pictures cvar
-  int button_pictures_index_ = 0;     // see kButtonPictures
-  bool has_aspect_ = false;    // the game defines the aspect_ratio cvar
-  bool has_render_height_ = false;  // the game defines render_height (low-end sizes)
-  int frame_rate_index_ = 0;   // into FrameRates() (0 = 60, as on the console)
-  int upscale_index_ = 0;      // see kUpscalers in the .cpp (0 = bilinear, the original)
-  int sharpness_index_ = 3;    // see kSharpness in the .cpp
-  int aniso_index_ = 0;        // 0 = the game's own filtering, then 2x..16x
-  int fxaa_index_ = 0;         // 0 off, 1 FXAA, 2 FXAA (extreme)
-  int fps_index_ = 0;          // 0 off, 1 FPS, 2 FPS + frame time, 3 detailed
-  int tab_ = 0;                // Display, Graphics, Audio, Controls
+  int tab_ = 0;                // Display, Graphics, Audio, Controls, Updates
   int tab_request_ = -1;       // tab to select on the next frame (LB / RB, PgUp / PgDn)
-  int update_check_index_ = 1; // 0 off, 1 on (Options::update_check_cvar)
-  // Controls tab (SDL input's hid_* settings).
-  bool has_controls_ = false;
-  int vibration_index_ = 4;    // see kVibration in the .cpp (4 = 100%, the original)
-  int trigger_index_ = 0;      // see kTriggerEffects
-  int light_index_ = 0;        // see kLightBars
-  int nintendo_index_ = 0;     // 0 by position, 1 by label
-  int deadzone_index_ = 0;     // see kDeadzones (0 = the game's own)
-  int hd_haptics_index_ = 1;   // hid_dualsense_hd_haptics (restart)
+  double defaults_armed_until_ = -1.0;  // first press of Restore defaults: a second confirms
   // The controller driving the menu: its family picks the confirm glyph.
   enum class PadFamily { kXbox, kPlayStation, kNintendo };
   PadFamily pad_family_ = PadFamily::kXbox;

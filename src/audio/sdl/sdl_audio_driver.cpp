@@ -27,6 +27,9 @@
 #include <SDL3/SDL.h>
 
 REXCVAR_DEFINE_BOOL(audio_mute, false, "Audio", "Mute audio output");
+REXCVAR_DEFINE_INT32(audio_volume, 100, "Audio",
+                     "Output volume in percent (on top of the game's own levels; 100 = as made)")
+    .range(0, 100);
 REXCVAR_DEFINE_BOOL(audio_force_stereo, false, "Audio",
                     "Always fold the guest's 5.1 mix to stereo here (ITU/Dolby Lo/Ro weights, LFE "
                     "dropped), even if the output reports more channels; off = pass 5.1 through to "
@@ -272,7 +275,9 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
   // Snapshot once. A change mid-callback would split the frame across two mixes.
   const StereoFold fold = GetStereoFold();
   const SurroundMix mix = GetSurroundMix();
-  const float gain = GetOutputGain();
+  // audio_volume on a square curve (closer to how loud it sounds than a straight line).
+  const float volume = std::clamp(REXCVAR_GET(audio_volume), 0, 100) / 100.0f;
+  const float gain = GetOutputGain() * volume * volume;
   while (additional_amount > 0) {
     static uint32_t sdl_callback_count = 0;
     float* buffer = nullptr;

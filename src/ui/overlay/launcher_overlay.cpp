@@ -180,7 +180,7 @@ constexpr AnisoLevel kAniso[] = {
 
 const char* const kFxaa[] = {"none", "fxaa", "fxaa_extreme"};
 
-const char* const kTabs[] = {"Display", "Graphics", "Controls", "Updates"};
+const char* const kTabs[] = {"Display", "Graphics", "Audio", "Controls", "Updates"};
 
 // Controls tab choices.
 struct VibrationLevel {
@@ -224,7 +224,7 @@ const std::vector<std::string_view> kLiveCvars = {
     "anisotropic_override", "swap_post_effect",                "show_fps_counter",
     "show_fps_counter_detail", "hid_rumble_enabled",            "hid_rumble_strength",
     "hid_trigger_effect",     "hid_light_bar",                   "hid_nintendo_button_labels",
-    "hid_stick_deadzone"};
+    "hid_stick_deadzone",     "audio_volume"};
 
 // Colours (0-1 RGBA), after FIFA Street 3's own menus: a parchment panel with ragged paint edges,
 // dark ink, the selected row in a red pill. Drawn with shapes only (no game art).
@@ -356,6 +356,15 @@ std::string FormatHz(float hz) {
 
 }  // namespace
 
+SettingsModel::SettingsModel(Window* window, Config config)
+    : window_(window), config_(std::move(config)) {
+  displays_ = EnumerateDisplays();
+  if (displays_.empty()) {
+    displays_.push_back({"Default display", 0, 0, 0.0f, {}});
+  }
+  LoadFromSettings();
+}
+
 // Shared with SDL's file dialog callback, which may run on another thread and after the dialog
 // is gone.
 struct LauncherDialog::PickerState {
@@ -369,7 +378,8 @@ struct LauncherDialog::PickerState {
 LauncherDialog::LauncherDialog(ImGuiDrawer* drawer, Window* window, Options options,
                                CheckGameCallback check_game, PlayCallback play, QuitCallback quit)
     : ImGuiDialog(drawer),
-      window_(window),
+      SettingsModel(window, Config{options.settings_path, options.defaults_path,
+                                   options.update_check_cvar, options.in_game}),
       options_(std::move(options)),
       check_game_(std::move(check_game)),
       play_(std::move(play)),
@@ -378,11 +388,7 @@ LauncherDialog::LauncherDialog(ImGuiDrawer* drawer, Window* window, Options opti
   if (!options_.display_font_path.empty() && drawer) {
     display_font_ = drawer->LoadFontFile(options_.display_font_path);
   }
-  displays_ = EnumerateDisplays();
-  if (displays_.empty()) {
-    displays_.push_back({"Default display", 0, 0, 0.0f, {}});
-  }
-  LoadFromSettings();
+  tab_ = std::clamp(rex::cvar::Query<int32_t>("options_menu_tab"), 0, TabCount() - 1);
   SetGame(options_.game_path);
   if (SDL_InitSubSystem(SDL_INIT_GAMEPAD)) {
     pad_opened_ = true;
@@ -408,16 +414,16 @@ void LauncherDialog::OnClose() {
   first_frame_ = true;
 }
 
-void LauncherDialog::LoadFromSettings() {
-  const int monitor = rex::cvar::Query<int32_t>("monitor");
+void SettingsModel::LoadFromSettings() {
+  const int monitor = Setting<int32_t>("monitor");
   display_index_ = std::clamp(monitor > 0 ? monitor - 1 : 0, 0, int(displays_.size()) - 1);
 
-  const bool fullscreen = rex::cvar::Query<bool>("fullscreen");
-  const std::string mode = rex::cvar::Query<std::string>("fullscreen_mode");
+  const bool fullscreen = Setting<bool>("fullscreen");
+  const std::string mode = Setting<std::string>("fullscreen_mode");
   screen_mode_index_ = !fullscreen ? 0 : (mode == "exclusive" ? 2 : 1);
 
   refresh_index_ = 0;
-  const double refresh = rex::cvar::Query<double>("fullscreen_refresh_rate");
+  const double refresh = Setting<double>("fullscreen_refresh_rate");
   if (refresh > 0.0) {
     const auto& rates = displays_[display_index_].refresh_rates;
     for (size_t i = 0; i < rates.size(); ++i) {
@@ -427,11 +433,11 @@ void LauncherDialog::LoadFromSettings() {
     }
   }
 
-  vsync_index_ = rex::cvar::Query<bool>("vulkan_allow_present_mode_immediate") ? 0 : 1;
+  vsync_index_ = Setting<bool>("vulkan_allow_present_mode_immediate") ? 0 : 1;
 
   has_button_pictures_ = rex::cvar::GetFlagInfo("button_pictures") != nullptr;
   if (has_button_pictures_) {
-    const std::string pictures = rex::cvar::Query<std::string>("button_pictures");
+    const std::string pictures = Setting<std::string>("button_pictures");
     button_pictures_index_ = 0;
     for (int i = 0; i < int(std::size(kButtonPictures)); ++i) {
       if (pictures == kButtonPictures[i].value) {
@@ -442,7 +448,7 @@ void LauncherDialog::LoadFromSettings() {
   has_aspect_ = rex::cvar::GetFlagInfo("aspect_ratio") != nullptr;
   aspect_index_ = 0;
   if (has_aspect_) {
-    std::string aspect = rex::cvar::Query<std::string>("aspect_ratio");
+    std::string aspect = Setting<std::string>("aspect_ratio");
     std::transform(aspect.begin(), aspect.end(), aspect.begin(),
                    [](unsigned char c) { return char(std::tolower(c)); });
     for (size_t i = 0; i < std::size(kAspects); ++i) {
@@ -454,7 +460,7 @@ void LauncherDialog::LoadFromSettings() {
 
   frame_rate_index_ = 0;
   {
-    const int rate = int(std::lround(rex::cvar::Query<double>("video_mode_refresh_rate")));
+    const int rate = int(std::lround(Setting<double>("video_mode_refresh_rate")));
     const auto rates = FrameRates();
     for (size_t i = 0; i < rates.size(); ++i) {
       if (rates[i] == rate) {
@@ -463,9 +469,9 @@ void LauncherDialog::LoadFromSettings() {
     }
   }
 
-  const std::string resolution = rex::cvar::Query<std::string>("resolution");
+  const std::string resolution = Setting<std::string>("resolution");
   has_render_height_ = rex::cvar::GetFlagInfo("render_height") != nullptr;
-  const int render_height = has_render_height_ ? rex::cvar::Query<int32_t>("render_height") : 0;
+  const int render_height = has_render_height_ ? Setting<int32_t>("render_height") : 0;
   resolution_index_ = 0;
   for (size_t i = 0; i < std::size(kResolutions); ++i) {
     if (resolution == kResolutions[i].resolution &&
@@ -474,9 +480,9 @@ void LauncherDialog::LoadFromSettings() {
     }
   }
   scale_index_ =
-      std::clamp(rex::cvar::Query<int32_t>("draw_resolution_scale_x"), 1, kMaxRenderScale) - 1;
+      std::clamp(Setting<int32_t>("draw_resolution_scale_x"), 1, kMaxRenderScale) - 1;
 
-  const std::string effect = rex::cvar::Query<std::string>("present_effect");
+  const std::string effect = Setting<std::string>("present_effect");
   upscale_index_ = 0;
   for (size_t i = 0; i < std::size(kUpscalers); ++i) {
     if (effect == kUpscalers[i].cvar) {
@@ -485,8 +491,8 @@ void LauncherDialog::LoadFromSettings() {
   }
   // The level nearest to the active filter's setting.
   const bool cas = std::string_view(kUpscalers[upscale_index_].cvar) == "cas";
-  const double sharp = cas ? rex::cvar::Query<double>("present_cas_additional_sharpness")
-                           : rex::cvar::Query<double>("present_fsr_sharpness_reduction");
+  const double sharp = cas ? Setting<double>("present_cas_additional_sharpness")
+                           : Setting<double>("present_fsr_sharpness_reduction");
   sharpness_index_ = cas ? kCasDefaultSharpness : kFsrDefaultSharpness;
   double best = 1e9;
   for (size_t i = 0; i < std::size(kSharpness); ++i) {
@@ -498,7 +504,7 @@ void LauncherDialog::LoadFromSettings() {
     }
   }
 
-  const int aniso = rex::cvar::Query<int32_t>("anisotropic_override");
+  const int aniso = Setting<int32_t>("anisotropic_override");
   aniso_index_ = 0;
   for (size_t i = 0; i < std::size(kAniso); ++i) {
     if (aniso == kAniso[i].value) {
@@ -506,7 +512,7 @@ void LauncherDialog::LoadFromSettings() {
     }
   }
 
-  const std::string fxaa = rex::cvar::Query<std::string>("swap_post_effect");
+  const std::string fxaa = Setting<std::string>("swap_post_effect");
   fxaa_index_ = 0;
   for (size_t i = 0; i < std::size(kFxaa); ++i) {
     if (fxaa == kFxaa[i]) {
@@ -514,14 +520,14 @@ void LauncherDialog::LoadFromSettings() {
     }
   }
 
-  fps_index_ = !rex::cvar::Query<bool>("show_fps_counter")
+  fps_index_ = !Setting<bool>("show_fps_counter")
                    ? 0
-                   : 1 + std::clamp(rex::cvar::Query<int32_t>("show_fps_counter_detail"), 0, 2);
+                   : 1 + std::clamp(Setting<int32_t>("show_fps_counter_detail"), 0, 2);
 
   has_controls_ = rex::cvar::GetFlagInfo("hid_trigger_effect") != nullptr;
   if (has_controls_) {
-    const bool rumble = rex::cvar::Query<bool>("hid_rumble_enabled");
-    const int strength = rex::cvar::Query<int32_t>("hid_rumble_strength");
+    const bool rumble = Setting<bool>("hid_rumble_enabled");
+    const int strength = Setting<int32_t>("hid_rumble_strength");
     vibration_index_ = 0;
     if (rumble) {
       vibration_index_ = kVibrationDefault;
@@ -539,12 +545,12 @@ void LauncherDialog::LoadFromSettings() {
       }
       return 0;
     };
-    trigger_index_ = find(kTriggerEffects, rex::cvar::Query<std::string>("hid_trigger_effect"));
-    light_index_ = find(kLightBars, rex::cvar::Query<std::string>("hid_light_bar"));
-    nintendo_index_ = rex::cvar::Query<bool>("hid_nintendo_button_labels") ? 1 : 0;
-    hd_haptics_index_ = rex::cvar::Query<bool>("hid_dualsense_hd_haptics") ? 1 : 0;
+    trigger_index_ = find(kTriggerEffects, Setting<std::string>("hid_trigger_effect"));
+    light_index_ = find(kLightBars, Setting<std::string>("hid_light_bar"));
+    nintendo_index_ = Setting<bool>("hid_nintendo_button_labels") ? 1 : 0;
+    hd_haptics_index_ = Setting<bool>("hid_dualsense_hd_haptics") ? 1 : 0;
     deadzone_index_ = 0;
-    const int dz = rex::cvar::Query<int32_t>("hid_stick_deadzone");
+    const int dz = Setting<int32_t>("hid_stick_deadzone");
     for (size_t i = 0; i < std::size(kDeadzones); ++i) {
       if (kDeadzones[i] == dz) {
         deadzone_index_ = int(i);
@@ -552,14 +558,89 @@ void LauncherDialog::LoadFromSettings() {
     }
   }
 
-  tab_ = std::clamp(rex::cvar::Query<int32_t>("options_menu_tab"), 0, TabCount() - 1);
+  has_audio_volume_ = rex::cvar::GetFlagInfo("audio_volume") != nullptr;
+  if (has_audio_volume_) {
+    volume_index_ = std::clamp(Setting<int32_t>("audio_volume") / 10, 0, 10);
+  }
+  speakers_index_ = Setting<bool>("audio_force_stereo") ? 0 : 1;
 
-  if (!options_.update_check_cvar.empty()) {
-    update_check_index_ = rex::cvar::Query<bool>(options_.update_check_cvar) ? 1 : 0;
+
+  if (!config_.update_check_cvar.empty()) {
+    update_check_index_ = Setting<bool>(config_.update_check_cvar) ? 1 : 0;
   }
 }
 
-void LauncherDialog::ApplyLive() {
+template <typename T>
+T SettingsModel::Setting(std::string_view name) const {
+  const auto it = defaults_.find(name);
+  if (it == defaults_.end()) {
+    return rex::cvar::Query<T>(name);
+  }
+  const std::string& v = it->second;
+  if constexpr (std::is_same_v<T, bool>) {
+    return v == "true" || v == "1";
+  } else if constexpr (std::is_same_v<T, std::string>) {
+    return v;
+  } else if constexpr (std::is_floating_point_v<T>) {
+    return T(std::strtod(v.c_str(), nullptr));
+  } else {
+    return T(std::strtoll(v.c_str(), nullptr, 10));
+  }
+}
+
+void SettingsModel::RestoreDefaults() {
+  // The shipped file's values (any table), else the built-in default.
+  toml::table shipped;
+  try {
+    if (!config_.defaults_path.empty() && std::filesystem::exists(config_.defaults_path)) {
+      shipped = toml::parse_file(config_.defaults_path.string());
+    }
+  } catch (const toml::parse_error& e) {
+    REXLOG_WARN("Options: {} unreadable ({})", config_.defaults_path.string(), e.description());
+  }
+  auto from_file = [&](std::string_view name) -> std::optional<std::string> {
+    std::optional<std::string> found;
+    auto look = [&](const toml::table& table, auto& self) -> void {
+      for (const auto& [key, node] : table) {
+        if (const auto* sub = node.as_table()) {
+          self(*sub, self);
+        } else if (!found && key.str() == name) {
+          if (const auto* b = node.as_boolean()) {
+            found = b->get() ? "true" : "false";
+          } else if (const auto* str = node.as_string()) {
+            found = str->get();
+          } else if (const auto* i = node.as_integer()) {
+            found = std::to_string(i->get());
+          } else if (const auto* f = node.as_floating_point()) {
+            found = fmt::format("{}", f->get());
+          }
+        }
+      }
+    };
+    look(shipped, look);
+    return found;
+  };
+  defaults_.clear();
+  std::vector<std::string_view> names = {
+      "fullscreen", "fullscreen_mode", "fullscreen_refresh_rate",
+      "vulkan_allow_present_mode_immediate", "button_pictures", "aspect_ratio",
+      "video_mode_refresh_rate", "resolution", "render_height", "draw_resolution_scale_x",
+      "hid_dualsense_hd_haptics", "audio_force_stereo"};
+  names.insert(names.end(), kLiveCvars.begin(), kLiveCvars.end());
+  for (std::string_view name : names) {
+    if (const rex::cvar::FlagEntry* flag = rex::cvar::GetFlagInfo(name)) {
+      defaults_[std::string(name)] = from_file(name).value_or(flag->default_value);
+    }
+  }
+  defaults_["monitor"] = std::to_string(display_index_ + 1);  // stays
+  LoadFromSettings();
+  defaults_.clear();
+  ApplyLive();
+  ApplyDisplay();
+  REXLOG_INFO("Options: settings restored to their defaults");
+}
+
+void SettingsModel::ApplyLive() {
   const auto& level = kSharpness[std::clamp(sharpness_index_, 0, int(std::size(kSharpness)) - 1)];
   const std::string_view effect = kUpscalers[upscale_index_].cvar;
   // Sharpening first, so the filter switch below already paints with it. Only the active
@@ -588,6 +669,9 @@ void LauncherDialog::ApplyLive() {
     rex::cvar::SetFlagByName("hid_light_bar", kLightBars[light_index_].value);
     rex::cvar::SetFlagByName("hid_nintendo_button_labels", nintendo_index_ ? "true" : "false");
     rex::cvar::SetFlagByName("hid_stick_deadzone", std::to_string(kDeadzones[deadzone_index_]));
+  }
+  if (has_audio_volume_) {
+    rex::cvar::SetFlagByName("audio_volume", std::to_string(volume_index_ * 10));
   }
 }
 
@@ -716,7 +800,7 @@ void LauncherDialog::PollPicker() {
   }
 }
 
-void LauncherDialog::ApplyDisplay() {
+void SettingsModel::ApplyDisplay() {
   std::string monitor = std::to_string(display_index_ + 1);
   std::string mode = screen_mode_index_ == 2 ? "exclusive" : "borderless";
   std::string refresh = "0";
@@ -745,25 +829,25 @@ void LauncherDialog::ApplyDisplay() {
 
 // In-game: what the running game reads only at start goes straight to the settings file; the
 // display settings (applied live already) are saved from their current values.
-void LauncherDialog::SaveForNextStart() {
-  if (options_.settings_path.empty()) {
+void SettingsModel::SaveForNextStart() {
+  if (config_.settings_path.empty()) {
     return;
   }
   std::vector<std::string_view> live = {"monitor", "fullscreen", "fullscreen_mode",
                                         "fullscreen_refresh_rate"};
   live.insert(live.end(), kLiveCvars.begin(), kLiveCvars.end());
-  if (!options_.update_check_cvar.empty()) {
-    live.push_back(options_.update_check_cvar);
+  if (!config_.update_check_cvar.empty()) {
+    live.push_back(config_.update_check_cvar);
   }
-  rex::cvar::SaveConfigValues(options_.settings_path, live);
+  rex::cvar::SaveConfigValues(config_.settings_path, live);
   toml::table table;
   try {
-    if (std::filesystem::exists(options_.settings_path)) {
-      table = toml::parse_file(options_.settings_path.string());
+    if (std::filesystem::exists(config_.settings_path)) {
+      table = toml::parse_file(config_.settings_path.string());
     }
   } catch (const toml::parse_error& e) {
     REXLOG_WARN("Options: {} unreadable ({}), rewriting the settings it holds",
-                options_.settings_path.string(), e.description());
+                config_.settings_path.string(), e.description());
   }
   const bool vsync = vsync_index_ == 1;
   const int scale = scale_index_ + 1;
@@ -786,8 +870,9 @@ void LauncherDialog::SaveForNextStart() {
   if (has_aspect_) {
     table.insert_or_assign("aspect_ratio", std::string(kAspects[aspect_index_].value));
   }
+  table.insert_or_assign("audio_force_stereo", speakers_index_ == 0);
   std::error_code ec;
-  const auto temp = options_.settings_path.string() + ".tmp";
+  const auto temp = config_.settings_path.string() + ".tmp";
   {
     std::ofstream out(temp, std::ios::binary | std::ios::trunc);
     out << "# Auto-generated cvar configuration\n" << table << "\n";
@@ -796,14 +881,14 @@ void LauncherDialog::SaveForNextStart() {
       return;
     }
   }
-  std::filesystem::rename(temp, options_.settings_path, ec);
+  std::filesystem::rename(temp, config_.settings_path, ec);
   if (ec) {
-    REXLOG_ERROR("Options: cannot replace {}: {}", options_.settings_path.string(), ec.message());
+    REXLOG_ERROR("Options: cannot replace {}: {}", config_.settings_path.string(), ec.message());
   }
 }
 
-void LauncherDialog::SaveAll() {
-  if (options_.in_game) {
+void SettingsModel::SaveAll() {
+  if (config_.in_game) {
     SaveForNextStart();
     return;
   }
@@ -829,10 +914,11 @@ void LauncherDialog::SaveAll() {
   if (has_aspect_) {
     rex::cvar::SetFlagByName("aspect_ratio", kAspects[aspect_index_].value);
   }
+  rex::cvar::SetFlagByName("audio_force_stereo", speakers_index_ == 0 ? "true" : "false");
   if (!game_path_.empty()) {
     rex::cvar::SetFlagByName("game_data_root", game_path_.string());
   }
-  if (!options_.settings_path.empty()) {
+  if (!config_.settings_path.empty()) {
     std::vector<std::string_view> names = {"monitor",
                                            "fullscreen",
                                            "fullscreen_mode",
@@ -842,7 +928,8 @@ void LauncherDialog::SaveAll() {
                                            "resolution",
                                            "draw_resolution_scale_x",
                                            "draw_resolution_scale_y",
-                                           "video_mode_refresh_rate"};
+                                           "video_mode_refresh_rate",
+                                           "audio_force_stereo"};
     if (has_controls_) {
       names.push_back("hid_dualsense_hd_haptics");
     }
@@ -859,10 +946,10 @@ void LauncherDialog::SaveAll() {
       names.push_back("render_height");
     }
     names.insert(names.end(), kLiveCvars.begin(), kLiveCvars.end());
-    if (!options_.update_check_cvar.empty()) {
-      names.push_back(options_.update_check_cvar);
+    if (!config_.update_check_cvar.empty()) {
+      names.push_back(config_.update_check_cvar);
     }
-    rex::cvar::SaveConfigValues(options_.settings_path, names);
+    rex::cvar::SaveConfigValues(config_.settings_path, names);
   }
   if (vsync_changed && window_) {
     Window* window = window_;
@@ -1024,7 +1111,7 @@ bool LauncherDialog::DrawCombo(const char* id, int& index, const std::vector<Cho
   return changed;
 }
 
-std::vector<LauncherDialog::ResolutionOption> LauncherDialog::ResolutionOptions() const {
+std::vector<SettingsModel::ResolutionOption> SettingsModel::ResolutionOptions() const {
   double aspect = 16.0 / 9.0;
   if (has_aspect_) {
     const std::string_view value = kAspects[aspect_index_].value;
@@ -1102,7 +1189,7 @@ std::vector<LauncherDialog::ResolutionOption> LauncherDialog::ResolutionOptions(
   return out;
 }
 
-std::vector<int> LauncherDialog::FrameRates() const {
+std::vector<int> SettingsModel::FrameRates() const {
   std::vector<int> rates = {60, 120, 144, 165, 240};
   if (!displays_.empty()) {
     const int display_hz = int(std::lround(displays_[display_index_].refresh_hz));
@@ -1115,7 +1202,7 @@ std::vector<int> LauncherDialog::FrameRates() const {
   return rates;
 }
 
-std::vector<LauncherDialog::Choice> LauncherDialog::RefreshChoices() const {
+std::vector<SettingsModel::Choice> SettingsModel::RefreshChoices() const {
   const auto& display = displays_[display_index_];
   std::vector<Choice> choices;
   const std::string current =
@@ -1130,6 +1217,244 @@ std::vector<LauncherDialog::Choice> LauncherDialog::RefreshChoices() const {
     choices.push_back({FormatHz(hz), ""});
   }
   return choices;
+}
+
+std::vector<SettingsModel::Row> SettingsModel::Rows() const {
+  std::vector<Row> rows;
+  auto add = [&](const char* page, const char* key, const char* label, std::string help,
+                 bool restart, std::vector<std::string> choices, int index) {
+    rows.push_back({key, page, label, std::move(help), restart, std::move(choices), index});
+    rows.back().index = std::clamp(index, 0, std::max(0, int(rows.back().choices.size()) - 1));
+  };
+  auto labels = [](const auto& table) {
+    std::vector<std::string> out;
+    for (const auto& e : table) {
+      out.push_back(e.label);
+    }
+    return out;
+  };
+
+  // Display.
+  add("Display", "screen_mode", "Screen mode",
+      "Borderless covers the screen; exclusive also lets you pick the refresh rate.", false,
+      {"Windowed", "Borderless", "Exclusive"}, screen_mode_index_);
+  {
+    std::vector<std::string> names;
+    for (size_t i = 0; i < displays_.size(); ++i) {
+      std::string name = displays_[i].name;
+      if (name.size() > 14) {
+        name = name.substr(0, 14);
+      }
+      names.push_back(fmt::format("{}: {}", i + 1, name));
+    }
+    add("Display", "display", "Display", "The monitor the game is shown on.", false,
+        std::move(names), display_index_);
+  }
+  {
+    const auto& display = displays_[display_index_];
+    std::vector<std::string> rates = {
+        display.refresh_hz > 0.0f ? fmt::format("Current ({})", FormatHz(display.refresh_hz))
+                                  : std::string("Current")};
+    for (float hz : display.refresh_rates) {
+      rates.push_back(FormatHz(hz));
+    }
+    refresh_rows_ = int(rates.size());
+    add("Display", "refresh_rate", "Refresh rate",
+        "Exclusive fullscreen only; windowed and borderless use the desktop's rate.", false,
+        std::move(rates), refresh_index_);
+  }
+  add("Display", "vsync", "Vsync", "On: no tearing, slightly more latency.", true, {"Off", "On"},
+      vsync_index_);
+  if (has_aspect_) {
+    std::vector<std::string> aspects;
+    for (const auto& a : kAspects) {
+      aspects.push_back(std::string_view(a.value) == "auto" ? std::string("Auto") : a.value);
+    }
+    add("Display", "aspect_ratio", "Aspect ratio",
+        "Wider shapes show more of the pitch; the menus stay 16:9. Auto: your display's shape.",
+        true, std::move(aspects), aspect_index_);
+  }
+  add("Display", "fps_counter", "FPS counter", "Frames per second in the top right corner.",
+      false, {"Off", "FPS", "FPS + frame time", "Detailed"}, fps_index_);
+
+  // Graphics.
+  {
+    resolution_rows_ = ResolutionOptions();
+    std::vector<std::string> sizes;
+    int selected = 0;
+    for (size_t i = 0; i < resolution_rows_.size(); ++i) {
+      const auto& o = resolution_rows_[i];
+      sizes.push_back(fmt::format("{} x {}", o.width, o.height));
+      if (o.preset == resolution_index_ && o.scale == scale_index_ + 1) {
+        selected = int(i);
+      }
+    }
+    add("Graphics", "resolution", "Resolution",
+        "The size everything is drawn at, menus too. 1280 x 720 as on the console; the smallest "
+        "sizes are for weak GPUs.",
+        true, std::move(sizes), selected);
+  }
+  {
+    frame_rate_rows_ = FrameRates();
+    std::vector<std::string> rates;
+    for (int rate : frame_rate_rows_) {
+      rates.push_back(fmt::format("{} FPS", rate));
+    }
+    add("Graphics", "frame_rate", "Frame rate",
+        "60 as on the console. Higher rates are smooth on a display running at that rate; the "
+        "game keeps its normal speed.",
+        true, std::move(rates), frame_rate_index_);
+  }
+  add("Graphics", "anti_aliasing", "Anti-aliasing", "Smooths jagged edges; a little softer.",
+      false, {"Off", "FXAA", "FXAA extreme"}, fxaa_index_);
+  add("Graphics", "texture_filtering", "Texture filtering",
+      "Anisotropic filtering: sharper ground and walls at shallow angles.", false,
+      {"Game default", "2x", "4x", "8x", "16x"}, aniso_index_);
+  add("Graphics", "upscaling", "Upscaling",
+      "How the picture is fitted to the screen: a plain stretch, AMD FSR 1 or AMD CAS.", false,
+      {"Bilinear", "AMD FSR 1", "AMD CAS"}, upscale_index_);
+  add("Graphics", "sharpening", "Sharpening", "With AMD FSR 1 or AMD CAS: 1 softest, 5 sharpest.",
+      false, {"1", "2", "3", "4", "5"}, sharpness_index_);
+
+  // Audio.
+  if (has_audio_volume_) {
+    std::vector<std::string> volumes = {"Off"};
+    for (int v = 1; v <= 10; ++v) {
+      volumes.push_back(fmt::format("{}%", v * 10));
+    }
+    add("Audio", "volume", "Volume",
+        "Everything the game plays. Music, effects and speech also have their own levels in "
+        "GAME SETTINGS.",
+        false, std::move(volumes), volume_index_);
+  }
+  add("Audio", "speakers", "Speakers",
+      "Stereo: the game's 5.1 mix folded to two channels. Surround: its own 5.1 mix.", true,
+      {"Stereo", "Surround 5.1"}, speakers_index_);
+  if (has_controls_) {
+    add("Audio", "hd_haptics", "DualSense haptics",
+        "HD haptics on the DualSense's voice coils; needs renhdrum.dll beside the game "
+        "(Windows, Steam Input off).",
+        true, {"Off", "On"}, hd_haptics_index_);
+  }
+
+  // Controller.
+  if (has_controls_) {
+    std::vector<std::string> vibration;
+    for (const auto& v : kVibration) {
+      vibration.push_back(v.strength == 0 ? std::string("Off") : fmt::format("{}%", v.strength));
+    }
+    add("Controller", "vibration", "Vibration", "Rumble strength; 100% as on the console.", false,
+        std::move(vibration), vibration_index_);
+    add("Controller", "trigger_effects", "Trigger effects",
+        "Resistance: the DualSense's triggers push back. Vibrate: the triggers buzz with the "
+        "rumble.",
+        false, {"Off", "Resistance", "Vibrate"}, trigger_index_);
+    std::vector<std::string> lights = labels(kLightBars);
+    lights[0] = "Default";
+    add("Controller", "light_bar", "Light bar", "DualSense and DualShock 4 light bar colour.",
+        false, std::move(lights), light_index_);
+    std::vector<std::string> deadzones;
+    for (int d : kDeadzones) {
+      deadzones.push_back(d == 0 ? std::string("Game default") : fmt::format("{}%", d));
+    }
+    add("Controller", "stick_deadzone", "Stick deadzone",
+        "Ignores small stick movements: for worn sticks that drift.", false,
+        std::move(deadzones), deadzone_index_);
+    if (has_button_pictures_) {
+      add("Controller", "button_pictures", "Button pictures",
+          "The buttons the game shows. Auto: the first controller connected.", true,
+          {"Auto", "Xbox", "PlayStation", "Nintendo"}, button_pictures_index_);
+    }
+    add("Controller", "nintendo_buttons", "Nintendo buttons",
+        "Switch pads. By position: the bottom button confirms, as on an Xbox pad. By label: A "
+        "confirms.",
+        false, {"By position", "By label"}, nintendo_index_);
+  }
+
+  // Updates.
+  if (!config_.update_check_cvar.empty()) {
+    add("Updates", "update_check", "Check at start",
+        "Asks GitHub once at start whether a newer version is out.", false, {"Off", "On"},
+        update_check_index_);
+  }
+  return rows;
+}
+
+bool SettingsModel::Choose(std::string_view key, int index) {
+  auto pick = [&](int& field, int count) {
+    field = std::clamp(index, 0, std::max(0, count - 1));
+  };
+  if (key == "screen_mode") {
+    pick(screen_mode_index_, 3);
+    ApplyDisplay();
+  } else if (key == "display") {
+    pick(display_index_, int(displays_.size()));
+    refresh_index_ = 0;
+    ApplyDisplay();
+  } else if (key == "refresh_rate") {
+    pick(refresh_index_, refresh_rows_);
+    ApplyDisplay();
+  } else if (key == "vsync") {
+    pick(vsync_index_, 2);
+  } else if (key == "aspect_ratio") {
+    pick(aspect_index_, int(std::size(kAspects)));
+  } else if (key == "fps_counter") {
+    pick(fps_index_, 4);
+    ApplyLive();
+  } else if (key == "resolution") {
+    if (index < 0 || index >= int(resolution_rows_.size())) {
+      return false;
+    }
+    resolution_index_ = resolution_rows_[index].preset;
+    scale_index_ = resolution_rows_[index].scale - 1;
+  } else if (key == "frame_rate") {
+    pick(frame_rate_index_, int(frame_rate_rows_.size()));
+  } else if (key == "anti_aliasing") {
+    pick(fxaa_index_, int(std::size(kFxaa)));
+    ApplyLive();
+  } else if (key == "texture_filtering") {
+    pick(aniso_index_, int(std::size(kAniso)));
+    ApplyLive();
+  } else if (key == "upscaling") {
+    pick(upscale_index_, int(std::size(kUpscalers)));
+    ApplyLive();
+  } else if (key == "sharpening") {
+    pick(sharpness_index_, int(std::size(kSharpness)));
+    ApplyLive();
+  } else if (key == "volume") {
+    pick(volume_index_, 11);
+    ApplyLive();
+  } else if (key == "speakers") {
+    pick(speakers_index_, 2);
+  } else if (key == "hd_haptics") {
+    pick(hd_haptics_index_, 2);
+  } else if (key == "vibration") {
+    pick(vibration_index_, int(std::size(kVibration)));
+    ApplyLive();
+    if (kVibration[vibration_index_].strength > 0) {
+      rex::cvar::InvokeCommand("hid_test_rumble", "");  // feel the new strength
+    }
+  } else if (key == "trigger_effects") {
+    pick(trigger_index_, int(std::size(kTriggerEffects)));
+    ApplyLive();
+  } else if (key == "light_bar") {
+    pick(light_index_, int(std::size(kLightBars)));
+    ApplyLive();
+  } else if (key == "stick_deadzone") {
+    pick(deadzone_index_, int(std::size(kDeadzones)));
+    ApplyLive();
+  } else if (key == "button_pictures") {
+    pick(button_pictures_index_, int(std::size(kButtonPictures)));
+  } else if (key == "nintendo_buttons") {
+    pick(nintendo_index_, 2);
+    ApplyLive();
+  } else if (key == "update_check" && !config_.update_check_cvar.empty()) {
+    pick(update_check_index_, 2);
+    rex::cvar::SetFlagByName(config_.update_check_cvar, update_check_index_ ? "true" : "false");
+  } else {
+    return false;
+  }
+  return true;
 }
 
 void LauncherDialog::OnDraw(ImGuiIO& io) {
@@ -1290,7 +1615,7 @@ void LauncherDialog::OnDraw(ImGuiIO& io) {
       ImGui::PopStyleColor();
       ImGui::SameLine();
       if (ImGui::SmallButton("Updates")) {
-        tab_request_ = 3;
+        tab_request_ = 4;
       }
     }
   }
@@ -1649,6 +1974,30 @@ void LauncherDialog::OnDraw(ImGuiIO& io) {
     row_label("Frame rate", Applies::kRestart);
     DrawCombo("##framerate", frame_rate_index_, frame_rates, true, field_w);
   } else if (tab_ == 2) {
+    // Audio: the port's own output; the game's music and effects levels are its own settings.
+    if (has_audio_volume_) {
+      std::vector<Choice> volumes;
+      for (int v = 0; v <= 10; ++v) {
+        volumes.push_back({v == 10 ? std::string("100% (original)")
+                                   : v == 0 ? std::string("Off") : fmt::format("{}%", v * 10),
+                           "Everything the game plays, through this PC's sound output."});
+      }
+      row_label("Volume", Applies::kNow);
+      if (DrawCombo("##volume", volume_index_, volumes, true, field_w)) {
+        ApplyLive();
+      }
+    }
+    row_label("Speakers", Applies::kRestart);
+    DrawCombo("##speakers", speakers_index_,
+              {{"Stereo (original)", "Two channels: the game's 5.1 mix folded down, for speakers "
+                                     "and headphones."},
+               {"Surround 5.1", "The game's own 5.1 mix, when the sound device has six "
+                                "channels (else stereo)."}},
+              true, field_w);
+    ImGui::Dummy(ImVec2(0, 4.0f * s));
+    note("Music, effects and player speech have their own levels in the game: GAME SETTINGS "
+         "(pause menu, or MY FIFA STREET in the main menu).");
+  } else if (tab_ == 3) {
     // Controls: vibration and the extras of PlayStation / Nintendo / Xbox One pads (SDL input).
     std::vector<Choice> vibration;
     for (const auto& v : kVibration) {
@@ -1729,7 +2078,7 @@ void LauncherDialog::OnDraw(ImGuiIO& io) {
     row_label("Controllers");
     ImGui::AlignTextToFramePadding();
     ImGui::TextUnformatted(ConnectedPads().c_str());
-  } else if (tab_ == 3 && options_.update_notice) {
+  } else if (tab_ == 4 && options_.update_notice) {
     // Updates: what this is, what's newest, and the choice to install it.
     using UpdateState = UpdateNotice::State;
     UpdateState state;
@@ -1867,7 +2216,40 @@ void LauncherDialog::OnDraw(ImGuiIO& io) {
   const float play_w = 220.0f * s;
   const float quit_w = (options_.in_game ? 170.0f : 140.0f) * s;
   const float button_h = 54.0f * s;
-  ImGui::SetCursorPosX(ImGui::GetCursorPosX() + content_w - play_w - quit_w -
+  // Restore defaults, on the left: a first press asks, a second (within 4 s) restores.
+  {
+    const double now = ImGui::GetTime();
+    const bool armed = now < defaults_armed_until_;
+    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0, 0, 0, 0));
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(kInk.x, kInk.y, kInk.z, 0.18f));
+    ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(kInk.x, kInk.y, kInk.z, 0.28f));
+    ImGui::PushStyleColor(ImGuiCol_Text, armed ? kAccent : kText);
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, button_h * 0.5f);
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 2.0f * s);
+    ImGui::PushStyleColor(ImGuiCol_Border, armed ? kAccent : kInk);
+    ImGui::PushFont(font_display, (condensed ? 24.0f : 16.0f) * s);
+    const float defaults_w = 230.0f * s;
+    if (ImGui::Button(armed ? "PRESS AGAIN TO RESTORE###defaults" : "RESTORE DEFAULTS###defaults",
+                      ImVec2(defaults_w, button_h)) &&
+        !played_) {
+      if (armed) {
+        defaults_armed_until_ = -1.0;
+        RestoreDefaults();
+      } else {
+        defaults_armed_until_ = now + 4.0;
+      }
+    }
+    if (ImGui::IsItemHovered() && !armed) {
+      ImGui::SetTooltip("Every setting back to how the port ships (the display and the game "
+                        "location stay). Press twice.");
+    }
+    ImGui::PopFont();
+    ImGui::PopStyleColor();
+    ImGui::PopStyleVar(2);
+    ImGui::PopStyleColor(4);
+    ImGui::SameLine();
+  }
+  ImGui::SetCursorPosX(ImGui::GetStyle().WindowPadding.x + content_w - play_w - quit_w -
                        ImGui::GetStyle().ItemSpacing.x);
   ImGui::PushStyleColor(ImGuiCol_Button, kInk);
   ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.34f, 0.26f, 0.19f, 0.95f));

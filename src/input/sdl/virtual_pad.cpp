@@ -101,8 +101,9 @@ void SDLCALL SetPlayerIndex(void*, int) {}
 Sint16 Axis(int16_t v) { return Sint16(v); }
 
 Sint16 Trigger(uint8_t v) {
-  // 0..255 to SDL's 0..32767.
-  return Sint16(int(v) * 32767 / 255);
+  // 0..255 over the joystick axis' whole range: a virtual gamepad's trigger maps -32768..32767
+  // to 0..32767 (at rest it is -32768; 0 would be half pressed).
+  return Sint16(int(v) * 65535 / 255 - 32768);
 }
 
 }  // namespace
