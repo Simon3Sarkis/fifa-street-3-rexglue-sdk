@@ -119,6 +119,12 @@ bool IsRunningUnderWine();
 // Sleep with sub-millisecond resolution where the host provides it (Wine / Proton, POSIX); on native
 // Windows bound by the timer resolution. Unlike Sleep, short durations never become a yield.
 void SleepPrecise(std::chrono::microseconds duration);
+
+// Windows: short sleeps last up to 15.6 ms unless the process holds a high timer resolution request.
+// Startup makes one, but any timeEndPeriod in the process (SDL, a GPU driver) cancels it, and
+// Windows 11 may ignore it. This renews it and opts out of that; cheap, call it about once a second.
+// Returns how long a 1 ms sleep takes now, in milliseconds (0 where it doesn't apply).
+double KeepHighTimerResolution(bool renew);
 template <typename Rep, typename Period>
 void Sleep(std::chrono::duration<Rep, Period> duration) {
   Sleep(std::chrono::duration_cast<std::chrono::microseconds>(duration));

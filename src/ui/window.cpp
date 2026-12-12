@@ -76,6 +76,11 @@ REXCVAR_DEFINE_DOUBLE(video_mode_refresh_rate, 60.0, "Display",
     .range(24.0, 240.0)
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
+REXCVAR_DEFINE_BOOL(frame_rate_match_display, false, "Display",
+                    "Set video_mode_refresh_rate at start from the display the game is shown on: "
+                    "its refresh rate, or the highest whole fraction of it up to 240")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+
 namespace rex {
 namespace ui {
 
@@ -84,6 +89,32 @@ namespace {
 // written on the UI thread, read from any thread (frame pacers, settings UI).
 std::atomic<float> g_display_refresh_hz{0.0f};
 }  // namespace
+
+double EvenFrameRateFor(double display_hz) {
+  if (display_hz < 50.0) {
+    return 60.0;
+  }
+  double rate = display_hz;
+  for (int n = 2; rate > 240.5; ++n) {
+    rate = display_hz / n;
+  }
+  return std::min(rate, 240.0);
+}
+
+double EvenFrameRateForGameDisplay() {
+  const auto displays = EnumerateDisplays();
+  if (displays.empty()) {
+    return 60.0;
+  }
+  const int32_t wanted = REXCVAR_GET(monitor);
+  const size_t index = wanted > 0 && size_t(wanted) <= displays.size() ? size_t(wanted - 1) : 0;
+  double hz = displays[index].refresh_hz;
+  if (REXCVAR_GET(fullscreen) && REXCVAR_GET(fullscreen_mode) == "exclusive" &&
+      REXCVAR_GET(fullscreen_refresh_rate) > 0.0) {
+    hz = REXCVAR_GET(fullscreen_refresh_rate);
+  }
+  return EvenFrameRateFor(hz);
+}
 
 float Window::CachedDisplayRefreshHz() {
   return g_display_refresh_hz.load(std::memory_order_relaxed);

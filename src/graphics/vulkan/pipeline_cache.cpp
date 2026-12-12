@@ -57,6 +57,23 @@ REXCVAR_DEFINE_INT32(
     .range(-1, 32)
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
+REXCVAR_DEFINE_BOOL(vulkan_async_in_background, false, "GPU/Vulkan",
+                    "async_shader_compilation: never wait for a pipeline. A draw whose pipeline "
+                    "isn't built yet is left out until it is, and the frame is shown without it "
+                    "(off: the GPU thread builds what is queued at the end of each submission, "
+                    "and incomplete frames are held back)")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+
+REXCVAR_DEFINE_BOOL(vulkan_pipeline_cache_file, true, "GPU/Vulkan",
+                    "Keep the driver's compiled pipelines in the shader cache folder, so a start "
+                    "doesn't depend on the driver's own cache")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+
+REXCVAR_DEFINE_STRING(shader_build_progress_file, "", "GPU/Vulkan",
+                      "While the stored pipelines are built at start, write \"<built> <total>\" "
+                      "to this file")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+
 REXCVAR_DEFINE_BOOL(vulkan_tessellation_wireframe, false, "GPU/Vulkan",
                     "Render tessellation as wireframe")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
@@ -587,6 +604,10 @@ void VulkanPipelineCache::InitializeShaderStorage(const std::filesystem::path& c
     }
   }
 
+  LoadDriverPipelineCache(
+      shader_storage_root /
+      fmt::format("{:08X}.{}.vkpc", title_id, edram_fragment_shader_interlock ? "fsi" : "fbo"));
+
   // Create the pipelines.
   std::vector<PipelineCreationArguments> pipeline_creations;
   pipeline_creations.reserve(pipeline_stored_descriptions.size());
@@ -651,8 +672,34 @@ void VulkanPipelineCache::InitializeShaderStorage(const std::filesystem::path& c
 
     std::atomic<size_t> next_creation_index(0);
     std::atomic<size_t> created_pipeline_count(0);
+    // Progress for whoever started the build (the launcher's "Build shaders now").
+    const std::string progress_file = REXCVAR_GET(shader_build_progress_file);
+    std::mutex progress_lock;
+    std::chrono::steady_clock::time_point progress_written{};
+    auto write_progress = [&](size_t done, bool last) {
+      if (progress_file.empty()) {
+        return;
+      }
+      std::unique_lock<std::mutex> lock(progress_lock, std::defer_lock);
+      if (last) {
+        lock.lock();
+      } else if (!lock.try_lock()) {
+        return;
+      }
+      const auto now = std::chrono::steady_clock::now();
+      if (!last && now - progress_written < std::chrono::milliseconds(50)) {
+        return;
+      }
+      progress_written = now;
+      if (FILE* f = rex::filesystem::OpenFile(rex::to_path(progress_file), "wb")) {
+        fmt::print(f, "{} {}\n", done, pipeline_creations.size());
+        fclose(f);
+      }
+    };
+    write_progress(0, true);
+    const auto build_start = std::chrono::steady_clock::now();
     auto creation_worker = [this, &pipeline_creations, &next_creation_index,
-                            &created_pipeline_count]() {
+                            &created_pipeline_count, &write_progress]() {
       while (true) {
         size_t creation_index = next_creation_index.fetch_add(1);
         if (creation_index >= pipeline_creations.size()) {
@@ -661,6 +708,7 @@ void VulkanPipelineCache::InitializeShaderStorage(const std::filesystem::path& c
         if (EnsurePipelineCreated(pipeline_creations[creation_index])) {
           created_pipeline_count.fetch_add(1);
         }
+        write_progress(creation_index + 1, false);
       }
     };
 
@@ -681,8 +729,13 @@ void VulkanPipelineCache::InitializeShaderStorage(const std::filesystem::path& c
       }
     }
 
-    REXGPU_INFO("Created {} graphics pipelines from Vulkan storage ({} requested)",
-                created_pipeline_count.load(), pipeline_creations.size());
+    write_progress(pipeline_creations.size(), true);
+    REXGPU_INFO("Created {} graphics pipelines from Vulkan storage ({} requested) in {:.0f} ms",
+                created_pipeline_count.load(), pipeline_creations.size(),
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
+                                                          build_start)
+                    .count());
+    SaveDriverPipelineCache();
     {
       std::lock_guard<std::mutex> lock(creation_request_lock_);
       startup_loading_ = false;
@@ -714,6 +767,102 @@ void VulkanPipelineCache::InitializeShaderStorage(const std::filesystem::path& c
   storage_write_thread_ = rex::thread::Thread::Create({}, [this]() { StorageWriteThread(); });
   assert_not_null(storage_write_thread_);
   storage_write_thread_->set_name("Vulkan Storage writer");
+}
+
+namespace {
+// The driver cache file: this header, then the data vkGetPipelineCacheData gave. Drivers check
+// their own header (device, driver version) but not for damage.
+struct DriverPipelineCacheHeader {
+  uint32_t magic = 0x43505658;  // 'XVPC'
+  uint32_t version = 1;
+  uint64_t data_size = 0;
+  uint64_t data_hash = 0;
+};
+}  // namespace
+
+void VulkanPipelineCache::LoadDriverPipelineCache(const std::filesystem::path& path) {
+  if (!REXCVAR_GET(vulkan_pipeline_cache_file) || driver_pipeline_cache_ != VK_NULL_HANDLE) {
+    return;
+  }
+  driver_pipeline_cache_path_ = path;
+  std::vector<uint8_t> data;
+  if (FILE* f = rex::filesystem::OpenFile(path, "rb")) {
+    DriverPipelineCacheHeader header;
+    std::error_code ec;
+    const uint64_t file_size = std::filesystem::file_size(path, ec);
+    if (!ec && fread(&header, sizeof(header), 1, f) == 1 &&
+        header.magic == DriverPipelineCacheHeader().magic &&
+        header.version == DriverPipelineCacheHeader().version &&
+        header.data_size == file_size - sizeof(header)) {
+      data.resize(size_t(header.data_size));
+      if (fread(data.data(), 1, data.size(), f) != data.size() ||
+          XXH3_64bits(data.data(), data.size()) != header.data_hash) {
+        data.clear();
+      }
+    }
+    fclose(f);
+  }
+  const ui::vulkan::VulkanDevice* const vulkan_device = command_processor_.GetVulkanDevice();
+  const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
+  VkPipelineCacheCreateInfo create_info = {};
+  create_info.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
+  create_info.initialDataSize = data.size();
+  create_info.pInitialData = data.empty() ? nullptr : data.data();
+  if (dfn.vkCreatePipelineCache(vulkan_device->device(), &create_info, nullptr,
+                                &driver_pipeline_cache_) != VK_SUCCESS) {
+    driver_pipeline_cache_ = VK_NULL_HANDLE;
+    REXGPU_WARN("VulkanPipelineCache: no driver pipeline cache");
+    return;
+  }
+  // What the driver took over (nothing from another GPU or driver version).
+  driver_pipeline_cache_saved_size_ = 0;
+  dfn.vkGetPipelineCacheData(vulkan_device->device(), driver_pipeline_cache_,
+                             &driver_pipeline_cache_saved_size_, nullptr);
+  REXGPU_INFO("VulkanPipelineCache: driver pipeline cache: {} KB read", data.size() / 1024);
+}
+
+void VulkanPipelineCache::SaveDriverPipelineCache() {
+  if (driver_pipeline_cache_ == VK_NULL_HANDLE) {
+    return;
+  }
+  const ui::vulkan::VulkanDevice* const vulkan_device = command_processor_.GetVulkanDevice();
+  const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
+  size_t size = 0;
+  if (dfn.vkGetPipelineCacheData(vulkan_device->device(), driver_pipeline_cache_, &size,
+                                 nullptr) != VK_SUCCESS ||
+      !size || size == driver_pipeline_cache_saved_size_) {
+    return;
+  }
+  std::vector<uint8_t> data(size);
+  if (dfn.vkGetPipelineCacheData(vulkan_device->device(), driver_pipeline_cache_, &size,
+                                 data.data()) != VK_SUCCESS) {
+    return;
+  }
+  data.resize(size);
+  DriverPipelineCacheHeader header;
+  header.data_size = size;
+  header.data_hash = XXH3_64bits(data.data(), data.size());
+  // Beside the file first: a start that is stopped half way must not leave a broken one.
+  auto temp = driver_pipeline_cache_path_;
+  temp += ".tmp";
+  FILE* f = rex::filesystem::OpenFile(temp, "wb");
+  if (!f) {
+    return;
+  }
+  const bool written = fwrite(&header, sizeof(header), 1, f) == 1 &&
+                       fwrite(data.data(), 1, data.size(), f) == data.size();
+  std::error_code ec;
+  if (fclose(f) != 0 || !written) {
+    std::filesystem::remove(temp, ec);
+    return;
+  }
+  std::filesystem::rename(temp, driver_pipeline_cache_path_, ec);
+  if (ec) {
+    REXGPU_WARN("VulkanPipelineCache: cannot write the driver pipeline cache: {}", ec.message());
+    return;
+  }
+  driver_pipeline_cache_saved_size_ = size;
+  REXGPU_INFO("VulkanPipelineCache: driver pipeline cache: {} KB written", size / 1024);
 }
 
 void VulkanPipelineCache::ShutdownShaderStorage() {
@@ -767,7 +916,7 @@ void VulkanPipelineCache::EndSubmission() {
       std::lock_guard<std::mutex> lock(creation_request_lock_);
       startup_loading = startup_loading_;
     }
-    if (startup_loading) {
+    if (startup_loading || REXCVAR_GET(vulkan_async_in_background)) {
       creation_request_cond_.notify_one();
     } else {
       // Help worker threads on the processor thread to reduce warm-up latency.
@@ -825,6 +974,11 @@ void VulkanPipelineCache::Shutdown() {
   const VkDevice device = vulkan_device->device();
 
   ProcessDeferredPipelineDestructions(true);
+
+  if (driver_pipeline_cache_ != VK_NULL_HANDLE) {
+    dfn.vkDestroyPipelineCache(device, driver_pipeline_cache_, nullptr);
+    driver_pipeline_cache_ = VK_NULL_HANDLE;
+  }
 
   // Destroy all pipelines.
   last_pipeline_ = nullptr;
@@ -1141,6 +1295,15 @@ bool VulkanPipelineCache::ConfigurePipeline(
 
   auto it = pipelines_.find(description);
   if (it != pipelines_.end()) {
+    // vulkan_async_in_background: still being built (checked first: the builder stores the
+    // pipeline before it clears the flag).
+    if (REXCVAR_GET(vulkan_async_in_background) && pipeline_handle_out &&
+        it->second.is_placeholder.load(std::memory_order_acquire)) {
+      pipeline_out = VK_NULL_HANDLE;
+      pipeline_layout_out = nullptr;
+      *pipeline_handle_out = &it->second;
+      return true;
+    }
     VkPipeline found_pipeline = it->second.pipeline.load(std::memory_order_acquire);
     if (found_pipeline == VK_NULL_HANDLE) {
       PipelineCreationArguments creation_arguments;
@@ -1171,7 +1334,17 @@ bool VulkanPipelineCache::ConfigurePipeline(
   }
 
   bool queued_async_creation = false;
-  if (use_async) {
+  if (use_async && REXCVAR_GET(vulkan_async_in_background) && pipeline_handle_out) {
+    // Nothing is drawn with a placeholder, so don't spend the GPU thread's time on one.
+    creation_arguments_real.priority = async_priority;
+    pipeline.second.is_placeholder.store(true, std::memory_order_release);
+    {
+      std::lock_guard<std::mutex> lock(creation_request_lock_);
+      creation_queue_.push(creation_arguments_real);
+    }
+    creation_request_cond_.notify_one();
+    queued_async_creation = true;
+  } else if (use_async) {
     creation_arguments_real.priority = async_priority;
     PipelineCreationArguments creation_arguments_placeholder;
     if (TryGetPipelineCreationArgumentsForDescription(description, &pipeline,
@@ -1235,6 +1408,9 @@ bool VulkanPipelineCache::ConfigurePipeline(
   pipeline_layout_out = pipeline.second.pipeline_layout.load(std::memory_order_acquire);
   if (pipeline_handle_out) {
     *pipeline_handle_out = &pipeline.second;
+    if (queued_async_creation && REXCVAR_GET(vulkan_async_in_background)) {
+      return true;  // the caller sees the placeholder flag and leaves the draw out
+    }
   }
   return pipeline_out != VK_NULL_HANDLE && pipeline_layout_out != nullptr;
 }
@@ -1259,10 +1435,13 @@ void VulkanPipelineCache::GetPipelineAndLayoutByHandle(
     return;
   }
   const auto* pipeline = reinterpret_cast<const Pipeline*>(handle);
+  // The flag first: it is cleared after the finished pipeline and its layout are stored, so
+  // "not a placeholder" means the two read below are the real ones.
+  const bool is_placeholder = pipeline->is_placeholder.load(std::memory_order_acquire);
   pipeline_out = pipeline->pipeline.load(std::memory_order_acquire);
   pipeline_layout_out = pipeline->pipeline_layout.load(std::memory_order_acquire);
   if (is_placeholder_out) {
-    *is_placeholder_out = pipeline->is_placeholder.load(std::memory_order_acquire);
+    *is_placeholder_out = is_placeholder;
   }
 }
 
@@ -3526,7 +3705,7 @@ bool VulkanPipelineCache::EnsurePipelineCreated(const PipelineCreationArguments&
   const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
   const VkDevice device = vulkan_device->device();
   VkPipeline pipeline;
-  VkResult create_result = dfn.vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1,
+  VkResult create_result = dfn.vkCreateGraphicsPipelines(device, driver_pipeline_cache_, 1,
                                                          &pipeline_create_info, nullptr, &pipeline);
   VulkanCommandProcessor::frame_work_.pipelines_created.fetch_add(1, std::memory_order_relaxed);
   if (create_result != VK_SUCCESS) {

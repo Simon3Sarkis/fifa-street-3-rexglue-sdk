@@ -445,6 +445,9 @@ class Presenter {
 
   // Requests (re)painting with the UI if there's UI to draw.
   void RequestUIPaintFromUIThread();
+  // present_variable_refresh while the game draws: each new guest frame paints (UI included), so
+  // UI drawers don't ask for repaints of their own.
+  bool GuestFramesDrivePaint() const;
 
  protected:
   enum class PaintResult {
@@ -1079,6 +1082,8 @@ class Presenter {
   // Accessible only by refreshing, whether the last refresh contained an image
   // rather than being blank.
   bool guest_output_active_last_refresh_ = false;
+  // Steady clock, ns; 0 = no guest frame yet (GuestFramesDrivePaint).
+  std::atomic<int64_t> last_guest_refresh_ns_{0};
 
   // Guest frame timestamps for GetGuestFrameStats, written by the refreshing
   // thread, read by any thread. Sized to cover the stats window even at very

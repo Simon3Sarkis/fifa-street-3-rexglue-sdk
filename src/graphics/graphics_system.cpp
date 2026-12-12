@@ -91,6 +91,12 @@ REXCVAR_DEFINE_INT32(vblank_from_display_offset_us, 500, "GPU",
 REXCVAR_DEFINE_BOOL(vblank_from_display_log, false, "GPU",
                     "Log the display lock's worst phase error every 120 frames");
 
+REXCVAR_DEFINE_BOOL(keep_timer_resolution, true, "GPU",
+                    "Windows: renew the high timer resolution request every second, so the game's "
+                    "short sleeps stay short (something in the process can cancel it: every wait "
+                    "then takes up to 15.6 ms and 60 FPS turns into a 60 / 30 mix)")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
 REXCVAR_DEFINE_BOOL(vblank_no_vsync_use_present_limiter, false, "GPU",
                     "Use the host present limiter FPS as the guest no-vsync vblank cadence")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
@@ -325,8 +331,26 @@ X_STATUS GraphicsSystem::SetupGuestGpu(runtime::FunctionDispatcher* function_dis
         const bool display_lock_allowed = !rex::thread::IsRunningUnderWine();
         bool display_locked = false;
         uint32_t logged_divider = ~0u;
+        std::chrono::steady_clock::time_point timer_resolution_checked{};
+        double worst_sleep_ms = 0.0;
+        int timer_resolution_checks = 0;
 #endif
         while (vsync_worker_running_) {
+#if REX_PLATFORM_WIN32
+          // Right after a vblank, about once a second.
+          if (const auto now = std::chrono::steady_clock::now();
+              now - timer_resolution_checked > std::chrono::seconds(1)) {
+            timer_resolution_checked = now;
+            const double slept_ms =
+                rex::thread::KeepHighTimerResolution(REXCVAR_GET(keep_timer_resolution));
+            worst_sleep_ms = std::max(worst_sleep_ms, slept_ms);
+            if (++timer_resolution_checks >= 10) {
+              REXGPU_INFO("[timer] a 1 ms sleep takes up to {:.1f} ms", worst_sleep_ms);
+              timer_resolution_checks = 0;
+              worst_sleep_ms = 0.0;
+            }
+          }
+#endif
           // The game is held (a host menu is open): no vblanks, and the schedule starts afresh
           // on resume instead of catching up.
           if (chrono::Clock::guest_clock_paused()) {
@@ -349,6 +373,11 @@ X_STATUS GraphicsSystem::SetupGuestGpu(runtime::FunctionDispatcher* function_dis
                 std::abs(n * display_period - double(vsync_interval_host_ticks)) <
                     0.025 * double(vsync_interval_host_ticks)) {
               divider = uint32_t(n);
+            }
+            // A variable refresh rate display follows the game: below its top rate there is no
+            // fixed refresh to lock to.
+            if (n > 1.0 && rex::cvar::Query<bool>("present_variable_refresh")) {
+              divider = 0;
             }
           }
           if (divider != logged_divider) {

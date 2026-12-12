@@ -429,6 +429,14 @@ class VulkanPipelineCache {
   std::deque<std::pair<uint64_t, VkPipeline>> deferred_destroy_pipelines_;
   std::mutex deferred_destroy_lock_;
 
+  // The driver's compiled pipelines, kept in the shader cache folder (vulkan_pipeline_cache_file):
+  // read before the stored pipelines are built, written after if the build added any.
+  void LoadDriverPipelineCache(const std::filesystem::path& path);
+  void SaveDriverPipelineCache();
+  VkPipelineCache driver_pipeline_cache_ = VK_NULL_HANDLE;
+  std::filesystem::path driver_pipeline_cache_path_;
+  size_t driver_pipeline_cache_saved_size_ = 0;
+
   // Currently open shader storage path.
   std::filesystem::path shader_storage_cache_root_;
   uint32_t shader_storage_title_id_ = 0;

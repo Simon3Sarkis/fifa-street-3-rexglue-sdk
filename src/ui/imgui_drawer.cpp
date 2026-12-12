@@ -704,8 +704,9 @@ void ImGuiDrawer::Draw(UIDrawContext& ui_draw_context) {
   if (std::any_of(dialogs_.cbegin(), dialogs_.cend(),
                   [](const ImGuiDialog* dialog) { return dialog->WantsContinuousRepaint(); })) {
     // Repaint (and handle input) continuously if still active. In detached mode
-    // there is no presenter; the app drives repaint via its own present loop.
-    if (presenter_) {
+    // there is no presenter; the app drives repaint via its own present loop. With a variable
+    // refresh rate display (present_variable_refresh) the game's next frame repaints it.
+    if (presenter_ && !presenter_->GuestFramesDrivePaint()) {
       presenter_->RequestUIPaintFromUIThread();
     }
   }

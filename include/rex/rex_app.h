@@ -174,6 +174,11 @@ class ReXApp : public ui::WindowedApp, public ui::WindowListener, public ui::Win
   /// Everything is set up -- last chance to patch guest memory/code.
   virtual void OnPreLaunchModule() {}
 
+  /// build_shaders: no window, no game: load the game, build every stored pipeline into the
+  /// shader cache and end the program (exit code 0 if it worked). The launcher starts the program
+  /// this way for its "Build shaders now" button. Never returns.
+  [[noreturn]] void BuildShadersAndExit();
+
   /// Called after the main guest thread is created but before it starts
   /// executing. The thread is suspended -- attach debuggers/monitors here.
   virtual void OnPostLaunchModule(system::XThread* thread) { (void)thread; }

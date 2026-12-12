@@ -137,6 +137,12 @@ REXCVAR_DEFINE_BOOL(present_frame_pacing, true, "UI",
                     "has been up for its whole share of refreshes, so every frame stays on screen "
                     "the same number of refreshes, like an external 60 FPS limiter")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(present_variable_refresh, false, "UI",
+                    "For G-Sync / FreeSync / VRR displays: present only when the game has a new "
+                    "frame, at the moment it is ready, so the display refreshes with the game. Off: "
+                    "a fixed refresh rate, each frame held for its share of refreshes "
+                    "(present_frame_pacing)")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 // When the shown guest frame was acquired (steady clock, ns; 0 = none yet).
 static std::atomic<int64_t> g_shown_frame_since_ns{0};
 static std::atomic<bool> g_presents_every_refresh{false};
@@ -159,7 +165,7 @@ static double DisplayRefreshPeriodUs() {
 // on a display at a whole multiple of 60 Hz, N refreshes per frame, minus half a refresh of
 // tolerance so a frame that is on time is never held one refresh too long.
 static int64_t PacingHoldNs() {
-  if (!REXCVAR_GET(present_frame_pacing)) {
+  if (!REXCVAR_GET(present_frame_pacing) || REXCVAR_GET(present_variable_refresh)) {
     return 0;
   }
   // Only where presents go out once per refresh (borderless / windowed through the compositor);
@@ -695,6 +701,10 @@ bool Presenter::RefreshGuestOutput(
       return false;
     }
     guest_output_active_last_refresh_ = true;
+    last_guest_refresh_ns_.store(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                     std::chrono::steady_clock::now().time_since_epoch())
+                                     .count(),
+                                 std::memory_order_relaxed);
     // Present-cadence telemetry: the interval between guest output refreshes
     // is the cadence the host presents at (painting is triggered per
     // refresh), which VRR displays turn directly into perceived smoothness.
@@ -1059,6 +1069,19 @@ void Presenter::RemoveUIDrawerFromUIThread(UIDrawer* drawer) {
     HandleUIDrawersChangeFromUIThread(false);
     return;
   }
+}
+
+bool Presenter::GuestFramesDrivePaint() const {
+  if (!REXCVAR_GET(present_variable_refresh)) {
+    return false;
+  }
+  // While the game draws; in the launcher or a loading screen that draws nothing, the UI repaints
+  // itself as usual.
+  const int64_t last = last_guest_refresh_ns_.load(std::memory_order_relaxed);
+  const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                          std::chrono::steady_clock::now().time_since_epoch())
+                          .count();
+  return last && now - last < 100'000'000;
 }
 
 void Presenter::RequestUIPaintFromUIThread() {

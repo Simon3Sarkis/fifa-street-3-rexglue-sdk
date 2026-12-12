@@ -40,6 +40,11 @@ struct DisplayInfo {
 };
 // Implemented by the platform window backend; empty before the video subsystem is up.
 std::vector<DisplayInfo> EnumerateDisplays();
+// The frame rate that is even on a display running at `display_hz`: its refresh rate, or the
+// highest whole fraction of it the game can run at (up to 240). 60 if unknown.
+double EvenFrameRateFor(double display_hz);
+// The same for the display the game is shown on (monitor, fullscreen_refresh_rate).
+double EvenFrameRateForGameDisplay();
 
 class Window {
  public:

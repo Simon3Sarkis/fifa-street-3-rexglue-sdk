@@ -204,6 +204,10 @@ void SleepPrecise(std::chrono::microseconds duration) {
   }
 }
 
+double KeepHighTimerResolution(bool) {
+  return 0.0;
+}
+
 void Sleep(std::chrono::microseconds duration) {
   timespec rqtp = DurationToTimeSpec(duration);
   timespec rmtp = {};

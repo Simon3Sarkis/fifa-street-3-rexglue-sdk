@@ -2724,6 +2724,7 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontb
 
   bool skip_present_due_async_placeholder = REXCVAR_GET(async_shader_compilation) &&
                                             REXCVAR_GET(vulkan_async_skip_incomplete_frames) &&
+                                            !REXCVAR_GET(vulkan_async_in_background) &&
                                             frame_used_async_placeholder_pipeline_;
   auto log_debug_frame_summary = [&]() {
     int32_t remaining = REXCVAR_GET(vulkan_debug_log_frame_summaries_remaining);
@@ -7252,7 +7253,8 @@ void VulkanCommandProcessor::CheckSubmissionFenceAndDeviceLoss(uint64_t await_su
 }
 
 bool VulkanCommandProcessor::CanEndSubmissionImmediately() const {
-  return !submission_open_ || (!scratch_buffer_used_ && !pipeline_cache_->IsCreatingPipelines());
+  return !submission_open_ || (!scratch_buffer_used_ && (REXCVAR_GET(vulkan_async_in_background) ||
+                                                         !pipeline_cache_->IsCreatingPipelines()));
 }
 
 void VulkanCommandProcessor::DebugRecordResolve(uint32_t address, uint32_t length, bool scaled) {

@@ -35,7 +35,7 @@ class SettingsModel {
   // One setting for a game's own menu: short texts, its choices and the current one.
   struct Row {
     std::string key;    // stable id, e.g. "screen_mode"
-    std::string page;   // "Display", "Graphics", "Audio" or "Controller"
+    std::string page;   // "Display", "Graphics", "Performance", "Audio" or "Controller"
     std::string label;
     std::string help;   // one line on what it does
     bool restart = false;  // takes effect the next time the game starts
@@ -72,9 +72,13 @@ class SettingsModel {
   void ApplyLive();
   void SaveForNextStart();
   std::vector<Choice> RefreshChoices() const;
-  // Frame rates offered: 60 (the console), the common display rates up to 240, and the current
-  // display's own rate.
+  // Frame rates offered: 0 (match the display), 60 (the console), the common display rates up to
+  // 240, and the current display's own rate and its whole fractions (72 at 144 Hz).
   std::vector<int> FrameRates() const;
+  int FrameRateIndex() const;  // frame_rate_ in FrameRates()
+  // "Match display (144 FPS)", "72 FPS".
+  std::string FrameRateLabel(int rate) const;
+  int DisplayHz() const;  // the chosen display's current rate, 0 if unknown
   // The sizes offered in the Resolution list: a game resolution preset times a render scale,
   // sized for the picture shape chosen, smallest first, each size once.
   struct ResolutionOption {
@@ -103,7 +107,12 @@ class SettingsModel {
   int button_pictures_index_ = 0;     // see kButtonPictures
   bool has_aspect_ = false;    // the game defines the aspect_ratio cvar
   bool has_render_height_ = false;  // the game defines render_height (low-end sizes)
-  int frame_rate_index_ = 0;   // into FrameRates() (0 = 60, as on the console)
+  int frame_rate_ = 60;        // frames per second (60 as on the console); 0 = match the display
+  // Performance.
+  bool has_smooth_pacing_ = false;  // the game defines the smooth_frame_pacing cvar
+  int smooth_pacing_index_ = 1;     // 0 as on the console, 1 even
+  int variable_refresh_index_ = 0;  // present_variable_refresh
+  int async_shaders_index_ = 0;     // async_shader_compilation
   int upscale_index_ = 0;      // see kUpscalers in the .cpp (0 = bilinear, the original)
   int sharpness_index_ = 3;    // see kSharpness in the .cpp
   int aniso_index_ = 0;        // 0 = the game's own filtering, then 2x..16x
@@ -177,6 +186,11 @@ class LauncherDialog final : public ImGuiDialog, public SettingsModel {
     // The shipped settings file (under the user's): "Restore defaults" sets its values, and the
     // built-in defaults for what it doesn't set.
     std::filesystem::path defaults_path;
+    // "Build shaders now" (Performance tab; none when empty): the arguments that make this
+    // program build them and exit, for the game at `game_path`. The launcher adds where the
+    // progress goes.
+    std::function<std::vector<std::string>(const std::filesystem::path& game_path)>
+        build_shaders_args;
   };
   using CheckGameCallback = std::function<GameCheck(const std::filesystem::path&)>;
   using PlayCallback = std::function<void(const std::filesystem::path& game_path)>;
@@ -192,9 +206,13 @@ class LauncherDialog final : public ImGuiDialog, public SettingsModel {
 
  private:
   struct PickerState;
-  // Display, Graphics, and Updates when the app has an updater (Options::update_notice).
-  // Display, Graphics, Controls, and Updates when the app has an updater.
-  int TabCount() const { return options_.update_notice ? 5 : 4; }
+  // Display, Graphics, Performance, Audio, Controls, and Updates when the app has an updater.
+  int TabCount() const { return options_.update_notice ? 6 : 5; }
+  // "Build shaders now": a second copy of the program builds them, without a window.
+  struct ShaderBuild;
+  void StartShaderBuild();
+  void PollShaderBuild();
+  void StopShaderBuild();
   // The controllers SDL sees, by name, for the Controls tab.
   std::string ConnectedPads() const;
   void SetGame(const std::filesystem::path& path);
@@ -210,8 +228,9 @@ class LauncherDialog final : public ImGuiDialog, public SettingsModel {
 
   GameCheck game_check_;
   std::shared_ptr<PickerState> picker_;
+  std::unique_ptr<ShaderBuild> shader_build_;
 
-  int tab_ = 0;                // Display, Graphics, Audio, Controls, Updates
+  int tab_ = 0;                // Display, Graphics, Performance, Audio, Controls, Updates
   int tab_request_ = -1;       // tab to select on the next frame (LB / RB, PgUp / PgDn)
   double defaults_armed_until_ = -1.0;  // first press of Restore defaults: a second confirms
   // The controller driving the menu: its family picks the confirm glyph.

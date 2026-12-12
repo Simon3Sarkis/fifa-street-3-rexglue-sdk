@@ -11,7 +11,9 @@
 #include <algorithm>
 #include <cctype>
 #include <cfloat>
+#include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <mutex>
@@ -22,12 +24,16 @@
 #include <imgui.h>
 
 #include <rex/cvar.h>
+#include <rex/filesystem.h>
 #include <rex/logging.h>
 #include <rex/ui/imgui_drawer.h>
 #include <rex/ui/presenter.h>
 #include <rex/ui/window_sdl.h>
 #include <rex/ui/windowed_app_context.h>
 
+REXCVAR_DEFINE_BOOL(launcher_autobuild_shaders, false, "UI",
+                    "Testing: press the launcher's Build shaders button once its tab is shown")
+    .debug_only();
 REXCVAR_DEFINE_INT32(launcher_autoplay_ms, 0, "UI",
                      "Testing: press the launcher's Play by itself this many ms after it first "
                      "shows (0 = off)")
@@ -180,7 +186,8 @@ constexpr AnisoLevel kAniso[] = {
 
 const char* const kFxaa[] = {"none", "fxaa", "fxaa_extreme"};
 
-const char* const kTabs[] = {"Display", "Graphics", "Audio", "Controls", "Updates"};
+const char* const kTabs[] = {"Display", "Graphics", "Performance", "Audio", "Controls", "Updates"};
+constexpr int kUpdatesTab = 5;
 
 // Controls tab choices.
 struct VibrationLevel {
@@ -224,7 +231,8 @@ const std::vector<std::string_view> kLiveCvars = {
     "anisotropic_override", "swap_post_effect",                "show_fps_counter",
     "show_fps_counter_detail", "hid_rumble_enabled",            "hid_rumble_strength",
     "hid_trigger_effect",     "hid_light_bar",                   "hid_nintendo_button_labels",
-    "hid_stick_deadzone",     "audio_volume"};
+    "hid_stick_deadzone",     "audio_volume",                    "present_variable_refresh",
+    "smooth_frame_pacing"};
 
 // Colours (0-1 RGBA), after FIFA Street 3's own menus: a parchment panel with ragged paint edges,
 // dark ink, the selected row in a red pill. Drawn with shapes only (no game art).
@@ -375,6 +383,15 @@ struct LauncherDialog::PickerState {
   std::string error;
 };
 
+struct LauncherDialog::ShaderBuild {
+  SDL_Process* process = nullptr;  // while it runs
+  std::filesystem::path progress_file;
+  int done = 0;
+  int total = 0;
+  bool ok = false;
+  std::string message;  // once it has ended
+};
+
 LauncherDialog::LauncherDialog(ImGuiDrawer* drawer, Window* window, Options options,
                                CheckGameCallback check_game, PlayCallback play, QuitCallback quit)
     : ImGuiDialog(drawer),
@@ -398,6 +415,7 @@ LauncherDialog::LauncherDialog(ImGuiDrawer* drawer, Window* window, Options opti
 // The owner destroys the dialog (outside the UI drawer) once Play or Quit has run; Close() isn't
 // used, because a closed ImGuiDialog deletes itself.
 LauncherDialog::~LauncherDialog() {
+  StopShaderBuild();
   OnClose();
   if (pad_opened_) {
     SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
@@ -458,16 +476,15 @@ void SettingsModel::LoadFromSettings() {
     }
   }
 
-  frame_rate_index_ = 0;
-  {
-    const int rate = int(std::lround(Setting<double>("video_mode_refresh_rate")));
-    const auto rates = FrameRates();
-    for (size_t i = 0; i < rates.size(); ++i) {
-      if (rates[i] == rate) {
-        frame_rate_index_ = int(i);
-      }
-    }
+  frame_rate_ = Setting<bool>("frame_rate_match_display")
+                    ? 0
+                    : int(std::lround(Setting<double>("video_mode_refresh_rate")));
+  has_smooth_pacing_ = rex::cvar::GetFlagInfo("smooth_frame_pacing") != nullptr;
+  if (has_smooth_pacing_) {
+    smooth_pacing_index_ = Setting<bool>("smooth_frame_pacing") ? 1 : 0;
   }
+  variable_refresh_index_ = Setting<bool>("present_variable_refresh") ? 1 : 0;
+  async_shaders_index_ = Setting<bool>("async_shader_compilation") ? 1 : 0;
 
   const std::string resolution = Setting<std::string>("resolution");
   has_render_height_ = rex::cvar::GetFlagInfo("render_height") != nullptr;
@@ -624,7 +641,8 @@ void SettingsModel::RestoreDefaults() {
   std::vector<std::string_view> names = {
       "fullscreen", "fullscreen_mode", "fullscreen_refresh_rate",
       "vulkan_allow_present_mode_immediate", "button_pictures", "aspect_ratio",
-      "video_mode_refresh_rate", "resolution", "render_height", "draw_resolution_scale_x",
+      "video_mode_refresh_rate", "frame_rate_match_display", "async_shader_compilation",
+      "resolution", "render_height", "draw_resolution_scale_x",
       "hid_dualsense_hd_haptics", "audio_force_stereo"};
   names.insert(names.end(), kLiveCvars.begin(), kLiveCvars.end());
   for (std::string_view name : names) {
@@ -672,6 +690,93 @@ void SettingsModel::ApplyLive() {
   }
   if (has_audio_volume_) {
     rex::cvar::SetFlagByName("audio_volume", std::to_string(volume_index_ * 10));
+  }
+  rex::cvar::SetFlagByName("present_variable_refresh", variable_refresh_index_ ? "true" : "false");
+  if (has_smooth_pacing_) {
+    rex::cvar::SetFlagByName("smooth_frame_pacing", smooth_pacing_index_ ? "true" : "false");
+  }
+}
+
+void LauncherDialog::StartShaderBuild() {
+  if (shader_build_ && shader_build_->process) {
+    return;
+  }
+  // The shaders depend on the settings (render scale, GPU): the other copy reads them.
+  SaveAll();
+  shader_build_ = std::make_unique<ShaderBuild>();
+  std::error_code ec;
+  auto dir = std::filesystem::temp_directory_path(ec);
+  if (ec) {
+    dir = rex::filesystem::GetExecutableFolder();
+  }
+  shader_build_->progress_file =
+      dir / fmt::format("rex_shader_build_{}.txt",
+                        std::chrono::steady_clock::now().time_since_epoch().count());
+  std::vector<std::string> args = options_.build_shaders_args(game_path_);
+  args.insert(args.begin(), rex::path_to_utf8(rex::filesystem::GetExecutablePath()));
+  args.push_back("--shader_build_progress_file=" +
+                 rex::path_to_utf8(shader_build_->progress_file));
+  std::vector<const char*> argv;
+  for (const auto& a : args) {
+    argv.push_back(a.c_str());
+  }
+  argv.push_back(nullptr);
+  // No console: a program started from the desktop has no output handles to pass on.
+  const SDL_PropertiesID props = SDL_CreateProperties();
+  SDL_SetPointerProperty(props, SDL_PROP_PROCESS_CREATE_ARGS_POINTER, argv.data());
+  for (const char* stream :
+       {SDL_PROP_PROCESS_CREATE_STDIN_NUMBER, SDL_PROP_PROCESS_CREATE_STDOUT_NUMBER,
+        SDL_PROP_PROCESS_CREATE_STDERR_NUMBER}) {
+    SDL_SetNumberProperty(props, stream, SDL_PROCESS_STDIO_NULL);
+  }
+  shader_build_->process = SDL_CreateProcessWithProperties(props);
+  SDL_DestroyProperties(props);
+  if (!shader_build_->process) {
+    shader_build_->message = "Couldn't start the build";
+    REXLOG_WARN("Launcher: cannot start the shader build: {}", SDL_GetError());
+  } else {
+    REXLOG_INFO("Launcher: building the shaders");
+  }
+}
+
+void LauncherDialog::PollShaderBuild() {
+  if (!shader_build_ || !shader_build_->process) {
+    return;
+  }
+  auto& build = *shader_build_;
+  if (FILE* f = rex::filesystem::OpenFile(build.progress_file, "rb")) {
+    int done = 0, total = 0;
+    if (std::fscanf(f, "%d %d", &done, &total) == 2 && total > 0) {
+      build.done = done;
+      build.total = total;
+    }
+    fclose(f);
+  }
+  int exit_code = -1;
+  if (!SDL_WaitProcess(build.process, false, &exit_code)) {
+    return;
+  }
+  SDL_DestroyProcess(build.process);
+  build.process = nullptr;
+  std::error_code ec;
+  std::filesystem::remove(build.progress_file, ec);
+  build.ok = exit_code == 0;
+  build.message = !build.ok        ? std::string("The build failed (see the logs folder)")
+                  : build.total > 0 ? fmt::format("Ready: {} built for this PC", build.total)
+                                    : std::string("Ready");
+  REXLOG_INFO("Launcher: shader build ended, exit code {}, {} of {}", exit_code, build.done,
+              build.total);
+}
+
+void LauncherDialog::StopShaderBuild() {
+  if (shader_build_ && shader_build_->process) {
+    // What it has built so far is in the driver's cache; the cache files are written whole.
+    SDL_KillProcess(shader_build_->process, true);
+    SDL_WaitProcess(shader_build_->process, true, nullptr);
+    SDL_DestroyProcess(shader_build_->process);
+    shader_build_->process = nullptr;
+    std::error_code ec;
+    std::filesystem::remove(shader_build_->progress_file, ec);
   }
 }
 
@@ -859,7 +964,9 @@ void SettingsModel::SaveForNextStart() {
   }
   table.insert_or_assign("draw_resolution_scale_x", int64_t(scale));
   table.insert_or_assign("draw_resolution_scale_y", int64_t(scale));
-  table.insert_or_assign("video_mode_refresh_rate", double(FrameRates()[frame_rate_index_]));
+  table.insert_or_assign("frame_rate_match_display", frame_rate_ == 0);
+  table.insert_or_assign("video_mode_refresh_rate", double(frame_rate_ ? frame_rate_ : 60));
+  table.insert_or_assign("async_shader_compilation", async_shaders_index_ == 1);
   if (has_controls_) {
     table.insert_or_assign("hid_dualsense_hd_haptics", hd_haptics_index_ == 1);
   }
@@ -906,8 +1013,10 @@ void SettingsModel::SaveAll() {
   if (has_controls_) {
     rex::cvar::SetFlagByName("hid_dualsense_hd_haptics", hd_haptics_index_ ? "true" : "false");
   }
+  rex::cvar::SetFlagByName("frame_rate_match_display", frame_rate_ == 0 ? "true" : "false");
   rex::cvar::SetFlagByName("video_mode_refresh_rate",
-                           std::to_string(FrameRates()[frame_rate_index_]));
+                           std::to_string(frame_rate_ ? frame_rate_ : 60));
+  rex::cvar::SetFlagByName("async_shader_compilation", async_shaders_index_ ? "true" : "false");
   if (has_button_pictures_) {
     rex::cvar::SetFlagByName("button_pictures", kButtonPictures[button_pictures_index_].value);
   }
@@ -929,6 +1038,8 @@ void SettingsModel::SaveAll() {
                                            "draw_resolution_scale_x",
                                            "draw_resolution_scale_y",
                                            "video_mode_refresh_rate",
+                                           "frame_rate_match_display",
+                                           "async_shader_compilation",
                                            "audio_force_stereo"};
     if (has_controls_) {
       names.push_back("hid_dualsense_hd_haptics");
@@ -1190,16 +1301,40 @@ std::vector<SettingsModel::ResolutionOption> SettingsModel::ResolutionOptions() 
 }
 
 std::vector<int> SettingsModel::FrameRates() const {
-  std::vector<int> rates = {60, 120, 144, 165, 240};
-  if (!displays_.empty()) {
-    const int display_hz = int(std::lround(displays_[display_index_].refresh_hz));
-    if (display_hz > 60 && display_hz <= 240 &&
-        std::find(rates.begin(), rates.end(), display_hz) == rates.end()) {
-      rates.push_back(display_hz);
-      std::sort(rates.begin(), rates.end());
+  std::vector<int> rates = {0, 60, 120, 144, 165, 240};
+  // The display's own rate and its whole fractions: every frame stays up for the same number of
+  // refreshes (60 FPS on a 144 Hz display alternates between 2 and 3).
+  const float hz = displays_.empty() ? 0.0f : displays_[display_index_].refresh_hz;
+  for (int n = 1; hz / float(n) > 60.5f; ++n) {
+    if (hz / float(n) < 240.5f) {
+      rates.push_back(int(std::lround(hz / float(n))));
     }
   }
+  if (frame_rate_ >= 24 && frame_rate_ <= 240) {
+    rates.push_back(frame_rate_);  // set by hand in the settings file
+  }
+  std::sort(rates.begin(), rates.end());
+  rates.erase(std::unique(rates.begin(), rates.end()), rates.end());
   return rates;
+}
+
+int SettingsModel::FrameRateIndex() const {
+  const auto rates = FrameRates();
+  const auto it = std::find(rates.begin(), rates.end(), frame_rate_);
+  return it == rates.end() ? 1 : int(it - rates.begin());
+}
+
+int SettingsModel::DisplayHz() const {
+  return displays_.empty() ? 0 : int(std::lround(displays_[display_index_].refresh_hz));
+}
+
+std::string SettingsModel::FrameRateLabel(int rate) const {
+  if (rate) {
+    return fmt::format("{} FPS", rate);
+  }
+  return DisplayHz() ? fmt::format("Match display ({})",
+                                   std::lround(EvenFrameRateFor(displays_[display_index_].refresh_hz)))
+                     : std::string("Match display");
 }
 
 std::vector<SettingsModel::Choice> SettingsModel::RefreshChoices() const {
@@ -1298,13 +1433,31 @@ std::vector<SettingsModel::Row> SettingsModel::Rows() const {
     frame_rate_rows_ = FrameRates();
     std::vector<std::string> rates;
     for (int rate : frame_rate_rows_) {
-      rates.push_back(fmt::format("{} FPS", rate));
+      rates.push_back(FrameRateLabel(rate));
     }
-    add("Graphics", "frame_rate", "Frame rate",
-        "60 as on the console. Higher rates are smooth on a display running at that rate; the "
-        "game keeps its normal speed.",
-        true, std::move(rates), frame_rate_index_);
+    add("Performance", "frame_rate", "Frame rate",
+        DisplayHz() > 60
+            ? fmt::format("60 as on the console. Smoothest on your display: rates that divide its "
+                          "{} Hz evenly. The game keeps its normal speed.",
+                          DisplayHz())
+            : std::string("60 as on the console. Higher rates need a display that runs at them; "
+                          "the game keeps its normal speed."),
+        true, std::move(rates), FrameRateIndex());
   }
+  if (has_smooth_pacing_) {
+    add("Performance", "frame_pacing", "Frame pacing",
+        "Smooth: even motion at any frame rate, and a late frame is shown at once. Console: a "
+        "late frame waits for the next refresh.",
+        false, {"Console", "Smooth"}, smooth_pacing_index_);
+  }
+  add("Performance", "display_sync", "Display type",
+      "Variable: for G-Sync, FreeSync and VRR displays, which refresh when the game has a new "
+      "frame.",
+      false, {"Fixed refresh", "Variable refresh"}, variable_refresh_index_);
+  add("Performance", "new_shaders", "New shaders",
+      "At once: built when first seen, a short hitch if it takes long. Background: no hitch, but "
+      "the object can appear a moment late.",
+      true, {"At once", "In background"}, async_shaders_index_);
   add("Graphics", "anti_aliasing", "Anti-aliasing", "Smooths jagged edges; a little softer.",
       false, {"Off", "FXAA", "FXAA extreme"}, fxaa_index_);
   add("Graphics", "texture_filtering", "Texture filtering",
@@ -1408,7 +1561,18 @@ bool SettingsModel::Choose(std::string_view key, int index) {
     resolution_index_ = resolution_rows_[index].preset;
     scale_index_ = resolution_rows_[index].scale - 1;
   } else if (key == "frame_rate") {
-    pick(frame_rate_index_, int(frame_rate_rows_.size()));
+    if (index < 0 || index >= int(frame_rate_rows_.size())) {
+      return false;
+    }
+    frame_rate_ = frame_rate_rows_[index];
+  } else if (key == "frame_pacing") {
+    pick(smooth_pacing_index_, 2);
+    ApplyLive();
+  } else if (key == "display_sync") {
+    pick(variable_refresh_index_, 2);
+    ApplyLive();
+  } else if (key == "new_shaders") {
+    pick(async_shaders_index_, 2);
   } else if (key == "anti_aliasing") {
     pick(fxaa_index_, int(std::size(kFxaa)));
     ApplyLive();
@@ -1615,7 +1779,7 @@ void LauncherDialog::OnDraw(ImGuiIO& io) {
       ImGui::PopStyleColor();
       ImGui::SameLine();
       if (ImGui::SmallButton("Updates")) {
-        tab_request_ = 4;
+        tab_request_ = kUpdatesTab;
       }
     }
   }
@@ -1809,6 +1973,23 @@ void LauncherDialog::OnDraw(ImGuiIO& io) {
                     ImGuiChildFlags_NavFlattened, ImGuiWindowFlags_NoScrollbar);
   ImGui::Dummy(ImVec2(0, 4.0f * s));
   first_tab_row_ = row_counter_;
+  // A button in a row's field: the row shows the game's red pill while it is focused / hovered.
+  auto row_button = [&](const char* label, bool primary, float width) {
+    if (primary) {
+      ImGui::PushStyleColor(ImGuiCol_Button, kAccent);
+      ImGui::PushStyleColor(ImGuiCol_ButtonHovered, kAccentHover);
+      ImGui::PushStyleColor(ImGuiCol_ButtonActive, kAccentHover);
+      ImGui::PushStyleColor(ImGuiCol_Text, kTextLight);
+    }
+    const bool pressed = ImGui::Button(label, ImVec2(width, 0));
+    if (primary) {
+      ImGui::PopStyleColor(4);
+    }
+    if (ImGui::GetIO().NavVisible ? ImGui::IsItemFocused() : ImGui::IsItemHovered()) {
+      hot_row_next_ = current_row_;
+    }
+    return pressed;
+  };
   if (tab_ == 0) {
     // Display.
     std::vector<Choice> displays;
@@ -1951,29 +2132,111 @@ void LauncherDialog::OnDraw(ImGuiIO& io) {
       ApplyLive();
     }
 
-    // The game runs at the video mode's refresh rate and keeps its speed (match clock checked
-    // at 60, 120, 144 and 240).
+  } else if (tab_ == 2) {
+    // Performance. The game runs at the video mode's refresh rate and keeps its speed (match clock
+    // checked at 60, 120, 144 and 240).
     const auto rates = FrameRates();
-    const int display_hz = displays_.empty()
-                               ? 0
-                               : int(std::lround(displays_[display_index_].refresh_hz));
+    const float display_hz = displays_.empty() ? 0.0f : displays_[display_index_].refresh_hz;
     std::vector<Choice> frame_rates;
     for (const int rate : rates) {
-      std::string label = rate == 60 ? "60 FPS (as on the console)" : fmt::format("{} FPS", rate);
-      if (rate == display_hz) {
-        label += "  - your display";
+      const float refreshes = rate ? display_hz / float(rate) : 0.0f;
+      const bool even = refreshes > 0.97f && std::abs(refreshes - std::round(refreshes)) < 0.03f;
+      std::string label = rate == 60 ? "60 FPS (as on the console)" : FrameRateLabel(rate);
+      std::string tip;
+      if (rate == 0) {
+        tip = "Your display's own rate, found at each start (up to 240). Smoothest when the PC "
+              "keeps up; when it can't, the frame rate drops and the motion stays even.";
+      } else {
+        tip = rate == 60 ? std::string("The console's frame rate.")
+                         : fmt::format("The game draws {} times a second at its normal speed.", rate);
+        if (display_hz > 0.0f) {
+          if (even) {
+            label += "  - even on your display";
+            tip += fmt::format(" Each frame stays up for {} refresh{} of your {} display.",
+                               std::lround(refreshes), std::lround(refreshes) == 1 ? "" : "es",
+                               FormatHz(display_hz));
+          } else {
+            tip += fmt::format(" It doesn't divide your display's {} evenly, so frames stay up for "
+                               "different times (a variable refresh display avoids that).",
+                               FormatHz(display_hz));
+          }
+        }
       }
-      std::string tip =
-          rate == 60 ? "The console's frame rate."
-                     : fmt::format("The game runs {} times a second at its normal speed. Smooth "
-                                   "when your display runs at {} Hz (or a multiple of it); the "
-                                   "PC must keep up, or it drops below.",
-                                   rate, rate);
       frame_rates.push_back({std::move(label), std::move(tip)});
     }
+    int rate_index = FrameRateIndex();
     row_label("Frame rate", Applies::kRestart);
-    DrawCombo("##framerate", frame_rate_index_, frame_rates, true, field_w);
-  } else if (tab_ == 2) {
+    if (DrawCombo("##framerate", rate_index, frame_rates, true, field_w)) {
+      frame_rate_ = rates[rate_index];
+    }
+    if (has_smooth_pacing_) {
+      row_label("Frame pacing", Applies::kNow);
+      if (DrawCombo("##pacing", smooth_pacing_index_,
+                    {{"As on the console", "A frame that is late by any amount waits for the next "
+                                           "refresh, and motion follows the time measured for each "
+                                           "frame."},
+                     {"Smooth (recommended)",
+                      "A late frame is shown at once, and players, ball and camera move by an even "
+                      "time per frame, at any frame rate."}},
+                    true, field_w)) {
+        ApplyLive();
+      }
+    }
+    row_label("Display type", Applies::kNow);
+    if (DrawCombo("##displaysync", variable_refresh_index_,
+                  {{"Fixed refresh rate", "Each frame is held for its share of refreshes."},
+                   {"Variable (G-Sync / FreeSync / VRR)",
+                    "The display refreshes when the game has a new frame, so any frame rate below "
+                    "its top rate is even. Needs a VRR display with it switched on in the graphics "
+                    "driver (for borderless windows too, or use exclusive fullscreen)."}},
+                  true, field_w)) {
+      ApplyLive();
+    }
+    row_label("New shaders", Applies::kRestart);
+    DrawCombo("##newshaders", async_shaders_index_,
+              {{"Build at once", "A shader the game hasn't used before is built before its frame is "
+                                 "shown: nothing is ever missing, but a slow driver can hitch."},
+               {"Build in the background",
+                "No hitch: an object whose shader isn't ready is left out for a moment."}},
+              true, field_w);
+    if (options_.build_shaders_args) {
+      row_label("Build shaders");
+      const bool running = shader_build_ && shader_build_->process;
+      const float build_w = 170.0f * s;
+      ImGui::BeginDisabled(running || !game_check_.ok || played_);
+      if (row_button(running ? "Building...###build" : "Build now###build", false, build_w) ||
+          (REXCVAR_GET(launcher_autobuild_shaders) && !shader_build_ && !first_frame_)) {
+        StartShaderBuild();
+      }
+      ImGui::EndDisabled();
+      ImGui::SameLine();
+      if (running) {
+        const float part = shader_build_->total
+                               ? float(shader_build_->done) / float(shader_build_->total)
+                               : 0.0f;
+        const std::string text = shader_build_->total ? fmt::format("{} of {}", shader_build_->done,
+                                                                    shader_build_->total)
+                                                      : std::string("Reading the game's files");
+        ImGui::PushStyleColor(ImGuiCol_PlotHistogram, kAccent);
+        ImGui::ProgressBar(part, ImVec2(field_w - build_w - ImGui::GetStyle().ItemSpacing.x,
+                                        ImGui::GetFrameHeight()),
+                           text.c_str());
+        ImGui::PopStyleColor();
+      } else {
+        const std::string text = !shader_build_ ? std::string("Before you play, for this PC")
+                                                : shader_build_->message;
+        ImGui::AlignTextToFramePadding();
+        ImGui::PushStyleColor(ImGuiCol_Text, !shader_build_      ? kTextDim
+                                             : shader_build_->ok ? kGood
+                                                                 : kBad);
+        ImGui::TextUnformatted(text.c_str());
+        ImGui::PopStyleColor();
+      }
+    }
+    ImGui::Dummy(ImVec2(0, 4.0f * s));
+    note("Not smooth? Match the frame rate to your display. If the PC can't hold it, pick a lower "
+         "rate here or a smaller Resolution under Graphics.");
+  } else if (tab_ == 3) {
     // Audio: the port's own output; the game's music and effects levels are its own settings.
     if (has_audio_volume_) {
       std::vector<Choice> volumes;
@@ -1997,7 +2260,7 @@ void LauncherDialog::OnDraw(ImGuiIO& io) {
     ImGui::Dummy(ImVec2(0, 4.0f * s));
     note("Music, effects and player speech have their own levels in the game: GAME SETTINGS "
          "(pause menu, or MY FIFA STREET in the main menu).");
-  } else if (tab_ == 3) {
+  } else if (tab_ == 4) {
     // Controls: vibration and the extras of PlayStation / Nintendo / Xbox One pads (SDL input).
     std::vector<Choice> vibration;
     for (const auto& v : kVibration) {
@@ -2078,7 +2341,7 @@ void LauncherDialog::OnDraw(ImGuiIO& io) {
     row_label("Controllers");
     ImGui::AlignTextToFramePadding();
     ImGui::TextUnformatted(ConnectedPads().c_str());
-  } else if (tab_ == 4 && options_.update_notice) {
+  } else if (tab_ == kUpdatesTab && options_.update_notice) {
     // Updates: what this is, what's newest, and the choice to install it.
     using UpdateState = UpdateNotice::State;
     UpdateState state;
@@ -2099,23 +2362,6 @@ void LauncherDialog::OnDraw(ImGuiIO& io) {
       do_install = options_.update_notice->install;
       do_restart = options_.update_notice->restart;
     }
-    // A button in a row's field: the row shows the game's red pill while it is focused / hovered.
-    auto row_button = [&](const char* label, bool primary, float width) {
-      if (primary) {
-        ImGui::PushStyleColor(ImGuiCol_Button, kAccent);
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, kAccentHover);
-        ImGui::PushStyleColor(ImGuiCol_ButtonActive, kAccentHover);
-        ImGui::PushStyleColor(ImGuiCol_Text, kTextLight);
-      }
-      const bool pressed = ImGui::Button(label, ImVec2(width, 0));
-      if (primary) {
-        ImGui::PopStyleColor(4);
-      }
-      if (ImGui::GetIO().NavVisible ? ImGui::IsItemFocused() : ImGui::IsItemHovered()) {
-        hot_row_next_ = current_row_;
-      }
-      return pressed;
-    };
 
     row_label("Version");
     ImGui::AlignTextToFramePadding();
@@ -2267,7 +2513,10 @@ void LauncherDialog::OnDraw(ImGuiIO& io) {
   ImGui::PopStyleVar();
   ImGui::PopStyleColor(4);
   ImGui::SameLine();
-  const bool play_enabled = options_.in_game || game_check_.ok;
+  // Not while the shaders are being built: both would write the cache.
+  PollShaderBuild();
+  const bool play_enabled =
+      options_.in_game || (game_check_.ok && !(shader_build_ && shader_build_->process));
   ImGui::BeginDisabled(!play_enabled);
   ImGui::PushStyleColor(ImGuiCol_Button, kAccent);
   ImGui::PushStyleColor(ImGuiCol_ButtonHovered, kAccentHover);
@@ -2310,8 +2559,8 @@ void LauncherDialog::OnDraw(ImGuiIO& io) {
   } else {
     ImGui::TextUnformatted(
         "Mouse, keyboard (arrows, Enter, Esc, PgUp / PgDn for tabs) or controller (D-pad, A, B, "
-        "LB / RB for tabs). Settings are saved for next time. In the game: F1, Esc or Start + "
-        "Back for these options.");
+        "LB / RB for tabs). Settings are saved for next time. In the game: PC "
+        "SETTINGS in the main menu and the pause menu.");
   }
   ImGui::PopTextWrapPos();
   ImGui::PopStyleColor();

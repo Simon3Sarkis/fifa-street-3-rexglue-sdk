@@ -122,6 +122,35 @@ void SleepPrecise(std::chrono::microseconds duration) {
   Sleep(duration);
 }
 
+double KeepHighTimerResolution(bool renew) {
+  if (IsRunningUnderWine()) {
+    return 0.0;
+  }
+  if (renew) {
+    static const bool throttling_off = [] {
+      // PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION off (Windows 11; fails harmlessly before).
+      struct {
+        ULONG version, control_mask, state_mask;
+      } state = {1, 0x4, 0};
+      return SetProcessInformation(GetCurrentProcess(),
+                                   static_cast<PROCESS_INFORMATION_CLASS>(4),  // power throttling
+                                   &state, sizeof(state)) != FALSE;
+    }();
+    (void)throttling_off;
+    using NtSetTimerResolutionFn = LONG(NTAPI*)(ULONG desired, BOOLEAN set, PULONG current);
+    static const auto set_resolution = reinterpret_cast<NtSetTimerResolutionFn>(
+        GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtSetTimerResolution"));
+    if (set_resolution) {
+      ULONG current = 0;
+      set_resolution(5000, TRUE, &current);  // 0.5 ms
+    }
+  }
+  const auto start = std::chrono::steady_clock::now();
+  ::Sleep(1);
+  return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start)
+      .count();
+}
+
 void Sleep(std::chrono::microseconds duration) {
   if (duration.count() < 100) {
     MaybeYield();

@@ -300,6 +300,11 @@ REXCVAR_DEFINE_BOOL(quit_dialog, false, "UI",
                     "chord (RB+Start by default), for games without a quit option of their own")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
+REXCVAR_DEFINE_BOOL(build_shaders, false, "GPU",
+                    "Build the game's shaders into the shader cache, without a window and without "
+                    "starting the game, then exit")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+
 REXCVAR_DEFINE_BOOL(show_fps_counter, false, "UI", "Show the guest FPS counter overlay")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
@@ -350,6 +355,9 @@ bool ReXApp::OnInitialize() {
     return false;
   if (!SetupPresentation())
     return false;
+  if (REXCVAR_GET(build_shaders)) {
+    BuildShadersAndExit();
+  }
 
   auto paths = OnFinalizePaths(resolved_defaults_, MakeResumeCallback());
   if (!paths) {
@@ -377,6 +385,29 @@ bool ReXApp::OnInitialize() {
   LaunchModule();
 #endif
   return true;
+}
+
+void ReXApp::BuildShadersAndExit() {
+  int exit_code = 1;
+  if (ConstructRuntime(resolved_defaults_)) {
+    OnPreLaunchModule();
+    // Loads the module's title id; its main thread stays suspended.
+    auto main_thread = runtime_->PrepareModuleLaunch();
+    auto* graphics_system = runtime_->graphics_system();
+    const uint32_t title_id = runtime_->kernel_state()->title_id();
+    if (main_thread && graphics_system && title_id && !runtime_->cache_root().empty()) {
+      REXLOG_INFO("build_shaders: building the shaders for title {:08X}", title_id);
+      graphics_system->InitializeShaderStorage(runtime_->cache_root(), title_id, true);
+      REXLOG_INFO("build_shaders: done");
+      exit_code = 0;
+    }
+  }
+  if (exit_code) {
+    REXLOG_ERROR("build_shaders: failed");
+  }
+  // As when the window closes: no teardown of a half-started console.
+  rex::FlushLogging();
+  std::_Exit(exit_code);
 }
 
 bool ReXApp::SetupEnvironment() {
@@ -548,6 +579,12 @@ bool ReXApp::ConstructRuntime(const PathConfig& paths) {
     REXLOG_ERROR("{}", msg);
     rex::ShowSimpleMessageBox(rex::SimpleMessageBoxType::Error, msg);
     return false;
+  }
+
+  if (REXCVAR_GET(frame_rate_match_display) && window_) {
+    const double rate = ui::EvenFrameRateForGameDisplay();
+    REXCVAR_SET(video_mode_refresh_rate, rate);
+    REXLOG_INFO("Frame rate: {:.2f} FPS, matched to the display", rate);
   }
 
   game_data_root_ = paths.game_data_root;
@@ -762,6 +799,13 @@ bool ReXApp::SetupPresentation() {
       rex::ShowSimpleMessageBox(rex::SimpleMessageBoxType::Error, msg);
       return false;
     }
+  }
+
+  if (REXCVAR_GET(build_shaders)) {
+    // No window, sound or controllers; the GPU plugin makes its own device (Runtime::Setup).
+    config_.audio_factory = nullptr;
+    config_.input_factory = nullptr;
+    return config_.graphics != nullptr;
   }
 
   if (config_.graphics) {
