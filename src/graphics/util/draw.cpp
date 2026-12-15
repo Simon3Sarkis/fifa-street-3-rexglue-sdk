@@ -10,6 +10,9 @@
  */
 
 #include <algorithm>
+#include <atomic>
+#include <cstdlib>
+#include <string>
 #include <mutex>
 #include <set>
 #include <tuple>
@@ -41,6 +44,11 @@ REXCVAR_DEFINE_BOOL(resolve_16bpc_number_format, true, "GPU",
 REXCVAR_DEFINE_BOOL(debug_log_fixed16_resolves, false, "GPU/Debug",
                     "Log each distinct resolve from a k_16_16 or k_16_16_16_16 render target once "
                     "(destination format, base, game exponent bias)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
+REXCVAR_DEFINE_STRING(debug_log_resolves_range, "", "GPU/Debug",
+                      "Log every resolve whose destination overlaps this physical range, as "
+                      "\"start-end\" in hex (first 4096)")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 REXCVAR_DEFINE_BOOL(draw_resolution_scaled_half_pixel_offset, true, "GPU",
@@ -1188,6 +1196,39 @@ bool GetResolveInfo(const RegisterFile& regs, const memory::Memory& memory,
                : xenos::GetColorRenderTargetFormatName(
                      xenos::ColorRenderTargetFormat(color_edram_info.format)),
       dest_format_info.name, rb_copy_dest_base, copy_dest_extent_start, copy_dest_extent_end);
+
+  {
+    static uint32_t log_range_start = 0, log_range_end = 0;
+    static std::once_flag log_range_once;
+    std::call_once(log_range_once, [] {
+      std::string text = REXCVAR_GET(debug_log_resolves_range);
+      size_t dash = text.find('-');
+      if (dash != std::string::npos) {
+        log_range_start = uint32_t(std::strtoul(text.substr(0, dash).c_str(), nullptr, 16));
+        log_range_end = uint32_t(std::strtoul(text.substr(dash + 1).c_str(), nullptr, 16));
+      }
+    });
+    static std::atomic<uint32_t> log_count{0};
+    if (log_range_end > log_range_start && copy_dest_extent_end > log_range_start &&
+        copy_dest_extent_start < log_range_end && log_count.fetch_add(1) < 4096) {
+      REXGPU_WARN(
+          "resolve in debug range: {} fmt {} edram base {} pitch {} msaa {} | {},{}-{},{} -> "
+          "dest {:08X} fmt {} number {} bias {} pitch {} height {} array {} slice {} swap {} | "
+          "extent {:08X}-{:08X}",
+          is_depth ? "depth" : "color",
+          is_depth ? uint32_t(depth_edram_info.format) : uint32_t(color_edram_info.format),
+          is_depth ? uint32_t(depth_edram_info.base_tiles) : uint32_t(color_edram_info.base_tiles),
+          uint32_t(rb_surface_info.surface_pitch), uint32_t(rb_surface_info.msaa_samples), x0, y0,
+          x1, y1, rb_copy_dest_base, uint32_t(dest_format),
+          uint32_t(rb_copy_dest_info.copy_dest_number),
+          int32_t(rb_copy_dest_info.copy_dest_exp_bias),
+          uint32_t(rb_copy_dest_pitch.copy_dest_pitch),
+          uint32_t(rb_copy_dest_pitch.copy_dest_height),
+          uint32_t(rb_copy_dest_info.copy_dest_array), uint32_t(rb_copy_dest_info.copy_dest_slice),
+          uint32_t(rb_copy_dest_info.copy_dest_swap), copy_dest_extent_start,
+          copy_dest_extent_end);
+    }
+  }
 
   return true;
 }
