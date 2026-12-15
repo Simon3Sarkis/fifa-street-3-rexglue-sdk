@@ -63,6 +63,27 @@
 #include <rex/ui/vulkan/util.h>
 
 // Legacy backend compatibility aliases for shared readback controls.
+// Debug: clear every GPU cache (textures, render targets, the GPU copy of guest memory) at the
+// next frame end. Input scripts use it to tell a bad cached GPU copy from bad guest data.
+// Value: 1 = everything (ClearCaches), 2 = only the texture cache (textures reload from the
+// GPU's existing copy of guest memory), 3 = only the GPU copy of guest memory (re-uploaded),
+// 4 = compare the GPU copy of guest memory with guest memory and log differing valid pages
+// (at the next draw; nothing is cleared).
+static std::atomic<int> debug_clear_gpu_caches_request{0};
+REXCVAR_DEFINE_COMMAND_ARGS(debug_clear_gpu_caches,
+                            [](std::string_view args) {
+                              int v = args.empty() ? 1 : std::atoi(std::string(args).c_str());
+                              debug_clear_gpu_caches_request.store(v ? v : 1);
+                            },
+                            "GPU/Debug",
+                            "Clear GPU caches at the next frame end: 1 all, 2 textures only, 3 "
+                            "guest memory copy only; 4 compare the guest memory copy (no clear)");
+
+REXCVAR_DEFINE_BOOL(host_render_target_clamp_7e3, true, "GPU/Vulkan",
+                    "Host render target path: clamp pixel shader output for k_2_10_10_10_FLOAT "
+                    "targets to the 7e3 range (RGB 0..31.875, alpha 0..1, NaN to 0), as the "
+                    "console stores it. false: the RGBA16F host target keeps any value");
+
 REXCVAR_DEFINE_BOOL(vulkan_readback_resolve, false, "GPU/Vulkan",
                     "Read render-to-texture results on the CPU")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
@@ -4477,6 +4498,10 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
   // updates done previously must be performed again because the updates done
   // before the awaiting may be referencing objects destroyed by
   // CompletedSubmissionUpdated.
+  if (debug_clear_gpu_caches_request.load() == 4) {
+    debug_clear_gpu_caches_request.store(0);
+    DebugCompareSharedMemoryWithGuest();
+  }
   for (uint32_t i = 0; i < 2; ++i) {
     if (!BeginSubmission(true)) {
       return draw_fail("begin_submission");
@@ -5389,6 +5414,147 @@ bool VulkanCommandProcessor::IssueDraw_MemexportReadbackFullPath(uint32_t total_
   dfn.vkDestroyBuffer(device, readback_buffer, nullptr);
   dfn.vkFreeMemory(device, readback_memory, nullptr);
   return true;
+}
+
+void VulkanCommandProcessor::DebugCompareSharedMemoryWithGuest() {
+  const ui::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
+  const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
+  const VkDevice device = vulkan_device->device();
+  const uint32_t page_log2 = 12;  // SharedMemory page_size_log2 is the 4 KB system page
+  const uint32_t page_size = uint32_t(1) << page_log2;
+  constexpr uint32_t kChunk = 64u << 20;
+  std::vector<uint64_t> valid_before, gpu_before, valid_after, gpu_after;
+  uint32_t bad_pages = 0, checked_pages = 0, gpu_written_diff_pages = 0, logged = 0;
+  uint32_t range_start = UINT32_MAX, range_end = 0, range_bytes = 0;
+  uint32_t gw_start = UINT32_MAX, gw_end = 0, gw_logged = 0;
+  auto flush_gw = [&]() {
+    if (gw_start != UINT32_MAX) {
+      if (gw_logged++ < 300) {
+        REXGPU_WARN("shared memory compare: GPU-written range differs {:08X}-{:08X}", gw_start,
+                    gw_end - 1);
+      }
+      gw_start = UINT32_MAX;
+    }
+  };
+  auto flush_range = [&]() {
+    if (range_start != UINT32_MAX) {
+      if (logged++ < 200) {
+        REXGPU_WARN("shared memory compare: GPU copy differs at {:08X}-{:08X} ({} bytes differ)",
+                    range_start, range_end - 1, range_bytes);
+      }
+      range_start = UINT32_MAX;
+      range_bytes = 0;
+    }
+  };
+  for (uint32_t chunk_base = 0; chunk_base < SharedMemory::kBufferSize; chunk_base += kChunk) {
+    if (!BeginSubmission(true)) {
+      return;
+    }
+    shared_memory_->DebugCopyPageFlags(valid_before, gpu_before);
+    VkBuffer readback_buffer = VK_NULL_HANDLE;
+    VkDeviceMemory readback_memory = VK_NULL_HANDLE;
+    uint32_t readback_memory_type = UINT32_MAX;
+    VkDeviceSize readback_memory_size = 0;
+    if (!ui::vulkan::util::CreateDedicatedAllocationBuffer(
+            vulkan_device, kChunk, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+            ui::vulkan::util::MemoryPurpose::kReadback, readback_buffer, readback_memory,
+            &readback_memory_type, &readback_memory_size)) {
+      REXGPU_ERROR("shared memory compare: no readback buffer");
+      return;
+    }
+    shared_memory_->Use(VulkanSharedMemory::Usage::kRead);
+    SubmitBarriers(true);
+    VkBufferCopy region = {};
+    region.srcOffset = chunk_base;
+    region.dstOffset = 0;
+    region.size = kChunk;
+    deferred_command_buffer_.CmdVkCopyBuffer(shared_memory_->buffer(), readback_buffer, 1, &region);
+    PushBufferMemoryBarrier(readback_buffer, 0, kChunk, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                            VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                            VK_ACCESS_HOST_READ_BIT);
+    void* mapping = nullptr;
+    if (AwaitAllQueueOperationsCompletion() &&
+        dfn.vkMapMemory(device, readback_memory, 0, VK_WHOLE_SIZE, 0, &mapping) == VK_SUCCESS) {
+      if (!(vulkan_device->memory_types().host_coherent & (uint32_t(1) << readback_memory_type))) {
+        VkMappedMemoryRange r = {};
+        r.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+        r.memory = readback_memory;
+        r.size = VK_WHOLE_SIZE;
+        dfn.vkInvalidateMappedMemoryRanges(device, 1, &r);
+      }
+      const uint8_t* gpu = reinterpret_cast<const uint8_t*>(mapping);
+      std::vector<uint8_t> guest_page(page_size);
+      for (uint32_t offset = 0; offset < kChunk; offset += page_size) {
+        uint32_t address = chunk_base + offset;
+        uint32_t page = address >> page_log2;
+        uint64_t bit = uint64_t(1) << (page & 63);
+        if (!(valid_before[page >> 6] & bit)) {
+          flush_range();
+          flush_gw();
+          continue;
+        }
+        bool gpu_written = (gpu_before[page >> 6] & bit) != 0;
+        std::memcpy(guest_page.data(), memory_->TranslatePhysical(address), page_size);
+        uint32_t diff = 0;
+        for (uint32_t i = 0; i < page_size; ++i) {
+          diff += guest_page[i] != gpu[offset + i];
+        }
+        if (gpu_written) {
+          flush_range();
+          if (diff) {
+            ++gpu_written_diff_pages;
+            if (gw_start == UINT32_MAX) {
+              gw_start = address;
+            }
+            gw_end = address + page_size;
+          } else {
+            flush_gw();
+          }
+          continue;
+        }
+        flush_gw();
+        ++checked_pages;
+        if (!diff) {
+          flush_range();
+          continue;
+        }
+        // Still valid after the compare (not written by the guest meanwhile)?
+        shared_memory_->DebugCopyPageFlags(valid_after, gpu_after);
+        if (!(valid_after[page >> 6] & bit)) {
+          flush_range();
+          continue;
+        }
+        ++bad_pages;
+        if (bad_pages <= 8) {
+          std::string bytes;
+          uint32_t shown = 0;
+          for (uint32_t i = 0; i < page_size && shown < 24; ++i) {
+            if (guest_page[i] != gpu[offset + i]) {
+              bytes += fmt::format(" +{:03X}:{:02X}/{:02X}", i, guest_page[i], gpu[offset + i]);
+              ++shown;
+            }
+          }
+          REXGPU_WARN("shared memory compare: page {:08X} guest/gpu bytes:{}", address, bytes);
+        }
+        if (range_start == UINT32_MAX) {
+          range_start = address;
+        }
+        range_end = address + page_size;
+        range_bytes += diff;
+      }
+      flush_range();
+      flush_gw();
+      dfn.vkUnmapMemory(device, readback_memory);
+    } else {
+      REXGPU_ERROR("shared memory compare: readback failed");
+    }
+    dfn.vkDestroyBuffer(device, readback_buffer, nullptr);
+    dfn.vkFreeMemory(device, readback_memory, nullptr);
+  }
+  REXGPU_WARN(
+      "shared memory compare: {} valid CPU-sourced pages checked, {} differ from guest memory; {} "
+      "GPU-written pages differ (expected for resolves)",
+      checked_pages, bad_pages, gpu_written_diff_pages);
 }
 
 bool VulkanCommandProcessor::IssueDraw_MemexportReadbackFastPath(uint32_t total_size) {
@@ -7716,6 +7882,22 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
     // Submission already closed now, so minus 1.
     closed_frame_submissions_[(frame_current_++) % kMaxFramesInFlight] = GetCurrentSubmission() - 1;
 
+    int clear_what = debug_clear_gpu_caches_request.load();
+    if (clear_what && clear_what != 4) {
+      debug_clear_gpu_caches_request.store(0);
+      REXGPU_INFO("debug_clear_gpu_caches: mode {} at frame {}", clear_what, frame_current_);
+      if (clear_what == 1) {
+        ClearCaches();
+      } else if (AwaitAllQueueOperationsCompletion()) {
+        if (clear_what == 2) {
+          texture_cache_->ClearCache();
+        } else if (clear_what == 3) {
+          shared_memory_->ClearCache();
+          InvalidateAllVertexBufferResidency();
+        }
+      }
+    }
+
     if (cache_clear_requested_ && AwaitAllQueueOperationsCompletion()) {
       cache_clear_requested_ = false;
 
@@ -8288,6 +8470,16 @@ void VulkanCommandProcessor::UpdateSystemConstantValues(
     for (uint32_t i = 0; i < xenos::kMaxColorRenderTargets; ++i) {
       if (color_infos[i].color_format == xenos::ColorRenderTargetFormat::k_8_8_8_8_GAMMA) {
         flags |= SpirvShaderTranslator::kSysFlag_ConvertColor0ToGamma << i;
+      }
+    }
+  }
+  // 7e3 range on the host render target path (the FSI path packs to 7e3 itself).
+  if (!edram_fragment_shader_interlock && REXCVAR_GET(host_render_target_clamp_7e3)) {
+    for (uint32_t i = 0; i < xenos::kMaxColorRenderTargets; ++i) {
+      if (color_infos[i].color_format == xenos::ColorRenderTargetFormat::k_2_10_10_10_FLOAT ||
+          color_infos[i].color_format ==
+              xenos::ColorRenderTargetFormat::k_2_10_10_10_FLOAT_AS_16_16_16_16) {
+        flags |= SpirvShaderTranslator::kSysFlag_ClampColor0To7e3 << i;
       }
     }
   }

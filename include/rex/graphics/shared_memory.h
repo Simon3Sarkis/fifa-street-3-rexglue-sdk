@@ -33,6 +33,8 @@ class SharedMemory {
   virtual void ClearCache();
   void SetSystemPageBlocksValidWithGpuDataWritten();
   void InvalidateAllPages();
+  // Debug: copies of the page validity bitmaps (one bit per page, 64 pages per element).
+  void DebugCopyPageFlags(std::vector<uint64_t>& valid, std::vector<uint64_t>& valid_and_gpu_written);
 
   typedef void (*GlobalWatchCallback)(const std::unique_lock<std::recursive_mutex>& global_lock,
                                       void* context, uint32_t address_first, uint32_t address_last,

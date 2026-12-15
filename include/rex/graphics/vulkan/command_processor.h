@@ -451,6 +451,8 @@ class VulkanCommandProcessor : public CommandProcessor {
   bool DownscaleScaledResolveToSharedMemory(uint32_t start_unscaled, uint32_t length_unscaled,
                                             uint32_t pixel_size_log2);
   bool IssueDraw_MemexportReadbackFullPath(uint32_t total_size);
+  // Debug (debug_clear_gpu_caches 4): logs valid pages whose GPU copy differs from guest memory.
+  void DebugCompareSharedMemoryWithGuest();
   bool IssueDraw_MemexportReadbackFastPath(uint32_t total_size);
 
   void SplitPendingBarrier();

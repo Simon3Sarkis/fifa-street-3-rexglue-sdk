@@ -19,8 +19,39 @@
 #include <rex/graphics/shared_memory.h>
 #include <rex/math.h>
 #include <rex/memory.h>
+#include <rex/cvar.h>
+#include <rex/logging.h>
+#include <rex/system/xmemory.h>
+#include <cstdlib>
+#include <string>
+
+REXCVAR_DEFINE_STRING(debug_log_shared_memory_range, "", "GPU/Debug",
+                      "Log GPU uploads and CPU write invalidations of guest memory overlapping "
+                      "this physical range, as \"start-end\" in hex");
 
 namespace rex::graphics {
+
+namespace {
+bool DebugSharedMemoryRangeHit(uint32_t start, uint32_t length) {
+  static std::string range_text;
+  static uint32_t range_start = 0, range_end = 0;
+  const std::string& cvar_text = REXCVAR_GET(debug_log_shared_memory_range);
+  if (cvar_text.empty()) {
+    return false;
+  }
+  if (cvar_text != range_text) {
+    range_text = cvar_text;
+    range_start = range_end = 0;
+    size_t dash = range_text.find('-');
+    if (dash != std::string::npos) {
+      range_start = uint32_t(std::strtoul(range_text.substr(0, dash).c_str(), nullptr, 16));
+      range_end = uint32_t(std::strtoul(range_text.substr(dash + 1).c_str(), nullptr, 16));
+    }
+  }
+  return range_end > range_start && start < range_end && range_start < start + length;
+}
+}  // namespace
+
 
 SharedMemory::SharedMemory(memory::Memory& memory) : memory_(memory) {
   page_size_log2_ = rex::log2_ceil(uint32_t(rex::memory::page_size()));
@@ -103,6 +134,13 @@ void SharedMemory::SetSystemPageBlocksValidWithGpuDataWritten() {
   // Pages that are valid only because the CPU uploaded them lose their valid
   // bit here, so the next frame re-reads them from guest memory.
   system_page_flags_valid_ = system_page_flags_valid_and_gpu_written_;
+}
+
+void SharedMemory::DebugCopyPageFlags(std::vector<uint64_t>& valid,
+                                      std::vector<uint64_t>& valid_and_gpu_written) {
+  auto global_lock = global_critical_region_.Acquire();
+  valid = system_page_flags_valid_;
+  valid_and_gpu_written = system_page_flags_valid_and_gpu_written_;
 }
 
 void SharedMemory::ClearCache() {
@@ -283,6 +321,10 @@ bool SharedMemory::AllocateSparseHostGpuMemoryRange(uint32_t offset_allocations,
 void SharedMemory::MakeRangeValid(uint32_t start, uint32_t length, bool written_by_gpu) {
   if (length == 0 || start >= kBufferSize) {
     return;
+  }
+  if (DebugSharedMemoryRangeHit(start, length)) {
+    REXGPU_WARN("shared memory range: made valid {:08X}+{:X} by_gpu {}", start, length,
+                written_by_gpu);
   }
   length = std::min(length, kBufferSize - start);
   uint32_t last = start + length - 1;
@@ -571,6 +613,14 @@ std::pair<uint32_t, uint32_t> SharedMemory::MemoryInvalidationCallback(
     return std::make_pair(uint32_t(0), UINT32_MAX);
   }
   length = std::min(length, kBufferSize - physical_address_start);
+  if (DebugSharedMemoryRangeHit(physical_address_start, length)) {
+    const auto& d = rex::memory::GetPhysicalMemoryInvalidationDiagnostics();
+    REXGPU_WARN(
+        "shared memory range: CPU invalidation {:08X}+{:X} exact {} (thread {:X} lr {:08X} "
+        "virtual {:08X})",
+        physical_address_start, length, exact_range, d.valid ? d.thread_id : 0xFFFFFFFFu,
+        d.valid ? d.lr : 0u, d.valid ? d.virtual_address : 0u);
+  }
   uint32_t physical_address_last = physical_address_start + (length - 1);
 
   uint32_t page_first = physical_address_start >> page_size_log2_;

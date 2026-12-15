@@ -33,7 +33,8 @@ class SpirvShaderTranslator : public ShaderTranslator {
     // TODO(Triang3l): Change to 0xYYYYMMDD once it's out of the rapid
     // prototyping stage (easier to do small granular updates with an
     // incremental counter).
-    static constexpr uint32_t kVersion = 13;  // 13: texture exp_adjust from fetch constant word 3
+    static constexpr uint32_t kVersion = 16;  // 13: texture exp_adjust from word 3; 14: 7e3 output clamp
+                                              // (15 was a reverted experiment)
 
     enum class DepthStencilMode : uint32_t {
       kNoModifiers,
@@ -154,6 +155,12 @@ class SpirvShaderTranslator : public ShaderTranslator {
 
     kSysFlag_Count,
 
+    // Host render target path only (the FSI flags above are unused there): clamp color target N's
+    // output to the range of k_2_10_10_10_FLOAT (7e3: RGB [0, 31.875], alpha [0, 1], NaN to 0), as
+    // the console stores it. Without this, the RGBA16F host target keeps negative, NaN and huge
+    // values that later passes read (Forza Motorsport 3: corrupt car paint).
+    kSysFlag_ClampColor0To7e3_Shift = kSysFlag_FSIDepthStencil_Shift,
+
     // For HostVertexShaderType kVertex, if fullDrawIndexUint32 is not
     // supported (ignored otherwise), whether to fetch the index manually
     // (32-bit only - 16-bit indices are always fetched via the Vulkan index
@@ -199,6 +206,7 @@ class SpirvShaderTranslator : public ShaderTranslator {
     kSysFlag_FSIDepthWrite = 1u << kSysFlag_FSIDepthWrite_Shift,
     kSysFlag_FSIStencilTest = 1u << kSysFlag_FSIStencilTest_Shift,
     kSysFlag_FSIDepthStencilEarlyWrite = 1u << kSysFlag_FSIDepthStencilEarlyWrite_Shift,
+    kSysFlag_ClampColor0To7e3 = 1u << kSysFlag_ClampColor0To7e3_Shift,
   };
   static_assert(kSysFlag_Count <= 32, "Too many flags in the system constants");
 
