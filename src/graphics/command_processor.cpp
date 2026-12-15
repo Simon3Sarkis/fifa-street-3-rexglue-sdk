@@ -10,6 +10,7 @@
  */
 
 #include <algorithm>
+#include <atomic>
 #include <cinttypes>
 #include <cmath>
 #include <cstring>
@@ -1776,12 +1777,19 @@ bool CommandProcessor::ExecutePacketType3Draw(memory::RingBuffer* reader, uint32
         auto vgt_output_path_cntl = register_file_->Get<reg::VGT_OUTPUT_PATH_CNTL>();
         auto vgt_hos_cntl = register_file_->Get<reg::VGT_HOS_CNTL>();
         auto rb_modecontrol = register_file_->Get<reg::RB_MODECONTROL>();
+        // Log the first 16 failures per EDRAM mode, then every 4096th (empty
+        // band resolves of predicated tiling fail by the ten thousand and are
+        // harmless).
+        static std::atomic<uint32_t> failed_counts[8];
+        uint32_t failed_count =
+            failed_counts[uint32_t(rb_modecontrol.edram_mode) & 7].fetch_add(1) + 1;
+        if (failed_count <= 16 || !(failed_count & 4095))
         REXGPU_ERROR(
-            "{}({}, {}, {}): Failed in backend "
+            "{}({}, {}, {}): Failed in backend (#{} in this EDRAM mode) "
             "(major_mode={}, explicit_major={}, path_select={}, tess_mode={}, edram_mode={})",
             opcode_name, static_cast<uint32_t>(vgt_draw_initiator.num_indices),
             uint32_t(vgt_draw_initiator.prim_type), uint32_t(vgt_draw_initiator.source_select),
-            uint32_t(vgt_draw_initiator.major_mode), uint32_t(major_mode_explicit),
+            failed_count, uint32_t(vgt_draw_initiator.major_mode), uint32_t(major_mode_explicit),
             uint32_t(vgt_output_path_cntl.path_select), uint32_t(vgt_hos_cntl.tess_mode),
             uint32_t(rb_modecontrol.edram_mode));
       }

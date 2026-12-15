@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <string>
 
@@ -26,6 +27,10 @@
 #include <rex/perf/counter.h>
 #include <SDL3/SDL.h>
 
+REXCVAR_DEFINE_STRING(debug_audio_dump_raw, "", "Audio",
+                      "Debug: append every frame the guest submits (as in guest memory: big-endian "
+                      "float, channel blocks) to this file")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_BOOL(audio_mute, false, "Audio", "Mute audio output");
 REXCVAR_DEFINE_INT32(audio_volume, 100, "Audio",
                      "Output volume in percent (on top of the game's own levels; 100 = as made)")
@@ -186,6 +191,16 @@ void SDLAudioDriver::SubmitFrame(uint32_t frame_ptr) {
   }
 
   std::memcpy(output_frame, input_frame, frame_samples_ * sizeof(float));
+
+  if (!REXCVAR_GET(debug_audio_dump_raw).empty()) {
+    static std::FILE* dump_file = std::fopen(REXCVAR_GET(debug_audio_dump_raw).c_str(), "wb");
+    static std::mutex dump_mutex;
+    if (dump_file) {
+      std::lock_guard<std::mutex> lock(dump_mutex);
+      std::fwrite(input_frame, sizeof(float), frame_samples_, dump_file);
+      std::fflush(dump_file);
+    }
+  }
 
   static uint32_t sdl_submit_count = 0;
   if (sdl_submit_count < 10) {
