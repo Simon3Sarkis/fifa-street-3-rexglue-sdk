@@ -26,8 +26,13 @@ REXCVAR_DEFINE_STRING(debug_watch_guest_write, "", "Memory/Debug",
                       "the writing host instruction (debug only)")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_STRING(debug_watch_guest_pattern, "", "Memory/Debug",
-                      "'w1,w2,...@offset@seconds': after the delay, find the hex big-endian words in "
-                      "guest 0x40000000-0x7EFFFFFF and watch writes to match+offset (debug only)")
+                      "'w1,w2,...@offset@seconds' (a word may be * for any): after the delay, find the hex big-endian words in "
+                      "guest 0x00010000-0x7EFFFFFF and watch writes to match+offset (debug only)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
+REXCVAR_DEFINE_STRING(debug_watch_guest_file, "", "Memory/Debug",
+                      "File polled every 250 ms for 'ADDR[:LEN][:rw]' (hex guest address; rw = reads too); "
+                      "a new value moves the watch there (debug only)")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 #if REX_PLATFORM_WIN32
@@ -50,6 +55,7 @@ std::atomic<int> arm_generation_{0};
 Memory* memory_ = nullptr;
 uint32_t watch_guest_ = 0;
 uint32_t watch_len_ = 4;
+std::atomic<bool> watch_rw_{false};  // also break on reads
 uintptr_t exe_base_ = 0;
 std::mutex hits_mutex_;
 std::unordered_map<uintptr_t, uint64_t>* hits_ = nullptr;
@@ -114,13 +120,39 @@ LONG CALLBACK WatchHandler(PEXCEPTION_POINTERS ex) {
   return EXCEPTION_CONTINUE_EXECUTION;
 }
 
+std::string watch_file_;
+std::string watch_file_text_;
+
+void PollWatchFile() {
+  if (watch_file_.empty()) return;
+  FILE* f = std::fopen(watch_file_.c_str(), "rb");
+  if (!f) return;
+  char buf[64] = {};
+  size_t n = std::fread(buf, 1, sizeof(buf) - 1, f);
+  std::fclose(f);
+  std::string text(buf, n);
+  if (text == watch_file_text_ || text.empty()) return;
+  watch_file_text_ = text;
+  uint32_t guest = uint32_t(std::strtoul(text.c_str(), nullptr, 16));
+  auto colon = text.find(':');
+  uint32_t len = colon == std::string::npos ? 4 : uint32_t(std::strtoul(text.c_str() + colon + 1, nullptr, 10));
+  if (len != 1 && len != 2 && len != 8) len = 4;
+  if (!guest) return;
+  watch_rw_.store(text.find("rw") != std::string::npos);
+  watch_len_ = len;
+  watch_guest_ = guest;
+  watch_host_.store(reinterpret_cast<uintptr_t>(memory_->TranslateVirtual(guest)) & ~uintptr_t(len - 1));
+  arm_generation_.fetch_add(1);
+  REXSYS_INFO("write watch moved to guest {:08X} ({} bytes) from {}", guest, len, watch_file_);
+}
+
 void ArmThreads() {
   std::set<DWORD> armed;
   int generation = -1;
   const DWORD self = GetCurrentThreadId();
   const DWORD pid = GetCurrentProcessId();
-  DWORD64 len_bits = watch_len_ == 1 ? 0 : watch_len_ == 2 ? 1 : watch_len_ == 8 ? 2 : 3;
   for (;;) {
+    PollWatchFile();
     if (!watch_host_.load()) {
       Sleep(250);
       continue;
@@ -145,8 +177,10 @@ void ArmThreads() {
           CONTEXT c{};
           c.ContextFlags = CONTEXT_DEBUG_REGISTERS;
           if (GetThreadContext(t, &c)) {
+            DWORD64 len_bits = watch_len_ == 1 ? 0 : watch_len_ == 2 ? 1 : watch_len_ == 8 ? 2 : 3;
             c.Dr0 = watch_host_.load();
-            c.Dr7 = (c.Dr7 & ~DWORD64(0xF0003)) | 1 | (DWORD64(1) << 16) | (len_bits << 18);
+            DWORD64 rw_bits = watch_rw_.load() ? 3 : 1;
+            c.Dr7 = (c.Dr7 & ~DWORD64(0xF0003)) | 1 | (rw_bits << 16) | (len_bits << 18);
             if (SetThreadContext(t, &c)) armed.insert(te.th32ThreadID);
           }
           ResumeThread(t);
@@ -159,24 +193,30 @@ void ArmThreads() {
   }
 }
 
-bool FindPattern(const std::vector<uint8_t>& pat, int64_t offset);
+bool FindPattern(const std::vector<uint8_t>& pat, const std::vector<uint8_t>& care, int64_t offset);
 
 // delay_s >= 0: one search after the delay. delay_s < 0: search every 200 ms until found.
-void PatternThread(std::vector<uint32_t> words, int64_t offset, int delay_s) {
-  std::vector<uint8_t> pat;
-  for (uint32_t w : words) {
-    for (int b = 3; b >= 0; --b) pat.push_back(uint8_t(w >> (b * 8)));
+void PatternThread(std::vector<uint32_t> words, std::vector<bool> wild, int64_t offset, int delay_s) {
+  std::vector<uint8_t> pat, care;
+  for (size_t i = 0; i < words.size(); ++i) {
+    for (int b = 3; b >= 0; --b) {
+      pat.push_back(uint8_t(words[i] >> (b * 8)));
+      care.push_back(wild[i] ? 0 : 1);
+    }
   }
   if (delay_s >= 0) {
     Sleep(DWORD(delay_s) * 1000);
-    if (!FindPattern(pat, offset)) REXSYS_INFO("write watch pattern not found");
+    if (!FindPattern(pat, care, offset)) REXSYS_INFO("write watch pattern not found");
     return;
   }
-  while (!FindPattern(pat, offset)) Sleep(200);
+  while (!FindPattern(pat, care, offset)) Sleep(200);
 }
 
-bool FindPattern(const std::vector<uint8_t>& pat, int64_t offset) {
-  auto* lo = static_cast<uint8_t*>(memory_->TranslateVirtual(0x40000000));
+bool FindPattern(const std::vector<uint8_t>& pat, const std::vector<uint8_t>& care, int64_t offset) {
+  // First word that is not a wildcard anchors the search.
+  size_t anchor = 0;
+  while (anchor + 4 <= pat.size() && !care[anchor]) anchor += 4;
+  auto* lo = static_cast<uint8_t*>(memory_->TranslateVirtual(0x00010000));
   auto* hi = static_cast<uint8_t*>(memory_->TranslateVirtual(0x7F000000));  // 7F000000+ is MMIO
   for (uint8_t* p = lo; p < hi;) {
     MEMORY_BASIC_INFORMATION mbi{};
@@ -185,8 +225,11 @@ bool FindPattern(const std::vector<uint8_t>& pat, int64_t offset) {
     bool readable = mbi.State == MEM_COMMIT && !(mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS));
     if (readable) {
       for (uint8_t* q = p; q + pat.size() <= end; q += 4) {
-        if (std::memcmp(q, pat.data(), pat.size()) == 0) {
-          uint32_t guest = uint32_t(0x40000000 + (q - lo));
+        if (anchor + 4 > pat.size() || std::memcmp(q + anchor, pat.data() + anchor, 4) != 0) continue;
+        bool match = true;
+        for (size_t i = 0; i < pat.size() && match; ++i) match = !care[i] || q[i] == pat[i];
+        if (match) {
+          uint32_t guest = uint32_t(0x00010000 + (q - lo));
           watch_guest_ = uint32_t(int64_t(guest) + offset);
           watch_host_.store(reinterpret_cast<uintptr_t>(memory_->TranslateVirtual(watch_guest_)) &
                             ~uintptr_t(watch_len_ - 1));
@@ -206,15 +249,31 @@ bool FindPattern(const std::vector<uint8_t>& pat, int64_t offset) {
 
 void StartDebugWriteWatch(Memory* memory) {
   memory_ = memory;
+  watch_file_ = REXCVAR_GET(debug_watch_guest_file);
+  if (!watch_file_.empty()) {
+    exe_base_ = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
+    hits_ = new std::unordered_map<uintptr_t, uint64_t>();
+    AddVectoredExceptionHandler(1, WatchHandler);
+    std::thread(ArmThreads).detach();
+    REXSYS_INFO("write watch: polling {}", watch_file_);
+    return;
+  }
   const std::string& pattern = REXCVAR_GET(debug_watch_guest_pattern);
   if (!pattern.empty()) {
     // "w1 w2 ...@offset@seconds"
     auto at1 = pattern.find('@');
     auto at2 = pattern.find('@', at1 + 1);
     std::vector<uint32_t> words;
+    std::vector<bool> wild;
     const char* c = pattern.c_str();
     char* e = nullptr;
     for (const char* q = c; q < c + at1;) {
+      if (*q == '*') {
+        words.push_back(0);
+        wild.push_back(true);
+        ++q;
+        continue;
+      }
       if (!std::isxdigit(static_cast<unsigned char>(*q))) {
         ++q;  // separators: space, comma, underscore
         continue;
@@ -222,6 +281,7 @@ void StartDebugWriteWatch(Memory* memory) {
       uint32_t w = uint32_t(std::strtoul(q, &e, 16));
       if (e == q) break;
       words.push_back(w);
+      wild.push_back(false);
       q = e;
     }
     if (words.empty() || at1 == std::string::npos) {
@@ -234,7 +294,7 @@ void StartDebugWriteWatch(Memory* memory) {
     hits_ = new std::unordered_map<uintptr_t, uint64_t>();
     AddVectoredExceptionHandler(1, WatchHandler);
     std::thread(ArmThreads).detach();
-    std::thread(PatternThread, words, offset, delay).detach();
+    std::thread(PatternThread, words, wild, offset, delay).detach();
     REXSYS_INFO("write watch pattern: {} words, offset {}, after {} s", words.size(), offset, delay);
     return;
   }

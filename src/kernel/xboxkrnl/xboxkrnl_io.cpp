@@ -12,6 +12,9 @@
 // Disable warnings about unused parameters for kernel functions
 #pragma GCC diagnostic ignored "-Wunused-parameter"
 
+#include <atomic>
+#include <cctype>
+#include <rex/cvar.h>
 #include <rex/filesystem/device.h>
 #include <rex/kernel/xboxkrnl/private.h>
 #include <rex/logging.h>
@@ -29,7 +32,23 @@
 #include <rex/system/xtypes.h>
 #include <rex/thread/mutex.h>
 
+REXCVAR_DEFINE_STRING(debug_log_reads_file, "", "Kernel/Debug",
+                      "Log NtReadFile/NtReadFileScatter calls on files whose path contains this text "
+                      "(case-insensitive): destination, length, offset, APC, result (first 20000)");
+
 namespace rex::kernel::xboxkrnl {
+
+namespace {
+bool LogReadsOf(const rex::system::XFile* file) {
+  const std::string& want = REXCVAR_GET(debug_log_reads_file);
+  if (want.empty() || !file) return false;
+  static std::atomic<uint32_t> logged{0};
+  std::string path = file->path(), w = want;
+  for (auto& c : path) c = char(std::tolower(static_cast<unsigned char>(c)));
+  for (auto& c : w) c = char(std::tolower(static_cast<unsigned char>(c)));
+  return path.find(w) != std::string::npos && logged.fetch_add(1) < 20000;
+}
+}  // namespace
 using namespace rex::system;
 
 struct CreateOptions {
@@ -216,6 +235,14 @@ u32 NtReadFile_entry(u32 file_handle, u32 event_handle, mapped_void apc_routine_
       result = file->Read(buffer.guest_address(), buffer_length,
                           byte_offset_ptr ? static_cast<uint64_t>(*byte_offset_ptr) : -1,
                           &bytes_read, apc_context.guest_address());
+      if (LogReadsOf(file.get())) {
+        REXKRNL_INFO("read log: {} buf {:08X} len {:X} offset {:X} apc {:08X} apc_ctx {:08X} event {:X} "
+                     "sync {} result {:X} read {:X}",
+                     file->path(), buffer.guest_address(), (uint32_t)buffer_length,
+                     byte_offset_ptr ? static_cast<uint64_t>(*byte_offset_ptr) : ~0ull,
+                     apc_routine_ptr.guest_address(), apc_context.guest_address(),
+                     (uint32_t)event_handle, file->is_synchronous(), result, bytes_read);
+      }
       if (io_status_block) {
         io_status_block->status = result;
         io_status_block->information = bytes_read;
@@ -319,6 +346,15 @@ u32 NtReadFileScatter_entry(u32 file_handle, u32 event_handle, mapped_void apc_r
       result = file->ReadScatter(segment_array.guest_address(), length,
                                  byte_offset_ptr ? static_cast<uint64_t>(*byte_offset_ptr) : -1,
                                  &bytes_read, apc_context.guest_address());
+      if (LogReadsOf(file.get())) {
+        REXKRNL_INFO("read log scatter: {} segments {:08X} first {:08X} len {:X} offset {:X} apc {:08X} "
+                     "apc_ctx {:08X} event {:X} sync {} result {:X} read {:X}",
+                     file->path(), segment_array.guest_address(),
+                     segment_array ? (uint32_t)*segment_array : 0u, (uint32_t)length,
+                     byte_offset_ptr ? static_cast<uint64_t>(*byte_offset_ptr) : ~0ull,
+                     apc_routine_ptr.guest_address(), apc_context.guest_address(),
+                     (uint32_t)event_handle, file->is_synchronous(), result, bytes_read);
+      }
       if (io_status_block) {
         io_status_block->status = result;
         io_status_block->information = bytes_read;
