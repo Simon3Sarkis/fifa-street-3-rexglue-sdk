@@ -40,6 +40,13 @@ REXCVAR_DEFINE_BOOL(spirv_signed_sample_unconditional, true, "GPU/Shader",
                     "No measurable cost on an AMD iGPU (42.0 vs 41.5 ms per frame).")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
+REXCVAR_DEFINE_BOOL(spirv_texture_integer_num_format, true, "GPU/Shader",
+                    "Honour the integer number format (fetch constant word 3 bit 0) of 8- and "
+                    "16-bit-per-component textures: return the raw integer instead of the "
+                    "normalized value, before the exponent adjustment. FM3 reads its car shadow "
+                    "height map (k_16_16, signed integer, exp_adjust -15) this way.")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
 namespace rex::graphics {
 
 void SpirvShaderTranslator::ProcessVertexFetchInstruction(
@@ -1960,6 +1967,57 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
         // to gamma-correct.
         spv::Id const_float_2 = builder_->makeFloatConstant(2.0f);
         spv::Id const_float_minus_1 = builder_->makeFloatConstant(-1.0f);
+        // Integer number format: the unsigned view returns raw / (2^n - 1), the
+        // signed view raw / (2^(n-1) - 1); scale back to the raw integer.
+        bool integer_scaling = REXCVAR_GET(spirv_texture_integer_num_format);
+        spv::Id integer_scale_unsigned = const_float_1_;
+        spv::Id integer_scale_signed = const_float_1_;
+        if (integer_scaling) {
+          auto load_fetch_word = [&](uint32_t word) {
+            id_vector_temp_.clear();
+            id_vector_temp_.push_back(const_int_0_);
+            id_vector_temp_.push_back(
+                builder_->makeIntConstant(int((fetch_constant_word_0_index + word) >> 2)));
+            id_vector_temp_.push_back(
+                builder_->makeIntConstant(int((fetch_constant_word_0_index + word) & 3)));
+            return builder_->createLoad(
+                builder_->createAccessChain(spv::StorageClassUniform, uniform_fetch_constants_,
+                                            id_vector_temp_),
+                spv::NoPrecision);
+          };
+          spv::Id format = builder_->createBinOp(spv::OpBitwiseAnd, type_uint_, load_fetch_word(1),
+                                                 builder_->makeUintConstant(63));
+          spv::Id is_integer = builder_->createBinOp(
+              spv::OpINotEqual, type_bool_,
+              builder_->createBinOp(spv::OpBitwiseAnd, type_uint_, load_fetch_word(3),
+                                    builder_->makeUintConstant(1)),
+              const_uint_0_);
+          auto format_in = [&](std::initializer_list<xenos::TextureFormat> formats) {
+            spv::Id any = spv::NoResult;
+            for (xenos::TextureFormat f : formats) {
+              spv::Id eq = builder_->createBinOp(spv::OpIEqual, type_bool_, format,
+                                                 builder_->makeUintConstant(uint32_t(f)));
+              any = any == spv::NoResult
+                        ? eq
+                        : builder_->createBinOp(spv::OpLogicalOr, type_bool_, any, eq);
+            }
+            return any;
+          };
+          spv::Id is_16 = format_in({xenos::TextureFormat::k_16, xenos::TextureFormat::k_16_16,
+                                     xenos::TextureFormat::k_16_16_16_16});
+          spv::Id is_8 = format_in({xenos::TextureFormat::k_8, xenos::TextureFormat::k_8_8,
+                                    xenos::TextureFormat::k_8_8_8_8});
+          auto scale_for = [&](float scale_16, float scale_8) {
+            spv::Id scale = builder_->createTriOp(
+                spv::OpSelect, type_float_, is_16, builder_->makeFloatConstant(scale_16),
+                builder_->createTriOp(spv::OpSelect, type_float_, is_8,
+                                      builder_->makeFloatConstant(scale_8), const_float_1_));
+            return builder_->createTriOp(spv::OpSelect, type_float_, is_integer, scale,
+                                         const_float_1_);
+          };
+          integer_scale_unsigned = scale_for(65535.0f, 255.0f);
+          integer_scale_signed = scale_for(32767.0f, 127.0f);
+        }
         {
           uint32_t result_remaining_components = used_result_nonzero_components;
           uint32_t result_component_index;
@@ -1970,6 +2028,18 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
                     ? builder_->createCompositeExtract(sample_result_unsigned, type_float_,
                                                        result_component_index)
                     : result[result_component_index];
+            // The value taken as is (unsigned, or signed already selected by
+            // the swizzle in the shader), scaled for the integer number format.
+            spv::Id sample_result_component_direct = sample_result_component_unsigned;
+            if (integer_scaling) {
+              spv::Id component_is_signed = builder_->createBinOp(
+                  spv::OpIEqual, type_bool_, swizzled_signs[result_component_index],
+                  builder_->makeUintConstant(uint32_t(xenos::TextureSign::kSigned)));
+              sample_result_component_direct = builder_->createNoContractionBinOp(
+                  spv::OpFMul, type_float_, sample_result_component_unsigned,
+                  builder_->createTriOp(spv::OpSelect, type_float_, component_is_signed,
+                                        integer_scale_signed, integer_scale_unsigned));
+            }
             spv::Block& block_sign_head = *builder_->getBuildPoint();
             spv::Block* block_sign_signed =
                 features_.image_view_format_swizzle ? &builder_->makeNewBlock() : nullptr;
@@ -2008,6 +2078,11 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
               builder_->setBuildPoint(block_sign_signed);
               sample_result_component_signed = builder_->createCompositeExtract(
                   sample_result_signed, type_float_, result_component_index);
+              if (integer_scaling) {
+                sample_result_component_signed = builder_->createNoContractionBinOp(
+                    spv::OpFMul, type_float_, sample_result_component_signed,
+                    integer_scale_signed);
+              }
               builder_->createBranch(&block_sign_merge);
             }
             // Unsigned biased.
@@ -2042,7 +2117,7 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
               sign_phi_op->addIdOperand(block_sign_unsigned_biased.getId());
               sign_phi_op->addIdOperand(sample_result_component_gamma);
               sign_phi_op->addIdOperand(block_sign_gamma_end.getId());
-              sign_phi_op->addIdOperand(sample_result_component_unsigned);
+              sign_phi_op->addIdOperand(sample_result_component_direct);
               sign_phi_op->addIdOperand(block_sign_head.getId());
               result[result_component_index] = sign_phi_op->getResultId();
               builder_->getBuildPoint()->addInstruction(std::move(sign_phi_op));

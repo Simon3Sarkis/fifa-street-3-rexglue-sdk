@@ -31,6 +31,18 @@
 
 REXCVAR_DEFINE_BOOL(half_pixel_offset, true, "GPU", "Enable half pixel offset");
 
+REXCVAR_DEFINE_BOOL(resolve_16bpc_number_format, true, "GPU",
+                    "Resolves to 16-bit-per-component destinations (k_16, k_16_16, "
+                    "k_16_16_16_16) follow the destination number format (signed/unsigned, "
+                    "normalized/integer) instead of always packing unsigned normalized. FM3's car "
+                    "shadow height map is resolved as a signed integer.")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
+REXCVAR_DEFINE_BOOL(debug_log_fixed16_resolves, false, "GPU/Debug",
+                    "Log each distinct resolve from a k_16_16 or k_16_16_16_16 render target once "
+                    "(destination format, base, game exponent bias)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
 REXCVAR_DEFINE_BOOL(draw_resolution_scaled_half_pixel_offset, true, "GPU",
                     "With resolution scaling, apply the Direct3D 9 half-pixel offset as half a "
                     "host pixel instead of half a guest pixel. Keeps the first host row and "
@@ -1122,6 +1134,24 @@ bool GetResolveInfo(const RegisterFile& regs, const memory::Memory& memory,
       // to create a new copy info structure with one more bit just for this).
       exp_bias = std::min(exp_bias + int32_t(5), int32_t(31));
     }
+    if (REXCVAR_GET(debug_log_fixed16_resolves) &&
+        (color_info.color_format == xenos::ColorRenderTargetFormat::k_16_16 ||
+         color_info.color_format == xenos::ColorRenderTargetFormat::k_16_16_16_16)) {
+      static std::mutex logged_mutex;
+      static std::set<std::tuple<uint32_t, uint32_t, uint32_t, int32_t>> logged;
+      std::lock_guard<std::mutex> lock(logged_mutex);
+      auto key = std::make_tuple(uint32_t(color_info.color_format), uint32_t(dest_format),
+                                 rb_copy_dest_base, int32_t(rb_copy_dest_info.copy_dest_exp_bias));
+      if (logged.size() < 256 && logged.insert(key).second) {
+        REXGPU_WARN(
+            "fixed16 resolve: rt format {} -> dest format {} number {} at {:08X}, game exp bias {}, "
+            "sample select {}, {}x{}",
+            uint32_t(color_info.color_format), uint32_t(dest_format),
+            uint32_t(rb_copy_dest_info.copy_dest_number), rb_copy_dest_base,
+            int32_t(rb_copy_dest_info.copy_dest_exp_bias),
+            uint32_t(sample_select), x1 - x0, y1 - y0);
+      }
+    }
     info_out.color_original_base = color_info.color_base;
   } else {
     info_out.color_original_base = 0;
@@ -1133,6 +1163,11 @@ bool GetResolveInfo(const RegisterFile& regs, const memory::Memory& memory,
   // Override with the depth format to make sure the shader doesn't have any
   // reason to try to do k_8_8_8_8 packing.
   info_out.copy_dest_info.copy_dest_format = xenos::ColorFormat(dest_format);
+  // The resolve shaders read copy_dest_number only for 16-bit-per-component
+  // destinations; 0 (unsigned normalized) is the old behaviour.
+  if (!REXCVAR_GET(resolve_16bpc_number_format)) {
+    info_out.copy_dest_info.copy_dest_number = xenos::SurfaceNumberFormat::kUnsignedRepeatingFraction;
+  }
   // Handle k_16_16 and k_16_16_16_16 range.
   info_out.copy_dest_info.copy_dest_exp_bias = exp_bias;
   if (is_depth) {

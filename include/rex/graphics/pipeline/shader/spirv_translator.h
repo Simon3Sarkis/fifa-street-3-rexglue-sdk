@@ -33,7 +33,7 @@ class SpirvShaderTranslator : public ShaderTranslator {
     // TODO(Triang3l): Change to 0xYYYYMMDD once it's out of the rapid
     // prototyping stage (easier to do small granular updates with an
     // incremental counter).
-    static constexpr uint32_t kVersion = 20;  // 20: unconditional unsigned sample; 17: gl_SampleMask initialised; 13: texture exp_adjust from word 3; 14: 7e3 output clamp
+    static constexpr uint32_t kVersion = 21;  // 21: integer number format of textures; 20: unconditional unsigned sample; 17: gl_SampleMask initialised; 13: texture exp_adjust from word 3; 14: 7e3 output clamp
                                               // (15 was a reverted experiment)
 
     enum class DepthStencilMode : uint32_t {
