@@ -10,6 +10,9 @@
  */
 
 #include <algorithm>
+#include <mutex>
+#include <set>
+#include <tuple>
 #include <cmath>
 
 #include <rex/assert.h>
@@ -906,7 +909,26 @@ bool GetResolveInfo(const RegisterFile& regs, const memory::Memory& memory,
 
   assert_true(x0 < x1 && y0 < y1);
   if (x0 >= x1 || y0 >= y1) {
-    REXGPU_ERROR("Resolve region is empty");
+    // Report each distinct empty resolve once, with what made it empty (the vertex rectangle, the window offset
+    // and the scissor), instead of one bare line per resolve.
+    static std::mutex empty_mutex;
+    static std::set<std::tuple<int32_t, int32_t, int32_t, int32_t, uint32_t, uint32_t, uint32_t, uint32_t>>
+        empty_seen;
+    std::lock_guard<std::mutex> lock(empty_mutex);
+    auto key = std::make_tuple(x0, y0, x1, y1, scissor.offset[0], scissor.offset[1], scissor.extent[0],
+                               scissor.extent[1]);
+    if (empty_seen.size() < 64 && empty_seen.insert(key).second) {
+      REXGPU_ERROR(
+          "Resolve region is empty: verts ({},{}) ({},{}) ({},{}) -> [{},{})x[{},{}), window offset {} {} "
+          "(enabled {}), scissor {} {} {}x{}, pitch {}",
+          xenos::GpuSwap(vertices_guest[0], fetch.endian), xenos::GpuSwap(vertices_guest[1], fetch.endian),
+          xenos::GpuSwap(vertices_guest[2], fetch.endian), xenos::GpuSwap(vertices_guest[3], fetch.endian),
+          xenos::GpuSwap(vertices_guest[4], fetch.endian), xenos::GpuSwap(vertices_guest[5], fetch.endian), x0,
+          x1, y0, y1, int32_t(pa_sc_window_offset.window_x_offset),
+          int32_t(pa_sc_window_offset.window_y_offset),
+          uint32_t(regs.Get<reg::PA_SU_SC_MODE_CNTL>().vtx_window_offset_enable), scissor.offset[0],
+          scissor.offset[1], scissor.extent[0], scissor.extent[1], uint32_t(rb_surface_info.surface_pitch));
+    }
     return false;
   }
 

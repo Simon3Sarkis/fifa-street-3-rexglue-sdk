@@ -49,6 +49,7 @@
 #include <rex/system/kernel_state.h>
 #include <rex/system/user_module.h>
 #include <rex/thread.h>
+#include <rex/ui/renderdoc_api.h>
 
 REXCVAR_DEFINE_BOOL(vsync, false, "GPU", "Enable vertical sync");
 
@@ -152,6 +153,11 @@ REXCVAR_DEFINE_INT32(readback_resolve_force_length, 0, "GPU",
                      "so pick a length no framebuffer-sized resolve shares. 0 disables "
                      "(default).")
     .range(0, 16 * 1024 * 1024)
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
+REXCVAR_DEFINE_BOOL(renderdoc_capture_guest_frame, false, "GPU",
+                    "Testing: when started under RenderDoc, capture the next whole guest frame (swap to "
+                    "swap); turns itself off")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
 REXCVAR_DEFINE_BOOL(readback_memexport, false, "GPU",
@@ -1214,6 +1220,30 @@ bool CommandProcessor::ExecutePacketType3_XE_SWAP(memory::RingBuffer* reader, ui
     PROFILE_SCOPE_COUNTER(kCpuSwapUs);
     ScopedWaitStat swap_stat(WaitStat::kSwap);
     IssueSwap(frontbuffer_ptr, frontbuffer_width, frontbuffer_height);
+  }
+
+  {
+    // Testing: capture one whole guest frame (swap to swap) in RenderDoc. A host-side capture
+    // (F12, TriggerCapture) holds only the presenter's own submission, not the guest's work.
+    static std::unique_ptr<rex::ui::RenderDocAPI> renderdoc;
+    static bool capturing = false;
+    if (capturing) {
+      renderdoc->api_1_0_0()->EndFrameCapture(nullptr, nullptr);
+      capturing = false;
+      REXGPU_INFO("renderdoc_capture_guest_frame: captured guest frame {}", counter_);
+    }
+    if (REXCVAR_GET(renderdoc_capture_guest_frame)) {
+      rex::cvar::SetFlagByName("renderdoc_capture_guest_frame", "false");
+      if (!renderdoc) {
+        renderdoc = rex::ui::RenderDocAPI::CreateIfConnected();
+      }
+      if (renderdoc) {
+        renderdoc->api_1_0_0()->StartFrameCapture(nullptr, nullptr);
+        capturing = true;
+      } else {
+        REXGPU_WARN("renderdoc_capture_guest_frame: RenderDoc is not attached");
+      }
+    }
   }
 
 #ifdef REXGLUE_ENABLE_PERF_COUNTERS
