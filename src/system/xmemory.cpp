@@ -57,6 +57,8 @@ REXCVAR_DEFINE_BOOL(scribble_heap, false, "Memory", "Scribble 0xCD into all allo
 
 namespace rex::memory {
 
+void StartDebugWriteWatch(Memory* memory);  // debug_write_watch.cpp
+
 thread_local PhysicalMemoryInvalidationDiagnostics physical_memory_invalidation_diagnostics_;
 
 const PhysicalMemoryInvalidationDiagnostics& GetPhysicalMemoryInvalidationDiagnostics() {
@@ -280,6 +282,7 @@ bool Memory::Initialize() {
   uint32_t value_to_write = rex::byte_swap(uint32_t(0x2a6e3f38));
   std::memcpy(TranslateVirtual(0x80000000 + 0x1C), &value_to_write, sizeof(uint32_t));
 
+  StartDebugWriteWatch(this);  // debug_watch_guest_write; does nothing unless set
   return true;
 }
 
