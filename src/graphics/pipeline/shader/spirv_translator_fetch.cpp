@@ -12,6 +12,7 @@
 #include <climits>
 #include <cmath>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <utility>
 
@@ -23,6 +24,21 @@
 #include <rex/graphics/flags.h>
 #include <rex/graphics/pipeline/shader/spirv_translator.h>
 #include <rex/math.h>
+
+REXCVAR_DEFINE_BOOL(
+    spirv_unsigned_sample_unconditional, true, "GPU/Shader",
+    "Sample the unsigned view of a texture without a branch (the signed view stays conditional). "
+    "Workaround for NVIDIA: a cube map sample with explicit gradients in a branch, followed by "
+    "another one, returns garbage gradients in some pixels (FM3 car paint: magenta/confetti). "
+    "Costs one extra sample only for textures with all components signed.")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
+REXCVAR_DEFINE_BOOL(spirv_signed_sample_unconditional, true, "GPU/Shader",
+                    "Sample the signed view of textures without a branch too (see "
+                    "spirv_unsigned_sample_unconditional; with only the unsigned one, NVIDIA still "
+                    "shows faint stripes on FM3 car paint). Unused views have a null descriptor. "
+                    "No measurable cost on an AMD iGPU (42.0 vs 41.5 ms per frame).")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 namespace rex::graphics {
 
@@ -2205,8 +2221,15 @@ void SpirvShaderTranslator::SampleTexture(spv::Builder::TextureParameters& textu
                                           spv::Id& result_signed_out, spv::Id lerp_factor,
                                           spv::Id lerp_first_unsigned, spv::Id lerp_first_signed) {
   for (uint32_t i = 0; i < 2; ++i) {
-    SpirvBuilder::IfBuilder sign_if(i ? is_any_signed : is_any_unsigned,
-                                    spv::SelectionControlDontFlattenMask, *builder_);
+    // The unsigned view may be sampled unconditionally: each result component
+    // picks the signed or the unsigned result by its own sign later.
+    bool sign_conditional = i ? !REXCVAR_GET(spirv_signed_sample_unconditional)
+                              : !REXCVAR_GET(spirv_unsigned_sample_unconditional);
+    std::optional<SpirvBuilder::IfBuilder> sign_if;
+    if (sign_conditional) {
+      sign_if.emplace(i ? is_any_signed : is_any_unsigned, spv::SelectionControlDontFlattenMask,
+                      *builder_);
+    }
     spv::Id sign_result;
     {
       spv::Id image = i ? image_signed : image_unsigned;
@@ -2230,11 +2253,15 @@ void SpirvShaderTranslator::SampleTexture(spv::Builder::TextureParameters& textu
         }
       }
     }
-    sign_if.makeEndIf();
     // This may overwrite the first lerp endpoint for the sign (such usage of
     // this function is allowed).
-    (i ? result_signed_out : result_unsigned_out) =
-        sign_if.createMergePhi(sign_result, const_float4_0_);
+    if (sign_if) {
+      sign_if->makeEndIf();
+      (i ? result_signed_out : result_unsigned_out) =
+          sign_if->createMergePhi(sign_result, const_float4_0_);
+    } else {
+      (i ? result_signed_out : result_unsigned_out) = sign_result;
+    }
   }
 }
 
