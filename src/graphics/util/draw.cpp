@@ -16,6 +16,7 @@
 #include <mutex>
 #include <set>
 #include <tuple>
+#include <vector>
 #include <cmath>
 
 #include <rex/assert.h>
@@ -44,6 +45,16 @@ REXCVAR_DEFINE_BOOL(resolve_16bpc_number_format, true, "GPU",
 REXCVAR_DEFINE_BOOL(debug_log_fixed16_resolves, false, "GPU/Debug",
                     "Log each distinct resolve from a k_16_16 or k_16_16_16_16 render target once "
                     "(destination format, base, game exponent bias)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
+REXCVAR_DEFINE_STRING(readback_resolve_force_size, "", "GPU",
+                      "Resolves whose destination is exactly one of these sizes, as \"WxH\" "
+                      "(copy destination pitch x height in pixels, several separated by commas), are "
+                      "read back into guest memory at once even when readback_resolve is none. For "
+                      "games whose CPU reads one specific render-to-texture result: Forza Motorsport 3 "
+                      "bakes its road-detail strips at race load as 128 32x512 resolves and builds the "
+                      "textures it draws from the guest copy (32x512). Each match is a synchronous GPU "
+                      "drain, so pick sizes no per-frame resolve shares. Empty disables (default).")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 REXCVAR_DEFINE_STRING(debug_log_resolves_range, "", "GPU/Debug",
@@ -807,6 +818,34 @@ const ResolveCopyShaderInfo resolve_copy_shader_info[size_t(ResolveCopyShaderInd
     {"Resolve Copy Full 128bpp", true, 2, 4, 4, 3},
 };
 
+
+bool IsReadbackResolveForcedSize(uint32_t pitch, uint32_t height) {
+  static std::vector<std::pair<uint32_t, uint32_t>> sizes;
+  static std::once_flag sizes_once;
+  std::call_once(sizes_once, [] {
+    const std::string& text = REXCVAR_GET(readback_resolve_force_size);
+    size_t pos = 0;
+    while (pos < text.size()) {
+      size_t end = text.find(',', pos);
+      if (end == std::string::npos) end = text.size();
+      const std::string item = text.substr(pos, end - pos);
+      const size_t x = item.find_first_of("xX");
+      if (x != std::string::npos) {
+        const uint32_t w = uint32_t(std::strtoul(item.substr(0, x).c_str(), nullptr, 10));
+        const uint32_t h = uint32_t(std::strtoul(item.substr(x + 1).c_str(), nullptr, 10));
+        if (w && h) sizes.emplace_back(w, h);
+      }
+      pos = end + 1;
+    }
+  });
+  for (const auto& size : sizes) {
+    if (size.first == pitch && size.second == height) return true;
+  }
+  return false;
+}
+
+bool ReadbackResolveForcedSizesConfigured() { return !REXCVAR_GET(readback_resolve_force_size).empty(); }
+
 bool GetResolveInfo(const RegisterFile& regs, const memory::Memory& memory,
                     uint32_t draw_resolution_scale_x, uint32_t draw_resolution_scale_y,
                     bool fixed_rg16_truncated_to_minus_1_to_1,
@@ -1018,6 +1057,8 @@ bool GetResolveInfo(const RegisterFile& regs, const memory::Memory& memory,
   info_out.copy_dest_coordinate_info.height_aligned_div_32 =
       (rb_copy_dest_pitch.copy_dest_height + (xenos::kTextureTileWidthHeight - 1)) >>
       xenos::kTextureTileWidthHeightLog2;
+  info_out.force_readback =
+      IsReadbackResolveForcedSize(rb_copy_dest_pitch.copy_dest_pitch, rb_copy_dest_pitch.copy_dest_height);
   const FormatInfo& dest_format_info = *FormatInfo::Get(dest_format);
   if (is_depth || dest_format_info.type == FormatType::kResolvable) {
     uint32_t bpp_log2 = rex::log2_floor(dest_format_info.bits_per_pixel >> 3);

@@ -5696,7 +5696,8 @@ bool VulkanCommandProcessor::IssueCopy() {
   // of gameplay/scaling state.
   const bool force_readback_window =
       REXCVAR_GET(native_render_force_resolve_readback_max_length) > 0 ||
-      REXCVAR_GET(readback_resolve_force_length) > 0;
+      REXCVAR_GET(readback_resolve_force_length) > 0 ||
+      draw_util::ReadbackResolveForcedSizesConfigured();
   if (readback_mode == ReadbackResolveMode::kDisabled && !force_readback_window &&
       (!texture_cache_->IsDrawResolutionScaled() || gameplay_state_active)) {
     uint32_t written_address = 0;
@@ -6043,6 +6044,7 @@ bool VulkanCommandProcessor::IssueCopy_ReadbackResolvePath() {
   bool force_scaled_resolve_sync_only = false;
   bool force_scaled_resolve_cpu_copy = false;
   bool force_window_cpu_copy = false;
+  bool force_size_cpu_copy = false;
   if (readback_mode == ReadbackResolveMode::kDisabled) {
     constexpr uint32_t kImportSkaterPreviewResolveAddress = UINT32_C(0x04911000);
     constexpr uint32_t kImportSkaterPreviewResolveLength = UINT32_C(0x2D0000);
@@ -6084,7 +6086,11 @@ bool VulkanCommandProcessor::IssueCopy_ReadbackResolvePath() {
     const int32_t force_length = REXCVAR_GET(readback_resolve_force_length);
     const bool force_length_cpu_copy =
         force_length > 0 && written_length == uint32_t(force_length);
-    if (!force_scaled_resolve_cpu_copy && !force_window_cpu_copy && !force_length_cpu_copy) {
+    // readback_resolve_force_size: the destination size of this resolve is listed (Forza
+    // Motorsport 3 road-detail strips, 32x512). Copied to guest memory like the forced window.
+    force_size_cpu_copy = render_target_cache_->last_resolve_force_readback();
+    if (!force_scaled_resolve_cpu_copy && !force_window_cpu_copy && !force_length_cpu_copy &&
+        !force_size_cpu_copy) {
       log_readback_decision("disabled-after-resolve", readback_mode);
       return true;
     }
@@ -6408,7 +6414,7 @@ bool VulkanCommandProcessor::IssueCopy_ReadbackResolvePath() {
 
   bool should_copy =
       (!force_scaled_resolve_sync_only || force_scaled_resolve_cpu_copy ||
-       force_window_cpu_copy) &&
+       force_window_cpu_copy || force_size_cpu_copy) &&
       ((readback_mode == ReadbackResolveMode::kSome) ? is_cache_miss : true);
   log_readback_decision(should_copy ? "copy-guest-memory" : "cache-hit-skip", readback_mode,
                         is_cache_miss, should_copy, uint32_t(resolve_key));
