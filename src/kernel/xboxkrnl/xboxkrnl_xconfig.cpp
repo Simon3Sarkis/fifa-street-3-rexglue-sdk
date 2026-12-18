@@ -22,7 +22,59 @@
 #include <rex/system/user_module.h>
 #include <rex/system/xtypes.h>
 
+#include <cstring>
+#include <ctime>
+#if defined(_WIN32)
+#include <windows.h>
+#endif
+
+// The console's dashboard time zone. A 360 keeps UTC and the games show local time through these
+// settings; returning 0 for all of them made every game show UTC (Top Spin 3: a save made at 21:04
+// EST listed as "Last Saved 02:04").
+REXCVAR_DEFINE_BOOL(xconfig_time_zone_from_host, true, "Kernel",
+                    "Report the PC's time zone as the console's (false: UTC, the old behaviour)");
+
 namespace rex::kernel::xboxkrnl {
+
+namespace {
+// XCONFIG_USER_TIME_ZONE_* values for settings 1..7: bias (minutes, UTC = local + bias), standard
+// and daylight names (4 characters), dates ({month, week of month, day of week, hour}) and biases.
+bool HostTimeZoneSetting(uint16_t setting, uint8_t out[4]) {
+  std::memset(out, 0, 4);
+#if defined(_WIN32)
+  TIME_ZONE_INFORMATION tz = {};
+  if (GetTimeZoneInformation(&tz) == TIME_ZONE_ID_INVALID) return false;
+  auto put_name = [&](const WCHAR* name) {
+    for (int i = 0; i < 4 && name[i]; ++i) out[i] = name[i] < 0x80 ? char(name[i]) : '?';
+  };
+  auto put_date = [&](const SYSTEMTIME& d) {
+    out[0] = uint8_t(d.wMonth);
+    out[1] = uint8_t(d.wDay);
+    out[2] = uint8_t(d.wDayOfWeek);
+    out[3] = uint8_t(d.wHour);
+  };
+  switch (setting) {
+    case 1: memory::store_and_swap<uint32_t>(out, uint32_t(tz.Bias)); return true;
+    case 2: put_name(tz.StandardName); return true;
+    case 3: put_name(tz.DaylightName); return true;
+    case 4: put_date(tz.StandardDate); return true;
+    case 5: put_date(tz.DaylightDate); return true;
+    case 6: memory::store_and_swap<uint32_t>(out, uint32_t(tz.StandardBias)); return true;
+    case 7: memory::store_and_swap<uint32_t>(out, uint32_t(tz.DaylightBias)); return true;
+  }
+  return false;
+#else
+  // The current offset only (no daylight rules): right for today's date.
+  std::time_t now = std::time(nullptr);
+  std::tm local = {};
+  localtime_r(&now, &local);
+  if (setting == 1) {
+    memory::store_and_swap<uint32_t>(out, uint32_t(int32_t(-local.tm_gmtoff / 60)));
+  }
+  return true;
+#endif
+}
+}  // namespace
 
 X_STATUS xeExGetXConfigSetting(uint16_t category, uint16_t setting, void* buffer,
                                uint16_t buffer_size, uint16_t* required_size) {
@@ -56,8 +108,10 @@ X_STATUS xeExGetXConfigSetting(uint16_t category, uint16_t setting, void* buffer
         case 0x0006:  // XCONFIG_USER_TIME_ZONE_STD_BIAS
         case 0x0007:  // XCONFIG_USER_TIME_ZONE_DLT_BIAS
           setting_size = 4;
-          // TODO(benvanik): get this value.
-          memory::store_and_swap<uint32_t>(value, 0);
+          if (!REXCVAR_GET(xconfig_time_zone_from_host) ||
+              !HostTimeZoneSetting(setting, value)) {
+            memory::store_and_swap<uint32_t>(value, 0);
+          }
           break;
         case 0x0009:  // XCONFIG_USER_LANGUAGE
           setting_size = 4;
