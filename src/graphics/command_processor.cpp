@@ -80,6 +80,10 @@ REXCVAR_DEFINE_BOOL(log_frame_stats, false, "Perf",
                     "Every 2 s, log the guest frame rate measured at guest swaps: average and worst "
                     "frame time, frames over 33.3 ms, and the frontbuffer size. Cheap; for "
                     "performance baselines (perf counters cost ~6% CPU).");
+REXCVAR_DEFINE_INT32(log_hitch_ms, 0, "Perf",
+                     "With log_frame_stats: log each guest frame longer than this many ms, with its "
+                     "length (0 = off; e.g. 40 to find hitches in a game that runs some scenes at 30)")
+    .range(0, 10000);
 
 REXCVAR_DEFINE_BOOL(clear_memory_page_state, false, "GPU",
                     "Refresh page-valid state from GPU-written memory at frame end. "
@@ -1168,6 +1172,12 @@ bool CommandProcessor::ExecutePacketType3_XE_SWAP(memory::RingBuffer* reader, ui
       worst_us = std::max(worst_us, dt_us);
       if (dt_us > 33333) {
         ++slow;
+      }
+      // Each frame (swap to swap) longer than log_hitch_ms, with its length: a game that runs some
+      // scenes at 30 FPS has 33.4 ms frames there, so ">33ms" alone can't tell hitches apart.
+      if (const int32_t hitch_ms = REXCVAR_GET(log_hitch_ms);
+          hitch_ms > 0 && dt_us > uint64_t(hitch_ms) * 1000) {
+        REXGPU_INFO("[hitch] {:.1f} ms frame", dt_us / 1000.0);
       }
     }
     last_tick = now;
