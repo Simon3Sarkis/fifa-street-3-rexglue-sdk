@@ -10,17 +10,57 @@
  */
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
+#include <mutex>
+#include <chrono>
+#include <map>
+#include <string>
+#include <string_view>
 #include <utility>
 
 #include <rex/assert.h>
+#include <rex/cvar.h>
+#include <rex/logging.h>
 #include <rex/bit.h>
 #include <rex/dbg.h>
 #include <rex/graphics/shared_memory.h>
 #include <rex/math.h>
 #include <rex/memory.h>
 
+REXCVAR_DEFINE_BOOL(gpu_resolve_yields_to_newer_cpu_writes, true, "GPU",
+                    "A resolve the GPU thread executes after the CPU already wrote the same pages (the CPU "
+                    "having moved on, e.g. freeing a render target and loading textures there) does not "
+                    "overwrite the CPU's data, as on the console, where the resolve finishes first. Off: the "
+                    "late resolve wins (GRAW HUD frame garbage).")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(debug_log_gpu_written_ranges, false, "GPU/Debug",
+                    "Log each distinct memory range the GPU writes (resolves, memexport) once");
+
 namespace rex::graphics {
+
+namespace {
+std::atomic<uint64_t> cpu_write_epoch{1};
+std::atomic<uint64_t> current_submission_cpu_epoch{UINT64_MAX};
+}  // namespace
+
+static SharedMemory* debug_shared_memory_instance = nullptr;
+static uint32_t DebugMs() {
+  static const auto start = std::chrono::steady_clock::now();
+  return uint32_t(std::chrono::duration_cast<std::chrono::milliseconds>(
+                      std::chrono::steady_clock::now() - start)
+                      .count());
+}
+
+uint64_t CpuWriteEpoch() {
+  return cpu_write_epoch.load(std::memory_order_acquire);
+}
+uint64_t CurrentSubmissionCpuEpoch() {
+  return current_submission_cpu_epoch.load(std::memory_order_acquire);
+}
+void SetCurrentSubmissionCpuEpoch(uint64_t epoch) {
+  current_submission_cpu_epoch.store(epoch, std::memory_order_release);
+}
 
 SharedMemory::SharedMemory(memory::Memory& memory) : memory_(memory) {
   page_size_log2_ = rex::log2_ceil(uint32_t(rex::memory::page_size()));
@@ -34,6 +74,15 @@ void SharedMemory::InitializeCommon() {
   num_system_page_flags_ = ((kBufferSize >> page_size_log2_) + 63) / 64;
   system_page_flags_valid_.assign(num_system_page_flags_, 0);
   system_page_flags_valid_and_gpu_written_.assign(num_system_page_flags_, 0);
+  page_cpu_write_epoch_.assign(kBufferSize >> page_size_log2_, 0);
+  if (REXCVAR_GET(debug_log_gpu_written_ranges)) {
+    const size_t pages = kBufferSize >> page_size_log2_;
+    debug_last_gpu_write_start_.assign(pages, 0);
+    debug_last_gpu_write_length_.assign(pages, 0);
+    debug_last_gpu_write_ms_.assign(pages, 0);
+    debug_last_cpu_write_ms_.assign(pages, 0);
+  }
+  debug_shared_memory_instance = this;
 
   memory_invalidation_callback_handle_ =
       memory_.RegisterPhysicalMemoryInvalidationCallback(MemoryInvalidationCallbackThunk, this);
@@ -259,17 +308,174 @@ void SharedMemory::RangeWrittenByGpu(uint32_t start, uint32_t length) {
     return;
   }
   length = std::min(length, kBufferSize - start);
-  uint32_t end = start + length - 1;
+  if (REXCVAR_GET(debug_log_gpu_written_ranges)) {
+    // Each distinct range once: which memory resolves and memexport claim (stale-texture hunts).
+    // Logged again when a range is written after a pause of 1 s or more (a new scene using it).
+    static std::mutex logged_mutex;
+    static std::map<uint64_t, std::pair<uint64_t, uint32_t>> logged;  // range -> (last ms, writes)
+    std::lock_guard<std::mutex> lock(logged_mutex);
+    const uint64_t now = uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                      std::chrono::steady_clock::now().time_since_epoch())
+                                      .count());
+    // Pages of the range no longer valid: the CPU wrote or freed them since the GPU last wrote there.
+    uint32_t invalid_pages = 0;
+    {
+      auto global_lock = global_critical_region_.Acquire();
+      for (uint32_t page = start >> page_size_log2_; page <= (start + length - 1) >> page_size_log2_;
+           ++page) {
+        if (!(system_page_flags_valid_[page >> 6] & (uint64_t(1) << (page & 63)))) {
+          ++invalid_pages;
+        }
+      }
+    }
+    auto [it, inserted] = logged.try_emplace((uint64_t(start) << 32) | length, now, 0);
+    ++it->second.second;
+    if (!inserted && invalid_pages) {
+      REXGPU_INFO("[gpu over cpu-written] {:08X}+{:X}: {} pages the CPU changed since the last GPU write "
+                  "({} ms ago)", start, length, invalid_pages, now - it->second.first);
+    }
+    if (inserted || now - it->second.first >= 1000) {
+      REXGPU_INFO("[gpu written] {:08X}+{:X}{}", start, length,
+                  inserted ? "" : fmt::format(" again after {} ms (write {})", now - it->second.first,
+                                              it->second.second));
+    }
+    it->second.first = now;
+  }
+  if (!debug_last_gpu_write_ms_.empty()) {
+    auto global_lock = global_critical_region_.Acquire();
+    const uint32_t ms = DebugMs();
+    for (uint32_t page = start >> page_size_log2_; page <= (start + length - 1) >> page_size_log2_; ++page) {
+      debug_last_gpu_write_start_[page] = start;
+      debug_last_gpu_write_length_[page] = length;
+      debug_last_gpu_write_ms_[page] = ms;
+    }
+  }
+  RangeWrittenByGpu(start, length, CurrentSubmissionCpuEpoch());
+}
+
+void SharedMemory::RangeWrittenByGpu(uint32_t start, uint32_t length, uint64_t submission_cpu_epoch) {
+  if (length == 0 || start >= kBufferSize) {
+    return;
+  }
+  length = std::min(length, kBufferSize - start);
   uint32_t page_first = start >> page_size_log2_;
-  uint32_t page_last = end >> page_size_log2_;
-
-  // Trigger modification callbacks so, for instance, resolved data is loaded to
-  // the texture.
+  uint32_t page_last = (start + length - 1) >> page_size_log2_;
+  // The whole-memory fallback for memexport with unknown destinations keeps the plain rule (a page walk
+  // over all of memory per draw would cost too much).
+  if (!REXCVAR_GET(gpu_resolve_yields_to_newer_cpu_writes) || submission_cpu_epoch == UINT64_MAX ||
+      length > (uint32_t(64) << 20)) {
+    // Trigger modification callbacks so, for instance, resolved data is loaded to the texture.
+    FireWatches(page_first, page_last, true);
+    // Mark the range as valid (so pages are not reuploaded until modified by the CPU) and watch it so
+    // the CPU can reuse it and this will be caught.
+    MakeRangeValid(start, length, true);
+    return;
+  }
+  // Runs of pages the CPU didn't write after the submission: those take the GPU's data.
+  std::vector<std::pair<uint32_t, uint32_t>> gpu_runs;
+  uint32_t kept = 0;
+  {
+    auto global_lock = global_critical_region_.Acquire();
+    for (uint32_t page = page_first; page <= page_last; ++page) {
+      if (page_cpu_write_epoch_[page] > submission_cpu_epoch) {
+        ++kept;
+        continue;
+      }
+      if (!gpu_runs.empty() && gpu_runs.back().second + 1 == page) {
+        gpu_runs.back().second = page;
+      } else {
+        gpu_runs.emplace_back(page, page);
+      }
+    }
+  }
+  if (!kept) {
+    FireWatches(page_first, page_last, true);
+    MakeRangeValid(start, length, true);
+    return;
+  }
+  static std::atomic<uint32_t> logged{0};
+  if (logged.fetch_add(1) < 16) {
+    REXGPU_INFO("Late resolve to {:08X}+{:X}: {} of {} pages were written by the CPU after the resolve "
+                "was submitted and keep the CPU's data", start, length, kept, page_last - page_first + 1);
+  }
   FireWatches(page_first, page_last, true);
+  {
+    // The GPU's copy of the kept pages now holds the resolve's data (the resolve wrote the buffer anyway,
+    // and RequestRange may have just marked them valid): mark them out of date so they are uploaded again
+    // from guest memory, which holds the CPU's newer data.
+    auto global_lock = global_critical_region_.Acquire();
+    for (uint32_t page = page_first; page <= page_last; ++page) {
+      if (page_cpu_write_epoch_[page] > submission_cpu_epoch) {
+        const uint64_t bit = uint64_t(1) << (page & 63);
+        system_page_flags_valid_[page >> 6] &= ~bit;
+        system_page_flags_valid_and_gpu_written_[page >> 6] &= ~bit;
+      }
+    }
+  }
+  for (const auto& run : gpu_runs) {
+    MakeRangeValid(run.first << page_size_log2_, (run.second - run.first + 1) << page_size_log2_, true);
+  }
+}
 
-  // Mark the range as valid (so pages are not reuploaded until modified by the
-  // CPU) and watch it so the CPU can reuse it and this will be caught.
-  MakeRangeValid(start, length, true);
+void SharedMemory::DebugLogPageFlags(uint32_t start, uint32_t length) {
+  if (!length || start >= kBufferSize) {
+    return;
+  }
+  length = std::min(length, kBufferSize - start);
+  auto global_lock = global_critical_region_.Acquire();
+  const bool have_history = !debug_last_gpu_write_ms_.empty();
+  uint32_t run_first = UINT32_MAX;
+  std::string run_desc;
+  auto describe = [&](uint32_t page) {
+    const uint64_t bit = uint64_t(1) << (page & 63);
+    const bool valid = system_page_flags_valid_[page >> 6] & bit;
+    const bool gpu = system_page_flags_valid_and_gpu_written_[page >> 6] & bit;
+    std::string d = valid ? (gpu ? "valid, GPU-written" : "valid") : "invalid";
+    if (have_history) {
+      if (debug_last_gpu_write_ms_[page]) {
+        d += fmt::format("; last GPU write {:08X}+{:X} at {} ms", debug_last_gpu_write_start_[page],
+                         debug_last_gpu_write_length_[page], debug_last_gpu_write_ms_[page]);
+      }
+      if (debug_last_cpu_write_ms_[page]) {
+        d += fmt::format("; last CPU change seen at {} ms", debug_last_cpu_write_ms_[page]);
+      }
+    }
+    return d;
+  };
+  const uint32_t page_first = start >> page_size_log2_, page_last = (start + length - 1) >> page_size_log2_;
+  for (uint32_t page = page_first; page <= page_last + 1; ++page) {
+    std::string d = page <= page_last ? describe(page) : std::string();
+    if (page > page_last || d != run_desc) {
+      if (run_first != UINT32_MAX) {
+        REXGPU_INFO("[page flags] {:08X}+{:X}: {} (now {} ms)", run_first << page_size_log2_,
+                    (page - run_first) << page_size_log2_, run_desc, DebugMs());
+      }
+      run_first = page;
+      run_desc = std::move(d);
+    }
+  }
+}
+
+void DebugPageFlagsCommandEntry(std::string_view args);
+namespace {
+void DebugPageFlagsCommand(std::string_view args) {
+  // <hex address>,<hex length>[;<hex address>,<hex length>...]
+  while (!args.empty()) {
+    const size_t end = std::min(args.find(';'), args.size());
+    std::string_view one = args.substr(0, end);
+    args = end < args.size() ? args.substr(end + 1) : std::string_view();
+    const size_t comma = one.find(',');
+    if (comma == std::string_view::npos || !debug_shared_memory_instance) {
+      continue;
+    }
+    debug_shared_memory_instance->DebugLogPageFlags(
+        uint32_t(std::stoul(std::string(one.substr(0, comma)), nullptr, 16)),
+        uint32_t(std::stoul(std::string(one.substr(comma + 1)), nullptr, 16)));
+  }
+}
+}  // namespace
+void DebugPageFlagsCommandEntry(std::string_view args) {
+  DebugPageFlagsCommand(args);
 }
 
 bool SharedMemory::AllocateSparseHostGpuMemoryRange(uint32_t offset_allocations,
@@ -580,6 +786,20 @@ std::pair<uint32_t, uint32_t> SharedMemory::MemoryInvalidationCallback(
 
   auto global_lock = global_critical_region_.Acquire();
 
+  {
+    // Stamp the pages the CPU really wrote (not the widened range below).
+    const uint64_t epoch = cpu_write_epoch.fetch_add(1, std::memory_order_acq_rel) + 1;
+    for (uint32_t page = page_first; page <= page_last; ++page) {
+      page_cpu_write_epoch_[page] = epoch;
+    }
+    if (!debug_last_cpu_write_ms_.empty()) {
+      const uint32_t ms = DebugMs();
+      for (uint32_t page = page_first; page <= page_last; ++page) {
+        debug_last_cpu_write_ms_[page] = ms;
+      }
+    }
+  }
+
   if (!exact_range) {
     // Check if a somewhat wider range (up to 256 KB with 4 KB pages) can be
     // invalidated - if no GPU-written data nearby that was not intended to be
@@ -599,6 +819,25 @@ std::pair<uint32_t, uint32_t> SharedMemory::MemoryInvalidationCallback(
       gpu_written_end &= ~((uint64_t(1) << ((page_last & 63) + 1)) - 1);
       page_last =
           (page_last & ~uint32_t(63)) + (std::max(rex::tzcnt(gpu_written_end), uint8_t(1)) - 1);
+    }
+  }
+
+  if (REXCVAR_GET(debug_log_gpu_written_ranges)) {
+    // A CPU write over pages the GPU wrote (resolve / memexport): memory being reused. Throttled to one
+    // line per 64-page block per second.
+    static std::map<uint32_t, uint64_t> last_logged;
+    const uint64_t now = uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                      std::chrono::steady_clock::now().time_since_epoch())
+                                      .count());
+    for (uint32_t i = block_first; i <= block_last; ++i) {
+      if (system_page_flags_valid_and_gpu_written_[i]) {
+        uint64_t& last = last_logged[i];
+        if (now - last >= 1000) {
+          REXGPU_INFO("[cpu over gpu-written] {:08X}+{:X} (block {:08X})", physical_address_start,
+                      length, i << (page_size_log2_ + 6));
+        }
+        last = now;
+      }
     }
   }
 
@@ -662,3 +901,6 @@ bool SharedMemory::EnsureHostGpuMemoryAllocated(uint32_t start, uint32_t length)
 }
 
 }  // namespace rex::graphics
+
+REXCVAR_DEFINE_COMMAND_ARGS(debug_page_flags, rex::graphics::DebugPageFlagsCommandEntry, "GPU/Debug",
+                            "Log the GPU copy's flags for guest pages: <hex address>,<hex length>[;...]");

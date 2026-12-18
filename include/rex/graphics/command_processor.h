@@ -13,6 +13,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <deque>
 #include <cstring>
 #include <functional>
 #include <memory>
@@ -287,6 +288,10 @@ class CommandProcessor {
 
   std::unique_ptr<rex::thread::Event> write_ptr_index_event_;
   std::atomic<uint32_t> write_ptr_index_;
+  // Write pointers the CPU submitted, with CpuWriteEpoch() at that moment, in order: tells which
+  // submission the packet being executed came from (gpu_resolve_yields_to_newer_cpu_writes).
+  std::mutex submissions_mutex_;
+  std::deque<std::pair<uint32_t, uint64_t>> submissions_;
 
   // Some titles submit writes beyond the emulated register file range in PM4
   // packets. Preserve these values so dependent packet logic can still observe

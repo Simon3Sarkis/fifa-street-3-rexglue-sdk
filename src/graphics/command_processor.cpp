@@ -36,6 +36,7 @@
 #include <rex/perf/counter.h>
 #include <rex/chrono/clock.h>
 #include <rex/graphics/command_processor.h>
+#include <rex/graphics/shared_memory.h>
 #include <rex/graphics/flags.h>
 #include <rex/graphics/graphics_system.h>
 #include <rex/graphics/pipeline/texture/info.h>
@@ -499,6 +500,13 @@ void CommandProcessor::EnableReadPointerWriteBack(uint32_t ptr, uint32_t block_s
 }
 
 void CommandProcessor::UpdateWritePointer(uint32_t value) {
+  {
+    std::lock_guard<std::mutex> lock(submissions_mutex_);
+    if (submissions_.size() >= 65536) {
+      submissions_.pop_front();
+    }
+    submissions_.emplace_back(value, CpuWriteEpoch());
+  }
   write_ptr_index_ = value;
   write_ptr_index_event_->Set();
 }
@@ -801,7 +809,23 @@ uint32_t CommandProcessor::ExecutePrimaryBuffer(uint32_t read_index, uint32_t wr
   memory::RingBuffer reader(memory_->TranslatePhysical(primary_buffer_ptr_), primary_buffer_size_);
   reader.set_read_offset(read_index * sizeof(uint32_t));
   reader.set_write_offset(write_index * sizeof(uint32_t));
+  const uint32_t ring_dwords = primary_buffer_size_ / sizeof(uint32_t);
+  auto ring_distance = [read_index, ring_dwords](uint32_t index) {
+    return ring_dwords ? (index + ring_dwords - read_index) % ring_dwords : 0;
+  };
   do {
+    {
+      // The submission this packet belongs to: the first one whose write pointer is past the packet.
+      const uint32_t packet_distance =
+          ring_distance(uint32_t(reader.read_offset() / sizeof(uint32_t)));
+      std::lock_guard<std::mutex> lock(submissions_mutex_);
+      while (!submissions_.empty() && ring_distance(submissions_.front().first) <= packet_distance &&
+             ring_distance(submissions_.front().first) <= ring_distance(write_index)) {
+        submissions_.pop_front();
+      }
+      SetCurrentSubmissionCpuEpoch(submissions_.empty() ? CpuWriteEpoch()
+                                                        : submissions_.front().second);
+    }
     if (!ExecutePacket(&reader)) {
       // This probably should be fatal - but we're going to continue anyways.
       REXGPU_ERROR("**** PRIMARY RINGBUFFER: Failed to execute packet.");

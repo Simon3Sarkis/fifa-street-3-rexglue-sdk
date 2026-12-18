@@ -130,6 +130,10 @@ REXCVAR_DEFINE_BOOL(debug_clear_gpu_caches, false, "GPU/Debug",
                     "Set to true to drop every GPU cache once at the end of the frame (textures are loaded "
                     "again from guest memory). Test only.")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(debug_invalidate_gpu_memory, false, "GPU/Debug",
+                    "Set to true to mark every page of the GPU's copy of guest memory invalid once, GPU-written "
+                    "pages included, and drop the GPU caches. Test only: loses data only the GPU had.")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_INT32(debug_log_draws_remaining, 0, "GPU/Debug",
                      "How many draw-state lines debug_log_draws_ps may still write");
 REXCVAR_DEFINE_BOOL(vulkan_memexport_barrier_elision, false, "GPU/Vulkan",
@@ -5317,6 +5321,12 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
   } else if (memexport_writes_possible) {
     // Stream constants can be invalid or dynamic, so exact destinations may be
     // unknown. Keep invalidation conservative in this case.
+    static uint32_t unknown_memexport_logged = 0;
+    if (unknown_memexport_logged < 8) {
+      ++unknown_memexport_logged;
+      REXGPU_INFO("memexport with unknown destination (vs {:016X}): whole shared memory marked GPU-written",
+                  vertex_shader->ucode_data_hash());
+    }
     shared_memory_->RangeWrittenByGpu(0, SharedMemory::kBufferSize);
   }
 
@@ -7742,6 +7752,14 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
 
     // Test switch: drop every GPU cache once (textures reloaded from guest memory), to tell a stale cached
     // texture from wrong data in memory.
+    // Test switch: mark the GPU's whole copy of guest memory out of date, GPU-written pages included, so
+    // everything is uploaded again from guest memory (resolved data that only the GPU had is lost).
+    if (REXCVAR_GET(debug_invalidate_gpu_memory)) {
+      REXCVAR_SET(debug_invalidate_gpu_memory, false);
+      REXGPU_INFO("debug_invalidate_gpu_memory: every shared memory page invalid");
+      InvalidateGpuMemory();
+      cache_clear_requested_ = true;
+    }
     if (REXCVAR_GET(debug_clear_gpu_caches)) {
       REXCVAR_SET(debug_clear_gpu_caches, false);
       REXGPU_INFO("debug_clear_gpu_caches: clearing the GPU caches");

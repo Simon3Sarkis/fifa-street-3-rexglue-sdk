@@ -20,6 +20,14 @@
 
 namespace rex::graphics {
 
+// Counts CPU writes the GPU's copy of guest memory has been told about (write watches, file reads, frees).
+// The command processor stamps each submission with it, so a resolve executed late can tell which pages the
+// CPU changed after the resolve was submitted.
+uint64_t CpuWriteEpoch();
+// CpuWriteEpoch() when the commands the GPU thread is executing now were submitted (UINT64_MAX: unknown).
+uint64_t CurrentSubmissionCpuEpoch();
+void SetCurrentSubmissionCpuEpoch(uint64_t epoch);
+
 // Manages memory for unconverted textures, resolve targets, vertex and index
 // buffers that can be accessed from shaders with Xenon physical addresses, with
 // system page size granularity.
@@ -98,6 +106,10 @@ class SharedMemory {
   // the pages they touch, the CPU data is properly loaded to the unmodified
   // regions in those pages.
   void RangeWrittenByGpu(uint32_t start, uint32_t length);
+  // A resolve submitted when CpuWriteEpoch() was submission_cpu_epoch: pages the CPU wrote after that keep
+  // the CPU's data (they stay invalid and are uploaded again), as on the console, where the resolve would
+  // have finished long before (gpu_resolve_yields_to_newer_cpu_writes).
+  void RangeWrittenByGpu(uint32_t start, uint32_t length, uint64_t submission_cpu_epoch);
 
  protected:
   SharedMemory(memory::Memory& memory);
@@ -178,6 +190,15 @@ class SharedMemory {
   std::vector<uint64_t> system_page_flags_valid_;
   // Subset of valid pages containing data written by the GPU.
   std::vector<uint64_t> system_page_flags_valid_and_gpu_written_;
+  // CpuWriteEpoch() of the last CPU write to each page (0: none seen).
+  std::vector<uint64_t> page_cpu_write_epoch_;
+  // debug_log_gpu_written_ranges only: per page, the last GPU write (start, length, ms) and the last CPU
+  // invalidation (ms). Read by the debug_page_flags command.
+  std::vector<uint32_t> debug_last_gpu_write_start_, debug_last_gpu_write_length_, debug_last_gpu_write_ms_,
+      debug_last_cpu_write_ms_;
+ public:
+  void DebugLogPageFlags(uint32_t start, uint32_t length);
+ protected:
   uint32_t num_system_page_flags_ = 0;
 
   static std::pair<uint32_t, uint32_t> MemoryInvalidationCallbackThunk(
