@@ -9,6 +9,7 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
+#include <rex/cvar.h>
 #include <rex/kernel/xam/module.h>
 #include <rex/kernel/xam/private.h>
 #include <rex/logging.h>
@@ -27,6 +28,8 @@
 
 #include <fmt/format.h>
 #include <fmt/xchar.h>
+
+REXCVAR_DECLARE(uint32_t, user_language);
 
 namespace rex {
 namespace kernel {
@@ -183,19 +186,16 @@ u32 XGetGameRegion_entry() {
 }
 
 u32 XGetLanguage_entry() {
-  auto desired_language = XLanguage::kEnglish;
-
-  // Switch the language based on game region.
-  // TODO(benvanik): pull from xex header.
-  uint32_t game_region = XEX_REGION_NTSCU;
-  if (game_region & XEX_REGION_NTSCU) {
-    desired_language = XLanguage::kEnglish;
-  } else if (game_region & XEX_REGION_NTSCJ) {
-    desired_language = XLanguage::kJapanese;
+  // As the console's XGetLanguage (xapilib): the language set in the dashboard (XCONFIG user
+  // language), here the user_language setting. Ids outside 1..12 fall back to English. Games
+  // with several languages on one disc (Top Spin 3: en/fr/de/es/it) pick their text and speech
+  // from this; it used to return English always.
+  uint32_t language = REXCVAR_GET(user_language);
+  if (language < uint32_t(XLanguage::kEnglish) || language > 12) {
+    language = uint32_t(XLanguage::kEnglish);
   }
-  // Add more overrides?
-
-  return uint32_t(desired_language);
+  REXKRNL_IMPORT_RESULT("XGetLanguage", "{}", language);
+  return language;
 }
 
 u32 XamGetCurrentTitleId_entry() {
