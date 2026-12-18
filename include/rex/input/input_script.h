@@ -26,6 +26,11 @@
  *   pressuntil B period X Y R G B tol ms
  *                         like waitpixel, pressing buttons B every period ms while waiting (e.g. START
  *                         until the main menu shows: can't miss the title or overshoot the menu)
+ *   latency B X Y tol ms  input latency through the game: reads pixel X,Y of the output frame, then
+ *                         presses B (120 ms) and logs the time from the first input poll that saw B
+ *                         to the first poll whose output frame differs there by more than tol (or
+ *                         ms pass); holds the script like waitpixel. The pixel is read on every
+ *                         poll while it runs, so the result is in steps of the game's poll period
  *   snap name             saves the game's output frame as <input_script_snap_dir>/<name>.bmp
  *                         (from the presenter, so other windows can't cover it)
  *   set name value        changes a setting at that time (rex::cvar::SetFlagByName), e.g. to turn
@@ -68,7 +73,7 @@ class InputScript {
   void SetPixelProbe(PixelProbe probe) { pixel_probe_ = std::move(probe); }
 
  private:
-  enum class Kind { kButtons, kStick, kTrigger, kLog, kSet, kSnap, kWait, kQuit };
+  enum class Kind { kButtons, kStick, kTrigger, kLog, kSet, kSnap, kWait, kLatency, kQuit };
   struct Event {
     int64_t start_ms = 0;
     int64_t end_ms = 0;
@@ -84,6 +89,9 @@ class InputScript {
     int tolerance = 0;
     int64_t timeout_ms = 0;
     int64_t period_ms = 0;
+    // latency: baseline pixel read (in rgb), time of the first poll that saw the press
+    bool base_set = false;
+    int64_t press_ms = -1;
     int line = 0;
     bool started = false;
   };
@@ -102,6 +110,7 @@ class InputScript {
   int64_t wait_begin_ms_ = 0;
   int64_t last_probe_ms_ = 0;
   bool probe_matched_ = false;
+  int64_t probe_matched_ms_ = 0;
   int64_t epoch_ms_ = 0;
   std::mutex mutex_;
   struct UserState {

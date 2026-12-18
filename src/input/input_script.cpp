@@ -197,6 +197,15 @@ std::unique_ptr<InputScript> InputScript::Load(const std::filesystem::path& path
       ev.rgb[1] = uint8_t(std::clamp(g, 0, 255));
       ev.rgb[2] = uint8_t(std::clamp(b, 0, 255));
       ev.end_ms = time;
+    } else if (cmd == "LATENCY") {
+      ev.kind = Kind::kLatency;
+      std::string spec;
+      if (!(ss >> spec) || !ParseButtons(spec, ev.buttons) ||
+          !(ss >> ev.x >> ev.y >> ev.tolerance >> ev.timeout_ms) || ev.timeout_ms <= 0) {
+        bad("latency needs buttons X Y tolerance timeout_ms");
+        continue;
+      }
+      ev.end_ms = time;
     } else if (cmd == "QUIT") {
       ev.kind = Kind::kQuit;
       ev.end_ms = time;
@@ -237,11 +246,23 @@ uint32_t InputScript::Apply(uint32_t user_index, X_INPUT_GAMEPAD& pad) {
     uint8_t rgb[3] = {};
     const Event& ev = events_[probe_event];
     const bool got = pixel_probe_ && pixel_probe_(ev.x, ev.y, rgb);
-    const bool matched = got && std::abs(int(rgb[0]) - ev.rgb[0]) <= ev.tolerance &&
-                         std::abs(int(rgb[1]) - ev.rgb[1]) <= ev.tolerance &&
-                         std::abs(int(rgb[2]) - ev.rgb[2]) <= ev.tolerance;
+    const bool close_to = got && std::abs(int(rgb[0]) - ev.rgb[0]) <= ev.tolerance &&
+                      std::abs(int(rgb[1]) - ev.rgb[1]) <= ev.tolerance &&
+                      std::abs(int(rgb[2]) - ev.rgb[2]) <= ev.tolerance;
     std::lock_guard<std::mutex> lock(mutex_);
-    if (active_wait_ == probe_event) {
+    if (active_wait_ == probe_event && events_[probe_event].kind == Kind::kLatency) {
+      Event& lev = events_[probe_event];
+      if (got && !lev.base_set) {
+        std::copy(rgb, rgb + 3, lev.rgb);
+        lev.base_set = true;
+        REXSYS_INFO("input_script: line {}: latency baseline {},{},{}", lev.line, rgb[0], rgb[1],
+                    rgb[2]);
+      } else if (got && lev.press_ms >= 0 && !close_to && !probe_matched_) {
+        probe_matched_ = true;
+        probe_matched_ms_ = NowMs();
+      }
+    } else if (active_wait_ == probe_event) {
+      const bool matched = close_to;
       probe_matched_ = matched;
       if (!pixel_probe_) {
         REXSYS_WARN("input_script: line {}: no pixel probe installed, the wait will time out",
@@ -277,8 +298,32 @@ uint32_t InputScript::ApplyLocked(uint32_t user_index, X_INPUT_GAMEPAD& pad,
 
   // An active wait freezes script time at its start until the pixel matches or it times out.
   auto run_wait = [&](int index) {
-    const Event& w = events_[index];
+    Event& w = events_[index];
     const int64_t waited = real - wait_begin_ms_;
+    if (w.kind == Kind::kLatency) {
+      if (probe_matched_ || waited >= w.timeout_ms) {
+        if (probe_matched_) {
+          REXSYS_INFO("input_script: t={} ms (line {}): latency {} ms (press seen by the game -> "
+                      "changed output frame)",
+                      real, w.line, probe_matched_ms_ - w.press_ms);
+        } else {
+          REXSYS_INFO("input_script: t={} ms (line {}): latency TIMED OUT after {} ms", real,
+                      w.line, waited);
+        }
+        active_wait_ = -1;
+        probe_matched_ = false;
+        return false;
+      }
+      offset_ms_ = real - w.start_ms;
+      now = w.start_ms;
+      limit = size_t(index);
+      if (w.base_set && w.user == user_index) {
+        if (w.press_ms < 0) w.press_ms = real;
+        if (real - w.press_ms < 120) buttons |= w.buttons;
+      }
+      probe_event = index;
+      return true;
+    }
     if (probe_matched_ || waited >= w.timeout_ms) {
       REXSYS_INFO("input_script: t={} ms (line {}): wait {} after {} ms", real, w.line,
                   probe_matched_ ? "matched" : "TIMED OUT", waited);
@@ -305,6 +350,20 @@ uint32_t InputScript::ApplyLocked(uint32_t user_index, X_INPUT_GAMEPAD& pad,
   for (size_t i = 0; i < limit; ++i) {
     auto& ev = events_[i];
     if (ev.start_ms > now) continue;
+    if (ev.kind == Kind::kLatency) {
+      if (!ev.started) {
+        ev.started = true;
+        active_wait_ = int(i);
+        wait_begin_ms_ = real;
+        probe_matched_ = false;
+        REXSYS_INFO("input_script: t={} ms (line {}): latency probe at {},{} (tol {})", real,
+                    ev.line, ev.x, ev.y, ev.tolerance);
+        if (run_wait(int(i))) {
+          break;
+        }
+      }
+      continue;
+    }
     if (ev.kind == Kind::kWait) {
       if (!ev.started) {
         ev.started = true;
