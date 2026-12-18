@@ -12,8 +12,11 @@
 // Disable warnings about unused parameters for kernel functions
 #pragma GCC diagnostic ignored "-Wunused-parameter"
 
+#include <chrono>
+
 #include <rex/filesystem/device.h>
 #include <rex/kernel/xboxkrnl/private.h>
+#include <rex/cvar.h>
 #include <rex/logging.h>
 #include <rex/memory.h>
 #include <rex/hook.h>
@@ -27,6 +30,7 @@
 #include <rex/system/xsymboliclink.h>
 #include <rex/system/xthread.h>
 #include <rex/system/xtypes.h>
+#include <rex/thread.h>
 #include <rex/thread/mutex.h>
 
 namespace rex::kernel::xboxkrnl {
@@ -184,6 +188,24 @@ u32 NtOpenFile_entry(mapped_u32 handle_out, u32 desired_access,
                             open_options);
 }
 
+// Test only: slow file reads down like the console's DVD drive (about 12 MB/s, ~100 ms seeks), to see
+// what a game shows during long loads (loading screens timed on load length). Off by default.
+REXCVAR_DEFINE_DOUBLE(debug_file_read_mb_per_s, 0.0, "Kernel",
+                      "Test: hold each NtReadFile to this many MB/s (0 = off). Not for play");
+REXCVAR_DEFINE_DOUBLE(debug_file_read_latency_ms, 0.0, "Kernel",
+                      "Test: extra milliseconds per NtReadFile call (0 = off). Not for play");
+
+static void SlowReadForTest(uint32_t bytes) {
+  double ms = REXCVAR_GET(debug_file_read_latency_ms);
+  const double rate = REXCVAR_GET(debug_file_read_mb_per_s);
+  if (rate > 0) {
+    ms += bytes / (rate * 1024.0 * 1024.0) * 1000.0;
+  }
+  if (ms > 0) {
+    rex::thread::Sleep(std::chrono::microseconds(int64_t(ms * 1000.0)));
+  }
+}
+
 u32 NtReadFile_entry(u32 file_handle, u32 event_handle, mapped_void apc_routine_ptr,
                      mapped_void apc_context, ppc_ptr_t<X_IO_STATUS_BLOCK> io_status_block,
                      mapped_void buffer, u32 buffer_length, mapped_u64 byte_offset_ptr) {
@@ -216,6 +238,7 @@ u32 NtReadFile_entry(u32 file_handle, u32 event_handle, mapped_void apc_routine_
       result = file->Read(buffer.guest_address(), buffer_length,
                           byte_offset_ptr ? static_cast<uint64_t>(*byte_offset_ptr) : -1,
                           &bytes_read, apc_context.guest_address());
+      SlowReadForTest(bytes_read);
       if (io_status_block) {
         io_status_block->status = result;
         io_status_block->information = bytes_read;
