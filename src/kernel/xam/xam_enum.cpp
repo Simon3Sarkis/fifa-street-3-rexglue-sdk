@@ -73,7 +73,10 @@ uint32_t xeXamEnumerate(uint32_t handle, uint32_t flags, mapped_void buffer_ptr,
 
 u32 XamEnumerate_entry(u32 handle, u32 flags, mapped_void buffer, u32 buffer_length,
                        mapped_u32 items_returned, ppc_ptr_t<XAM_OVERLAPPED> overlapped) {
-  uint32_t dummy;
+  // Zero, not left uninitialized: xeXamEnumerate returns early (bad handle) without writing it, and titles
+  // that test the result as an HRESULT (GRAW 2's title-server lookup: X_ERROR_INVALID_HANDLE >= 0) then walk
+  // that many items off the end of their buffer.
+  uint32_t dummy = 0;
   auto result =
       xeXamEnumerate(handle, flags, buffer, buffer_length,
                      !overlapped.guest_address() ? &dummy : nullptr, overlapped.guest_address());
