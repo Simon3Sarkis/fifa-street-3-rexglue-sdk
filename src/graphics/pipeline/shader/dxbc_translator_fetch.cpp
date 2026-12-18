@@ -69,6 +69,10 @@ void DxbcShaderTranslator::ProcessVertexFetchInstruction(
   //   might have been overwritten previously, but that shouldn't have effect on
   //   vfetch_mini).
 
+  // Byte address bits of fetch constant word 0: 29 bits of physical memory on the console
+  // (gpu_vfetch_physical_address), else everything above the type bits.
+  const uint32_t vfetch_address_mask =
+      REXCVAR_GET(gpu_vfetch_physical_address) ? 0x1FFFFFFCu : ~uint32_t(3);
   dxbc::Src address_src(dxbc::Src::R(system_temp_grad_v_vfetch_address_, dxbc::Src::kWWWW));
   if (!instr.is_mini_fetch) {
     dxbc::Dest address_dest(dxbc::Dest::R(system_temp_grad_v_vfetch_address_, 0b1000));
@@ -94,7 +98,7 @@ void DxbcShaderTranslator::ProcessVertexFetchInstruction(
       // Extract the byte address from the fetch constant to
       // system_temp_result_.w (which is not used yet).
       a_.OpAnd(dxbc::Dest::R(system_temp_result_, 0b1000), fetch_constant_src.SelectFromSwizzled(0),
-               dxbc::Src::LU(~uint32_t(3)));
+               dxbc::Src::LU(vfetch_address_mask));
       // Merge the index and the base address.
       a_.OpIMAd(address_dest, address_src,
                 dxbc::Src::LU(instr.attributes.stride * sizeof(uint32_t)),
@@ -102,7 +106,7 @@ void DxbcShaderTranslator::ProcessVertexFetchInstruction(
     } else {
       // Fetching from the same location - extract the byte address of the
       // beginning of the buffer.
-      a_.OpAnd(address_dest, fetch_constant_src.SelectFromSwizzled(0), dxbc::Src::LU(~uint32_t(3)));
+      a_.OpAnd(address_dest, fetch_constant_src.SelectFromSwizzled(0), dxbc::Src::LU(vfetch_address_mask));
     }
   }
 

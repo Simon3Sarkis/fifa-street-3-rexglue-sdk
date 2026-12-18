@@ -16,6 +16,7 @@
 #include <cstring>
 
 #include <rex/assert.h>
+#include <rex/graphics/flags.h>
 #include <rex/graphics/registers.h>
 #include <rex/graphics/xenos.h>
 #include <rex/memory.h>
@@ -63,6 +64,10 @@ class RegisterFile {
         &fetch,
         &values[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0 + (sizeof(fetch) / sizeof(uint32_t)) * index],
         sizeof(fetch));
+    // Physical address in dwords: 29 bits of bytes (see gpu_vfetch_physical_address).
+    if (REXCVAR_GET(gpu_vfetch_physical_address)) {
+      fetch.address &= 0x07FFFFFF;
+    }
     return fetch;
   }
 

@@ -69,10 +69,15 @@ void SpirvShaderTranslator::ProcessVertexFetchInstruction(
     // not a texture fetch) here instead of dropping draws with invalid vertex
     // fetch constants on the CPU when proper bound checks are added - vfetch
     // may be conditional, so fetch constants may also be used conditionally.
-    address = builder_->createUnaryOp(
-        spv::OpBitcast, type_int_,
+    spv::Id address_dwords =
         builder_->createBinOp(spv::OpShiftRightLogical, type_uint_, fetch_constant_word_0,
-                              builder_->makeUintConstant(2)));
+                              builder_->makeUintConstant(2));
+    if (REXCVAR_GET(gpu_vfetch_physical_address)) {
+      // 29-bit physical byte address, as the console's GPU decodes it.
+      address_dwords = builder_->createBinOp(spv::OpBitwiseAnd, type_uint_, address_dwords,
+                                             builder_->makeUintConstant(0x07FFFFFF));
+    }
+    address = builder_->createUnaryOp(spv::OpBitcast, type_int_, address_dwords);
     if (instr.attributes.stride) {
       // Convert the index to an integer by flooring or by rounding to the
       // nearest (as floor(index + 0.5) because rounding to the nearest even

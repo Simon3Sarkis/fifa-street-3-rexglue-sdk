@@ -15,6 +15,12 @@
 
 REXCVAR_DEFINE_BOOL(gpu_allow_invalid_fetch_constants, true, "GPU",
                     "Allow invalid fetch constants");
+// The Xbox 360 GPU decodes 29 address bits (512 MB of physical memory). Some games store the CPU
+// address of a physical allocation (0xA0000000+, 0xC0000000+) in a vertex fetch constant and draw
+// fine on the console; without the mask those draws are dropped ("Failed to request vertex buffer
+// at 0xC0100100", Top Spin 3: the court and the players drawn black).
+REXCVAR_DEFINE_BOOL(gpu_vfetch_physical_address, true, "GPU",
+                    "Vertex fetch addresses use only the low 29 bits, as on the console");
 REXCVAR_DEFINE_BOOL(native_2x_msaa, true, "GPU", "Enable native 2x MSAA");
 REXCVAR_DEFINE_BOOL(depth_float24_round, false, "GPU", "Round float24 depth values");
 REXCVAR_DEFINE_BOOL(depth_float24_convert_in_pixel_shader, false, "GPU",
