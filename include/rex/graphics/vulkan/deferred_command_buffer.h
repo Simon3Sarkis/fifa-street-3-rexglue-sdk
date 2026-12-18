@@ -359,6 +359,49 @@ class DeferredCommandBuffer {
                 sizeof(VkDescriptorBufferInfo) * buffer_count);
   }
 
+  // vulkan_offline_pipelines: render state set with extended dynamic state 1-3 (Vulkan 1.3 and
+  // VK_EXT_extended_dynamic_state3); only the groups in set_mask are set.
+  struct ExtendedDynamicState {
+    enum : uint32_t {
+      kRasterization = 1u << 0,  // Cull mode, front face, rasterizer discard, depth bias enable.
+      kTopology = 1u << 1,       // Primitive topology and restart.
+      kDepth = 1u << 2,          // Depth test, write, compare, bounds test.
+      kStencil = 1u << 3,        // Stencil test and operations.
+      kPolygonMode = 1u << 4,
+      kDepthClamp = 1u << 5,
+      kSamples = 1u << 6,        // Rasterization samples and sample mask.
+      kBlend = 1u << 7,          // Blend enable, equation and write mask per attachment.
+    };
+    static constexpr uint32_t kMaxAttachments = 4;
+    uint32_t set_mask;
+    uint32_t sample_mask_dynamic;
+    VkCullModeFlags cull_mode;
+    VkFrontFace front_face;
+    VkBool32 rasterizer_discard;
+    VkBool32 depth_bias_enable;
+    VkPrimitiveTopology topology;
+    VkBool32 primitive_restart;
+    VkBool32 depth_test;
+    VkBool32 depth_write;
+    VkCompareOp depth_compare;
+    VkBool32 stencil_test;
+    // [face][fail, pass, depth fail, compare].
+    uint32_t stencil_ops[2][4];
+    VkPolygonMode polygon_mode;
+    VkBool32 depth_clamp;
+    VkSampleCountFlagBits samples;
+    VkSampleMask sample_mask;
+    VkBool32 blend_enable[kMaxAttachments];
+    VkColorBlendEquationEXT blend_equation[kMaxAttachments];
+    VkColorComponentFlags write_mask[kMaxAttachments];
+  };
+
+  void CmdVkSetExtendedDynamicState(const ExtendedDynamicState& state) {
+    auto& args = *reinterpret_cast<ExtendedDynamicState*>(
+        WriteCommand(Command::kVkSetExtendedDynamicState, sizeof(ExtendedDynamicState)));
+    std::memcpy(&args, &state, sizeof(ExtendedDynamicState));
+  }
+
   void CmdVkSetBlendConstants(const float* blend_constants) {
     auto& args = *reinterpret_cast<ArgsVkSetBlendConstants*>(
         WriteCommand(Command::kVkSetBlendConstants, sizeof(ArgsVkSetBlendConstants)));
@@ -453,6 +496,7 @@ class DeferredCommandBuffer {
     kVkResetQueryPool,
     kVkSetBlendConstants,
     kVkSetDepthBias,
+    kVkSetExtendedDynamicState,
     kVkSetScissor,
     kVkSetStencilCompareMask,
     kVkSetStencilReference,

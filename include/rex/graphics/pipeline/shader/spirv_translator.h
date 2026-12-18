@@ -70,6 +70,9 @@ class SpirvShaderTranslator : public ShaderTranslator {
       Shader::HostVertexShaderType host_vertex_shader_type : Shader::kHostVertexShaderTypeBitCount;
       // For domain host vertex shader types only, xenos::TessellationMode.
       uint32_t tessellation_mode : 2;
+      // vulkan_offline_pipelines: the translation doesn't depend on the pixel shader (the
+      // interpolator mask is every interpolator the shader writes, 0...N-1). Stock: 0.
+      uint32_t offline : 1;
     } vertex;
     struct PixelShaderModification {
       // uint32_t 0.
@@ -88,6 +91,10 @@ class SpirvShaderTranslator : public ShaderTranslator {
       uint32_t param_gen_point : 1;
       // For host render targets - depth / stencil output mode.
       DepthStencilMode depth_stencil_mode : 3;
+      // vulkan_offline_pipelines: the translation doesn't depend on the vertex shader. The
+      // interpolator mask is every interpolator the shader may read (0...N-1), and inputs at or
+      // above SystemConstants::vs_interpolator_count read as 0 (as the stock mask intersection).
+      uint32_t offline : 1;
     } pixel;
     uint64_t value = 0;
 
@@ -307,6 +314,9 @@ class SpirvShaderTranslator : public ShaderTranslator {
     uint32_t vertex_index_max;
     float tessellation_factor_range_min;
     float tessellation_factor_range_max;
+
+    // vulkan_offline_pipelines: interpolators the vertex shader writes (0...N-1).
+    uint32_t vs_interpolator_count;
   };
 
   enum ConstantBuffer : uint32_t {
@@ -879,6 +889,7 @@ class SpirvShaderTranslator : public ShaderTranslator {
     kSystemConstantEdramRTKeepMask,
     kSystemConstantEdramRTClamp,
     kSystemConstantEdramBlendConstant,
+    kSystemConstantVsInterpolatorCount,
   };
   spv::Id uniform_system_constants_;
   spv::Id uniform_float_constants_;
