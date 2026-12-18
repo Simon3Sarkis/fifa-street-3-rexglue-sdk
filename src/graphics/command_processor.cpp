@@ -511,6 +511,7 @@ void CommandProcessor::UpdateWritePointer(uint32_t value) {
     }
     submissions_.emplace_back(value, CpuWriteEpoch());
   }
+  RewatchCpuReclaimedPages();
   write_ptr_index_ = value;
   write_ptr_index_event_->Set();
 }

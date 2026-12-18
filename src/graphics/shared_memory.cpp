@@ -45,6 +45,12 @@ std::atomic<uint64_t> current_submission_cpu_epoch{UINT64_MAX};
 }  // namespace
 
 static SharedMemory* debug_shared_memory_instance = nullptr;
+
+void RewatchCpuReclaimedPages() {
+  if (debug_shared_memory_instance && REXCVAR_GET(gpu_resolve_yields_to_newer_cpu_writes)) {
+    debug_shared_memory_instance->RewatchReclaimedPages();
+  }
+}
 static uint32_t DebugMs() {
   static const auto start = std::chrono::steady_clock::now();
   return uint32_t(std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -388,6 +394,15 @@ void SharedMemory::RangeWrittenByGpu(uint32_t start, uint32_t length, uint64_t s
       }
     }
   }
+  if (!debug_last_gpu_write_ms_.empty() && length >= 0x100000) {
+    uint64_t lo = UINT64_MAX, hi = 0;
+    for (uint32_t page = page_first; page <= page_last; ++page) {
+      lo = std::min(lo, page_cpu_write_epoch_[page]);
+      hi = std::max(hi, page_cpu_write_epoch_[page]);
+    }
+    REXGPU_INFO("[gpu write] {:08X}+{:X} at {} ms: submission epoch {}, now {}, page epochs {}..{}, kept {}",
+                start, length, DebugMs(), submission_cpu_epoch, CpuWriteEpoch(), lo, hi, kept);
+  }
   if (!kept) {
     FireWatches(page_first, page_last, true);
     MakeRangeValid(start, length, true);
@@ -414,6 +429,35 @@ void SharedMemory::RangeWrittenByGpu(uint32_t start, uint32_t length, uint64_t s
   }
   for (const auto& run : gpu_runs) {
     MakeRangeValid(run.first << page_size_log2_, (run.second - run.first + 1) << page_size_log2_, true);
+  }
+}
+
+void SharedMemory::RewatchReclaimedPages() {
+  std::vector<std::pair<uint32_t, uint32_t>> runs;
+  {
+    auto global_lock = global_critical_region_.Acquire();
+    if (reclaimed_page_runs_.empty()) {
+      return;
+    }
+    runs.swap(reclaimed_page_runs_);
+  }
+  if (!memory_invalidation_callback_handle_) {
+    return;
+  }
+  if (!debug_last_gpu_write_ms_.empty()) {
+    for (const auto& run : runs) {
+      if (run.second - run.first >= 64) {
+        REXGPU_INFO("[rewatch] {:08X}+{:X} at {} ms, epoch {}", run.first << page_size_log2_,
+                    (run.second - run.first + 1) << page_size_log2_, DebugMs(), CpuWriteEpoch());
+      }
+    }
+  }
+  // The pages stay out of date (uploaded again before the GPU reads them); only the CPU's next write there
+  // is reported again (and dated) through the invalidation callback.
+  for (const auto& run : runs) {
+    memory().EnablePhysicalMemoryAccessCallbacks(run.first << page_size_log2_,
+                                                 (run.second - run.first + 1) << page_size_log2_, true,
+                                                 false);
   }
 }
 
@@ -848,6 +892,20 @@ std::pair<uint32_t, uint32_t> SharedMemory::MemoryInvalidationCallback(
     }
     if (i == block_last && (page_last & 63) != 63) {
       invalidate_bits &= (uint64_t(1) << ((page_last & 63) + 1)) - 1;
+    }
+    if (REXCVAR_GET(gpu_resolve_yields_to_newer_cpu_writes)) {
+      // GPU-written pages the CPU takes back: watched again at the next hand-over of commands.
+      uint64_t reclaimed = system_page_flags_valid_and_gpu_written_[i] & invalidate_bits;
+      while (reclaimed) {
+        const uint32_t bit = rex::tzcnt(reclaimed);
+        const uint32_t page = (i << 6) + bit;
+        if (!reclaimed_page_runs_.empty() && reclaimed_page_runs_.back().second + 1 == page) {
+          reclaimed_page_runs_.back().second = page;
+        } else if (reclaimed_page_runs_.size() < 4096) {
+          reclaimed_page_runs_.emplace_back(page, page);
+        }
+        reclaimed &= reclaimed - 1;
+      }
     }
     system_page_flags_valid_[i] &= ~invalidate_bits;
     system_page_flags_valid_and_gpu_written_[i] &= ~invalidate_bits;
