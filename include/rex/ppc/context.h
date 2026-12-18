@@ -231,6 +231,20 @@ struct FPSCRRegister {
     }
   }
 
+  // Masked host defaults without touching this thread's control word. A context that never runs
+  // InitHost (host threads that execute guest callbacks: the audio worker, GPU interrupts) otherwise
+  // keeps fpu_csr / vmx_csr = 0, and the first (enable|disable)FlushModeUnconditional loads 0 into
+  // MXCSR: every FP exception unmasked, and the guest's next inexact float op kills the process with
+  // STATUS_FLOAT_INEXACT_RESULT (GRAW's audio mixer, 2026-12-17).
+  inline void InitHostValues() noexcept {
+    uint32_t v = uint32_t(FlushMask) | uint32_t(Platform::GuestToHost[kRoundNearest]);
+    Platform::InitHostExceptions(v);
+    fpu_csr = v;
+    vmx_csr = v;
+    csr = v;
+    vmx_mode = false;
+  }
+
   inline void InitHost() noexcept {
     fpu_csr = getcsr();
     Platform::InitHostExceptions(fpu_csr);
