@@ -51,6 +51,12 @@ REXCVAR_DEFINE_BOOL(game_has_1080p_mode, true, "UI",
                     "the resolution list then offers only 1280 x 720 times the render scale.")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
+REXCVAR_DEFINE_BOOL(game_frame_rate_choice, true, "UI",
+                    "The game keeps its normal speed at any guest refresh rate, so the Frame rate "
+                    "row is offered. Off for games whose speed follows the refresh rate (Knights "
+                    "Contract): the row is hidden and the rate stays at video_mode_refresh_rate.")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
 REXCVAR_DEFINE_INT32(options_menu_tab, 0, "UI",
                      "Options menu tab shown when it opens: 0 Display, 1 Graphics, 2 Controls, "
                      "3 Updates (follows the last tab used)")
@@ -1479,7 +1485,7 @@ std::vector<SettingsModel::Row> SettingsModel::Rows() const {
         "sizes are for weak GPUs.",
         true, std::move(sizes), selected);
   }
-  {
+  if (REXCVAR_GET(game_frame_rate_choice)) {
     frame_rate_rows_ = FrameRates();
     std::vector<std::string> rates;
     for (int rate : frame_rate_rows_) {
@@ -2160,9 +2166,11 @@ void LauncherDialog::OnDraw(ImGuiIO& io) {
       frame_rates.push_back({std::move(label), std::move(tip)});
     }
     int rate_index = FrameRateIndex();
-    row_label("Frame rate", Applies::kRestart);
-    if (DrawCombo("##framerate", rate_index, frame_rates, true, field_w)) {
-      frame_rate_ = rates[rate_index];
+    if (REXCVAR_GET(game_frame_rate_choice)) {
+      row_label("Frame rate", Applies::kRestart);
+      if (DrawCombo("##framerate", rate_index, frame_rates, true, field_w)) {
+        frame_rate_ = rates[rate_index];
+      }
     }
     if (has_smooth_pacing_) {
       row_label("Frame pacing", Applies::kNow);
