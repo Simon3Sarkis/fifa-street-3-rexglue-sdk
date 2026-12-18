@@ -920,6 +920,13 @@ void VulkanCommandProcessor::InvalidateVertexBufferResidencyRange(uint32_t first
   }
 }
 
+void VulkanCommandProcessor::PrepareGuestShader(xenos::ShaderType type, const uint32_t* ucode,
+                                                uint32_t dword_count) {
+  if (pipeline_cache_) {
+    pipeline_cache_->PrepareGuestShader(type, ucode, dword_count);
+  }
+}
+
 void VulkanCommandProcessor::InitializeShaderStorage(const std::filesystem::path& cache_root,
                                                      uint32_t title_id, bool blocking) {
   CommandProcessor::InitializeShaderStorage(cache_root, title_id, blocking);
