@@ -1204,6 +1204,7 @@ bool VulkanRenderTargetCache::Resolve(const memory::Memory& memory,
                                       bool debug_log_team_profile_background_trace) {
   written_address_out = 0;
   written_length_out = 0;
+  last_resolve_force_readback_ = false;
 
   bool draw_resolution_scaled = IsDrawResolutionScaled();
 
@@ -1213,6 +1214,7 @@ bool VulkanRenderTargetCache::Resolve(const memory::Memory& memory,
                                  IsFixedRGBA16TruncatedToMinus1To1(), resolve_info)) {
     return false;
   }
+  last_resolve_force_readback_ = resolve_info.force_readback;
 
   // Nothing to copy/clear.
   if (!resolve_info.coordinate_info.width_div_8 || !resolve_info.height_div_8) {

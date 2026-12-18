@@ -79,6 +79,11 @@ class IGraphicsSystem {
     (void)blocking;
   }
 
+  // Rebuilds the guest GPU's host state (caches, render targets, pipelines) after the frame in
+  // progress, so settings read only when it is set up (draw_resolution_scale_x / _y) apply without
+  // a restart. Any thread. False when the backend can't (then they apply at the next start).
+  virtual bool RequestContextReset() { return false; }
+
   // One-shot convenience for callers that don't care about the split.
   X_STATUS Setup(runtime::FunctionDispatcher* function_dispatcher, KernelState* kernel_state,
                  ui::WindowedAppContext* app_context, bool with_presentation) {

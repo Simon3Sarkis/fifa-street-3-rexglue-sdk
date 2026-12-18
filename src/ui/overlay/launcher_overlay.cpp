@@ -515,28 +515,6 @@ void SettingsModel::LoadFromSettings() {
   scale_index_ =
       std::clamp(Setting<int32_t>("draw_resolution_scale_x"), 1, kMaxRenderScale) - 1;
 
-  const std::string effect = Setting<std::string>("present_effect");
-  upscale_index_ = 0;
-  for (size_t i = 0; i < std::size(kUpscalers); ++i) {
-    if (effect == kUpscalers[i].cvar) {
-      upscale_index_ = int(i);
-    }
-  }
-  // The level nearest to the active filter's setting.
-  const bool cas = std::string_view(kUpscalers[upscale_index_].cvar) == "cas";
-  const double sharp = cas ? Setting<double>("present_cas_additional_sharpness")
-                           : Setting<double>("present_fsr_sharpness_reduction");
-  sharpness_index_ = cas ? kCasDefaultSharpness : kFsrDefaultSharpness;
-  double best = 1e9;
-  for (size_t i = 0; i < std::size(kSharpness); ++i) {
-    const double d =
-        std::abs((cas ? kSharpness[i].cas_additional : kSharpness[i].fsr_reduction) - sharp);
-    if (d < best - 1e-6) {
-      best = d;
-      sharpness_index_ = int(i);
-    }
-  }
-
   const int aniso = Setting<int32_t>("anisotropic_override");
   aniso_index_ = 0;
   for (size_t i = 0; i < std::size(kAniso); ++i) {
@@ -545,13 +523,10 @@ void SettingsModel::LoadFromSettings() {
     }
   }
 
-  const std::string fxaa = Setting<std::string>("swap_post_effect");
+  // No upscaling filter, sharpening or FXAA is offered: the plain picture, always (ApplyLive sets
+  // it, so values saved by older builds don't stay in effect).
+  upscale_index_ = 0;
   fxaa_index_ = 0;
-  for (size_t i = 0; i < std::size(kFxaa); ++i) {
-    if (fxaa == kFxaa[i]) {
-      fxaa_index_ = int(i);
-    }
-  }
 
   fps_index_ = !Setting<bool>("show_fps_counter")
                    ? 0
@@ -622,6 +597,19 @@ T SettingsModel::Setting(std::string_view name) const {
 }
 
 void SettingsModel::RestoreDefaults() {
+  LoadDefaults();
+  ApplyLive();
+  ApplyDisplay();
+  REXLOG_INFO("Options: settings restored to their defaults");
+}
+
+std::vector<SettingsModel::Row> SettingsModel::DefaultRows() const {
+  SettingsModel copy(*this);
+  copy.LoadDefaults();
+  return copy.Rows();
+}
+
+void SettingsModel::LoadDefaults() {
   // The shipped file's values (any table), else the built-in default.
   toml::table shipped;
   try {
@@ -669,9 +657,6 @@ void SettingsModel::RestoreDefaults() {
   defaults_["monitor"] = std::to_string(display_index_ + 1);  // stays
   LoadFromSettings();
   defaults_.clear();
-  ApplyLive();
-  ApplyDisplay();
-  REXLOG_INFO("Options: settings restored to their defaults");
 }
 
 void SettingsModel::ApplyLive() {
@@ -1008,6 +993,37 @@ void SettingsModel::SaveForNextStart() {
   std::filesystem::rename(temp, config_.settings_path, ec);
   if (ec) {
     REXLOG_ERROR("Options: cannot replace {}: {}", config_.settings_path.string(), ec.message());
+  }
+  // A new render scale at the resolution preset the game runs at: the GPU's host state is rebuilt
+  // with it after the current frame (the game's own resolution still needs a restart).
+  const auto& running_preset = kResolutions[resolution_index_];
+  if (config_.reset_gpu_context &&
+      rex::cvar::Query<std::string>("resolution") == running_preset.resolution &&
+      (!has_render_height_ ||
+       rex::cvar::Query<int32_t>("render_height") == running_preset.render_height) &&
+      (rex::cvar::Query<int32_t>("draw_resolution_scale_x") != scale ||
+       rex::cvar::Query<int32_t>("draw_resolution_scale_y") != scale)) {
+    const std::string old_x = rex::cvar::GetFlagByName("draw_resolution_scale_x");
+    const std::string old_y = rex::cvar::GetFlagByName("draw_resolution_scale_y");
+    rex::cvar::SetFlagByName("draw_resolution_scale_x", std::to_string(scale));
+    rex::cvar::SetFlagByName("draw_resolution_scale_y", std::to_string(scale));
+    if (config_.reset_gpu_context()) {
+      REXLOG_INFO("Options: render scale {} applied now", scale);
+    } else {
+      rex::cvar::SetFlagByName("draw_resolution_scale_x", old_x);
+      rex::cvar::SetFlagByName("draw_resolution_scale_y", old_y);
+    }
+  }
+  // These two also apply now: new pipelines read async_shader_compilation as they are made, and
+  // the present mode is picked when the presenter reconnects to the window (a new swapchain).
+  rex::cvar::SetFlagByName("async_shader_compilation", async_shaders_index_ == 1 ? "true" : "false");
+  if (rex::cvar::Query<bool>("vulkan_allow_present_mode_immediate") == vsync) {
+    rex::cvar::SetFlagByName("vulkan_allow_present_mode_immediate", vsync ? "false" : "true");
+    rex::cvar::SetFlagByName("vulkan_allow_present_mode_mailbox", vsync ? "false" : "true");
+    if (window_) {
+      Window* window = window_;
+      window->app_context().CallInUIThreadDeferred([window]() { window->ReconnectPresenter(); });
+    }
   }
 }
 
@@ -1423,7 +1439,7 @@ std::vector<SettingsModel::Row> SettingsModel::Rows() const {
         "Exclusive fullscreen only; windowed and borderless use the desktop's rate.", false,
         std::move(rates), refresh_index_);
   }
-  add("Display", "vsync", "Vsync", "On: no tearing, slightly more latency.", true, {"Off", "On"},
+  add("Display", "vsync", "Vsync", "On: no tearing, slightly more latency.", false, {"Off", "On"},
       vsync_index_);
   if (has_aspect_) {
     std::vector<std::string> aspects;
@@ -1482,17 +1498,10 @@ std::vector<SettingsModel::Row> SettingsModel::Rows() const {
   add("Performance", "new_shaders", "New shaders",
       "At once: built when first seen, a short hitch if it takes long. Background: no hitch, but "
       "the object can appear a moment late.",
-      true, {"At once", "In background"}, async_shaders_index_);
-  add("Graphics", "anti_aliasing", "Anti-aliasing", "Smooths jagged edges; a little softer.",
-      false, {"Off", "FXAA", "FXAA extreme"}, fxaa_index_);
+      false, {"At once", "In background"}, async_shaders_index_);
   add("Graphics", "texture_filtering", "Texture filtering",
       "Anisotropic filtering: sharper ground and walls at shallow angles.", false,
       {"Game default", "2x", "4x", "8x", "16x"}, aniso_index_);
-  add("Graphics", "upscaling", "Upscaling",
-      "How the picture is fitted to the screen: a plain stretch, AMD FSR 1 or AMD CAS.", false,
-      {"Bilinear", "AMD FSR 1", "AMD CAS"}, upscale_index_);
-  add("Graphics", "sharpening", "Sharpening", "With AMD FSR 1 or AMD CAS: 1 softest, 5 sharpest.",
-      false, {"1", "2", "3", "4", "5"}, sharpness_index_);
 
   // Audio.
   if (has_audio_volume_) {
@@ -1598,17 +1607,8 @@ bool SettingsModel::Choose(std::string_view key, int index) {
     ApplyLive();
   } else if (key == "new_shaders") {
     pick(async_shaders_index_, 2);
-  } else if (key == "anti_aliasing") {
-    pick(fxaa_index_, int(std::size(kFxaa)));
-    ApplyLive();
   } else if (key == "texture_filtering") {
     pick(aniso_index_, int(std::size(kAniso)));
-    ApplyLive();
-  } else if (key == "upscaling") {
-    pick(upscale_index_, int(std::size(kUpscalers)));
-    ApplyLive();
-  } else if (key == "sharpening") {
-    pick(sharpness_index_, int(std::size(kSharpness)));
     ApplyLive();
   } else if (key == "volume") {
     pick(volume_index_, 11);
@@ -2053,7 +2053,7 @@ void LauncherDialog::OnDraw(ImGuiIO& io) {
       ApplyDisplay();
     }
 
-    row_label("Vsync", Applies::kRestart);
+    row_label("Vsync", Applies::kNow);
     DrawCombo("##vsync", vsync_index_,
               {{"Off", "Lowest latency; the picture may tear."},
                {"On", "No tearing; slightly more latency."}},
@@ -2104,40 +2104,6 @@ void LauncherDialog::OnDraw(ImGuiIO& io) {
       scale_index_ = options[pick].scale - 1;
     }
 
-    std::vector<Choice> upscalers;
-    for (const auto& u : kUpscalers) {
-      upscalers.push_back({u.label, u.tooltip});
-    }
-    row_label("Upscaling filter", Applies::kNow);
-    if (DrawCombo("##upscale", upscale_index_, upscalers, true, field_w)) {
-      // Each filter starts at its own default sharpness.
-      sharpness_index_ = std::string_view(kUpscalers[upscale_index_].cvar) == "cas"
-                             ? kCasDefaultSharpness
-                             : kFsrDefaultSharpness;
-      ApplyLive();
-    }
-
-    const std::string_view effect = kUpscalers[upscale_index_].cvar;
-    const int default_sharpness = effect == "cas" ? kCasDefaultSharpness : kFsrDefaultSharpness;
-    std::vector<Choice> sharpness;
-    for (int i = 0; i < int(std::size(kSharpness)); ++i) {
-      std::string label = kSharpness[i].label;
-      if (i == default_sharpness) {
-        label += effect == "cas" ? "  - CAS default" : "  - FSR default";
-      }
-      sharpness.push_back({std::move(label), ""});
-    }
-    if (effect == "bilinear") {
-      sharpness = {{"Only with FSR 1 or CAS", ""}};
-    }
-    row_label("Sharpening", Applies::kNow);
-    int sharpness_shown = effect == "bilinear" ? 0 : sharpness_index_;
-    if (DrawCombo("##sharpness", sharpness_shown, sharpness, effect != "bilinear", field_w) &&
-        effect != "bilinear") {
-      sharpness_index_ = sharpness_shown;
-      ApplyLive();
-    }
-
     std::vector<Choice> aniso;
     for (const auto& a : kAniso) {
       aniso.push_back({a.label, a.value < 0 ? "Each texture filtered as the game asks."
@@ -2145,15 +2111,6 @@ void LauncherDialog::OnDraw(ImGuiIO& io) {
     }
     row_label("Texture filtering", Applies::kNow);
     if (DrawCombo("##aniso", aniso_index_, aniso, true, field_w)) {
-      ApplyLive();
-    }
-
-    row_label("Anti-aliasing", Applies::kNow);
-    if (DrawCombo("##fxaa", fxaa_index_,
-                  {{"Off (original)", "The game's own picture."},
-                   {"FXAA", "Smooths jagged edges, slightly softer picture."},
-                   {"FXAA (extreme)", "Stronger smoothing, softer still."}},
-                  true, field_w)) {
       ApplyLive();
     }
 
@@ -2221,7 +2178,7 @@ void LauncherDialog::OnDraw(ImGuiIO& io) {
                   true, field_w)) {
       ApplyLive();
     }
-    row_label("New shaders", Applies::kRestart);
+    row_label("New shaders", Applies::kNow);
     DrawCombo("##newshaders", async_shaders_index_,
               {{"Build at once", "A shader the game hasn't used before is built before its frame is "
                                  "shown: nothing is ever missing, but a slow driver can hitch."},

@@ -10,6 +10,7 @@
  */
 
 #include <algorithm>
+#include <atomic>
 #include <cinttypes>
 #include <cmath>
 #include <cstring>
@@ -49,6 +50,7 @@
 #include <rex/system/kernel_state.h>
 #include <rex/system/user_module.h>
 #include <rex/thread.h>
+#include <rex/ui/renderdoc_api.h>
 
 REXCVAR_DEFINE_BOOL(vsync, false, "GPU", "Enable vertical sync");
 
@@ -152,6 +154,11 @@ REXCVAR_DEFINE_INT32(readback_resolve_force_length, 0, "GPU",
                      "so pick a length no framebuffer-sized resolve shares. 0 disables "
                      "(default).")
     .range(0, 16 * 1024 * 1024)
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
+REXCVAR_DEFINE_BOOL(renderdoc_capture_guest_frame, false, "GPU",
+                    "Testing: when started under RenderDoc, capture the next whole guest frame (swap to "
+                    "swap); turns itself off")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
 REXCVAR_DEFINE_BOOL(readback_memexport, false, "GPU",
@@ -1216,6 +1223,30 @@ bool CommandProcessor::ExecutePacketType3_XE_SWAP(memory::RingBuffer* reader, ui
     IssueSwap(frontbuffer_ptr, frontbuffer_width, frontbuffer_height);
   }
 
+  {
+    // Testing: capture one whole guest frame (swap to swap) in RenderDoc. A host-side capture
+    // (F12, TriggerCapture) holds only the presenter's own submission, not the guest's work.
+    static std::unique_ptr<rex::ui::RenderDocAPI> renderdoc;
+    static bool capturing = false;
+    if (capturing) {
+      renderdoc->api_1_0_0()->EndFrameCapture(nullptr, nullptr);
+      capturing = false;
+      REXGPU_INFO("renderdoc_capture_guest_frame: captured guest frame {}", counter_);
+    }
+    if (REXCVAR_GET(renderdoc_capture_guest_frame)) {
+      rex::cvar::SetFlagByName("renderdoc_capture_guest_frame", "false");
+      if (!renderdoc) {
+        renderdoc = rex::ui::RenderDocAPI::CreateIfConnected();
+      }
+      if (renderdoc) {
+        renderdoc->api_1_0_0()->StartFrameCapture(nullptr, nullptr);
+        capturing = true;
+      } else {
+        REXGPU_WARN("renderdoc_capture_guest_frame: RenderDoc is not attached");
+      }
+    }
+  }
+
 #ifdef REXGLUE_ENABLE_PERF_COUNTERS
   CpuProfileOnFrameEnd();
 #endif
@@ -1776,12 +1807,19 @@ bool CommandProcessor::ExecutePacketType3Draw(memory::RingBuffer* reader, uint32
         auto vgt_output_path_cntl = register_file_->Get<reg::VGT_OUTPUT_PATH_CNTL>();
         auto vgt_hos_cntl = register_file_->Get<reg::VGT_HOS_CNTL>();
         auto rb_modecontrol = register_file_->Get<reg::RB_MODECONTROL>();
+        // Log the first 16 failures per EDRAM mode, then every 4096th (empty
+        // band resolves of predicated tiling fail by the ten thousand and are
+        // harmless).
+        static std::atomic<uint32_t> failed_counts[8];
+        uint32_t failed_count =
+            failed_counts[uint32_t(rb_modecontrol.edram_mode) & 7].fetch_add(1) + 1;
+        if (failed_count <= 16 || !(failed_count & 4095))
         REXGPU_ERROR(
-            "{}({}, {}, {}): Failed in backend "
+            "{}({}, {}, {}): Failed in backend (#{} in this EDRAM mode) "
             "(major_mode={}, explicit_major={}, path_select={}, tess_mode={}, edram_mode={})",
             opcode_name, static_cast<uint32_t>(vgt_draw_initiator.num_indices),
             uint32_t(vgt_draw_initiator.prim_type), uint32_t(vgt_draw_initiator.source_select),
-            uint32_t(vgt_draw_initiator.major_mode), uint32_t(major_mode_explicit),
+            failed_count, uint32_t(vgt_draw_initiator.major_mode), uint32_t(major_mode_explicit),
             uint32_t(vgt_output_path_cntl.path_select), uint32_t(vgt_hos_cntl.tess_mode),
             uint32_t(rb_modecontrol.edram_mode));
       }

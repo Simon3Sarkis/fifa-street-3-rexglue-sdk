@@ -335,6 +335,9 @@ class PhysicalHeap : public BaseHeap {
                         bool unwatch_exact_range, bool unprotect = true);
 
   uint32_t GetPhysicalAddress(uint32_t address) const;
+  // Invalidates GPU copies of a newly committed range (physical_invalidate_unwatched). Call
+  // without heap_mutex_ held.
+  void InvalidateCommittedRange(uint32_t address, uint32_t size, uint32_t allocation_type);
 
  protected:
   bool IsHostPageWriteWatched(uint32_t host_page_number) const override;

@@ -110,6 +110,8 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
                uint32_t& written_length_out,
                bool debug_log_team_profile_background_trace = false);
   void DebugLogLastUpdateRenderTargetsForTeamProfileBackgroundDraw(uint64_t frame) const;
+  // Whether the last Resolve copied to a destination size listed in readback_resolve_force_size.
+  bool last_resolve_force_readback() const { return last_resolve_force_readback_; }
 
   bool Update(bool is_rasterization_done, reg::RB_DEPTHCONTROL normalized_depth_control,
               uint32_t normalized_color_mask, const Shader& vertex_shader) override;
@@ -329,6 +331,7 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
 
     VkImageView view_depth_color() const { return view_depth_color_; }
     VkImageView view_depth_stencil() const { return view_depth_stencil_; }
+    VkImageView view_stencil() const { return view_stencil_; }
     VkImageView view_color_transfer_separate() const { return view_color_transfer_separate_; }
     VkImageView view_color_transfer() const {
       return view_color_transfer_separate_ != VK_NULL_HANDLE ? view_color_transfer_separate_
@@ -958,6 +961,7 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
   VkPipelineLayout resolve_fsi_clear_pipeline_layout_ = VK_NULL_HANDLE;
   VkPipeline resolve_fsi_clear_32bpp_pipeline_ = VK_NULL_HANDLE;
   VkPipeline resolve_fsi_clear_64bpp_pipeline_ = VK_NULL_HANDLE;
+  bool last_resolve_force_readback_ = false;
 };
 
 }  // namespace rex::graphics::vulkan

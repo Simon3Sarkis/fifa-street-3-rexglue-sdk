@@ -15,6 +15,7 @@
 #include <cstring>
 
 #include <rex/assert.h>
+#include <rex/cvar.h>
 #include <rex/kernel/xboxkrnl/private.h>
 #include <rex/logging.h>
 #include <rex/math.h>
@@ -22,6 +23,9 @@
 #include <rex/types.h>
 #include <rex/system/kernel_state.h>
 #include <rex/system/xtypes.h>
+
+REXCVAR_DEFINE_BOOL(debug_log_physical_alloc, false, "Kernel/Debug",
+                    "Log MmAllocatePhysicalMemoryEx, MmFreePhysicalMemory and MmSetAddressProtect calls");
 
 namespace rex::kernel::xboxkrnl {
 using namespace rex::system;
@@ -405,6 +409,11 @@ u32 MmAllocatePhysicalMemoryEx_entry(u32 flags, u32 region_size, u32 protect_bit
     return 0;
   }
   REXKRNL_IMPORT_RESULT("MmAllocatePhysicalMemoryEx", "addr={:#x}", base_address);
+  if (REXCVAR_GET(debug_log_physical_alloc)) {
+    REXKRNL_INFO("physical alloc: size {:#x} protect {:#x} align {:#x} range {:#x}-{:#x} -> {:08X}",
+                 uint32_t(region_size), uint32_t(protect_bits), uint32_t(alignment),
+                 uint32_t(min_addr_range), uint32_t(max_addr_range), base_address);
+  }
 
   return base_address;
 }
@@ -418,6 +427,9 @@ void MmFreePhysicalMemory_entry(u32 type, u32 base_address) {
                        (uint32_t)base_address);
 
   assert_true((base_address & 0x1F) == 0);
+  if (REXCVAR_GET(debug_log_physical_alloc)) {
+    REXKRNL_INFO("physical free: {:08X}", uint32_t(base_address));
+  }
 
   auto heap = REX_KERNEL_MEMORY()->LookupHeap(base_address);
   heap->Release(base_address);
@@ -443,6 +455,10 @@ void MmSetAddressProtect_entry(mapped_void base_address, u32 region_size, u32 pr
     return;
   }
 
+  if (REXCVAR_GET(debug_log_physical_alloc)) {
+    REXKRNL_INFO("set protect: {:08X} size {:#x} protect {:#x}", base_address.guest_address(),
+                 uint32_t(region_size), uint32_t(protect_bits));
+  }
   uint32_t protect = FromXdkProtectFlags(protect_bits);
   auto heap = REX_KERNEL_MEMORY()->LookupHeap(base_address.guest_address());
   if (!heap) {

@@ -57,6 +57,11 @@ REXCVAR_DEFINE_INT32(
     .range(-1, 32)
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
+REXCVAR_DEFINE_BOOL(debug_vulkan_no_centroid, false, "GPU/Debug",
+                    "Debug: interpolate every pixel shader input at the pixel centre (ignore the "
+                    "guest's centroid sampling pattern)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
 REXCVAR_DEFINE_BOOL(vulkan_async_in_background, false, "GPU/Vulkan",
                     "async_shader_compilation: never wait for a pipeline. A draw whose pipeline "
                     "isn't built yet is left out until it is, and the frame is shown without it "
@@ -1131,6 +1136,9 @@ SpirvShaderTranslator::Modification VulkanPipelineCache::GetCurrentPixelShaderMo
                               regs.Get<reg::RB_SURFACE_INFO>().msaa_samples,
                               regs.Get<reg::SQ_CONTEXT_MISC>().sc_sample_cntl,
                               regs.Get<reg::SQ_INTERPOLATOR_CNTL>().sampling_pattern);
+  if (REXCVAR_GET(debug_vulkan_no_centroid)) {
+    modification.pixel.interpolators_centroid = 0;
+  }
 
   if (param_gen_pos < xenos::kMaxInterpolators) {
     modification.pixel.param_gen_enable = 1;

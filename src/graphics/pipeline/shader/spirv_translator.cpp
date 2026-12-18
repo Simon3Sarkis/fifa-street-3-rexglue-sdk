@@ -21,10 +21,27 @@
 #include <fmt/format.h>
 
 #include <rex/assert.h>
+#include <rex/cvar.h>
 #include <rex/graphics/pipeline/shader/spirv.h>
 #include <rex/graphics/pipeline/shader/spirv_translator.h>
 #include <rex/math.h>
 #include <rex/string/buffer.h>
+
+REXCVAR_DEFINE_BOOL(
+    spirv_init_sample_mask, true, "GPU/Shader",
+    "Host render targets: write all-ones to gl_SampleMask at the start of pixel shaders that declare "
+    "it for alpha to coverage. Without this the mask is undefined whenever alpha to coverage is "
+    "off at draw time (Vulkan spec); NVIDIA then drops random samples (FM3 car paint corruption).")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
+REXCVAR_DEFINE_BOOL(debug_spirv_no_invariant_color, false, "GPU/Debug",
+                    "Debug: don't decorate pixel shader colour outputs as Invariant")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
+REXCVAR_DEFINE_BOOL(debug_spirv_no_float_controls, false, "GPU/Debug",
+                    "Debug: don't declare the SignedZeroInfNanPreserve and RoundingModeRTE float "
+                    "controls in translated shaders")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 namespace rex::graphics {
 
@@ -1219,14 +1236,15 @@ std::vector<uint8_t> SpirvShaderTranslator::CompleteTranslation() {
     builder_->addCapability(spv::CapabilityDenormFlushToZero);
     builder_->addExecutionMode(function_main_, spv::ExecutionModeDenormFlushToZero, 32);
   }
-  if (features_.signed_zero_inf_nan_preserve_float32) {
+  if (features_.signed_zero_inf_nan_preserve_float32 &&
+      !REXCVAR_GET(debug_spirv_no_float_controls)) {
     // Signed zero used to get VFACE from ps_param_gen, also special behavior
     // for infinity in certain instructions (such as logarithm, reciprocal,
     // muls_prev2).
     builder_->addCapability(spv::CapabilitySignedZeroInfNanPreserve);
     builder_->addExecutionMode(function_main_, spv::ExecutionModeSignedZeroInfNanPreserve, 32);
   }
-  if (features_.rounding_mode_rte_float32) {
+  if (features_.rounding_mode_rte_float32 && !REXCVAR_GET(debug_spirv_no_float_controls)) {
     builder_->addCapability(spv::CapabilityRoundingModeRTE);
     builder_->addExecutionMode(function_main_, spv::ExecutionModeRoundingModeRTE, 32);
   }
@@ -2963,7 +2981,9 @@ void SpirvShaderTranslator::StartFragmentShaderBeforeMain() {
                                 int(color_target_index));
         // Make invariant as pixel shaders may be used for various precise
         // computations.
-        builder_->addDecoration(output_fragment_data_rt, spv::DecorationInvariant);
+        if (!REXCVAR_GET(debug_spirv_no_invariant_color)) {
+          builder_->addDecoration(output_fragment_data_rt, spv::DecorationInvariant);
+        }
         main_interface_.push_back(output_fragment_data_rt);
       }
     }
@@ -3006,6 +3026,17 @@ void SpirvShaderTranslator::StartFragmentShaderInMain() {
     // For killing with fragment shader interlock when demotion is supported,
     // using OpIsHelperInvocationEXT to avoid allocating a variable in addition
     // to the execution mask GPUs naturally have.
+  }
+
+  if (output_fragment_sample_mask_ != spv::NoResult && REXCVAR_GET(spirv_init_sample_mask)) {
+    // Only written in the alpha to coverage branch otherwise - an output not
+    // written on every path is undefined, so start with all samples covered.
+    id_vector_temp_.clear();
+    id_vector_temp_.push_back(const_int_0_);
+    builder_->createStore(builder_->makeIntConstant(-1),
+                          builder_->createAccessChain(spv::StorageClassOutput,
+                                                      output_fragment_sample_mask_,
+                                                      id_vector_temp_));
   }
 
   if (edram_fragment_shader_interlock_) {

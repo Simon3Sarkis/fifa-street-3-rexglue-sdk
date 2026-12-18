@@ -13,7 +13,10 @@
 #include <cctype>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <mutex>
 #include <string>
 #include <string_view>
 
@@ -45,6 +48,123 @@ constexpr const char* kDefaultInputBackend =
 #endif
 
 }  // namespace
+
+REXCVAR_DEFINE_STRING(input_record, "", "Input",
+                      "Record player 1's real controller to this file as an input script (hold / "
+                      "stick / trigger lines, ms since start) that --input_script can replay. "
+                      "Relative paths resolve next to the exe. Empty = off")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
+namespace rex::input {
+namespace {
+
+// --input_record: writes one script line per held component each time player 1's pad changes.
+class InputRecorder {
+ public:
+  static InputRecorder* Get() {
+    static InputRecorder* recorder = [] () -> InputRecorder* {
+      const std::string& text = REXCVAR_GET(input_record);
+      if (text.empty()) return nullptr;
+      std::filesystem::path path(text);
+      if (path.is_relative()) path = rex::filesystem::GetExecutableFolder() / path;
+      FILE* f = std::fopen(path.string().c_str(), "w");
+      if (!f) {
+        REXSYS_ERROR("input_record: cannot write {}", path.string());
+        return nullptr;
+      }
+      std::fprintf(f, "# Recorded by --input_record: player 1's controller, ms since start.\n");
+      std::fflush(f);
+      REXSYS_INFO("input_record: recording player 1 to {}", path.string());
+      return new InputRecorder(f);
+    }();
+    return recorder;
+  }
+
+  void Observe(const X_INPUT_GAMEPAD& pad) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const int64_t now = NowMs();
+    const State state = Quantize(pad);
+    if (have_ && state == last_) return;
+    if (have_) Write(last_, since_, now);
+    last_ = state;
+    since_ = now;
+    have_ = true;
+  }
+
+ private:
+  struct State {
+    uint16_t buttons = 0;
+    int lx = 0, ly = 0, rx = 0, ry = 0;  // stick in 1/100
+    int lt = 0, rt = 0;                  // trigger 0..255
+    bool operator==(const State& o) const {
+      return buttons == o.buttons && lx == o.lx && ly == o.ly && rx == o.rx && ry == o.ry &&
+             lt == o.lt && rt == o.rt;
+    }
+  };
+
+  explicit InputRecorder(FILE* f) : file_(f), epoch_(std::chrono::steady_clock::now()) {}
+
+  int64_t NowMs() const {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() -
+                                                                 epoch_)
+        .count();
+  }
+
+  static int Axis(int16_t v) { return int(std::lround(double(v) / 32767.0 * 100.0)); }
+
+  static State Quantize(const X_INPUT_GAMEPAD& pad) {
+    State s;
+    s.buttons = static_cast<uint16_t>(pad.buttons);
+    s.lx = Axis(pad.thumb_lx);
+    s.ly = Axis(pad.thumb_ly);
+    s.rx = Axis(pad.thumb_rx);
+    s.ry = Axis(pad.thumb_ry);
+    s.lt = pad.left_trigger;
+    s.rt = pad.right_trigger;
+    return s;
+  }
+
+  void Write(const State& s, int64_t from, int64_t to) {
+    const int64_t ms = std::max<int64_t>(1, to - from);
+    if (s.buttons) {
+      static const struct {
+        const char* name;
+        uint16_t mask;
+      } kNames[] = {{"A", X_INPUT_GAMEPAD_A},          {"B", X_INPUT_GAMEPAD_B},
+                    {"X", X_INPUT_GAMEPAD_X},          {"Y", X_INPUT_GAMEPAD_Y},
+                    {"START", X_INPUT_GAMEPAD_START},  {"BACK", X_INPUT_GAMEPAD_BACK},
+                    {"LB", X_INPUT_GAMEPAD_LEFT_SHOULDER}, {"RB", X_INPUT_GAMEPAD_RIGHT_SHOULDER},
+                    {"LS", X_INPUT_GAMEPAD_LEFT_THUMB}, {"RS", X_INPUT_GAMEPAD_RIGHT_THUMB},
+                    {"UP", X_INPUT_GAMEPAD_DPAD_UP},   {"DOWN", X_INPUT_GAMEPAD_DPAD_DOWN},
+                    {"LEFT", X_INPUT_GAMEPAD_DPAD_LEFT}, {"RIGHT", X_INPUT_GAMEPAD_DPAD_RIGHT}};
+      std::string spec;
+      for (const auto& n : kNames) {
+        if (s.buttons & n.mask) {
+          if (!spec.empty()) spec += '+';
+          spec += n.name;
+        }
+      }
+      if (!spec.empty()) std::fprintf(file_, "%lld hold %s %lld\n", (long long)from, spec.c_str(), (long long)ms);
+    }
+    if (s.lx || s.ly)
+      std::fprintf(file_, "%lld stick L %.2f %.2f %lld\n", (long long)from, s.lx / 100.0, s.ly / 100.0, (long long)ms);
+    if (s.rx || s.ry)
+      std::fprintf(file_, "%lld stick R %.2f %.2f %lld\n", (long long)from, s.rx / 100.0, s.ry / 100.0, (long long)ms);
+    if (s.lt) std::fprintf(file_, "%lld trigger L %.3f %lld\n", (long long)from, s.lt / 255.0, (long long)ms);
+    if (s.rt) std::fprintf(file_, "%lld trigger R %.3f %lld\n", (long long)from, s.rt / 255.0, (long long)ms);
+    std::fflush(file_);
+  }
+
+  FILE* file_;
+  std::chrono::steady_clock::time_point epoch_;
+  std::mutex mutex_;
+  State last_;
+  int64_t since_ = 0;
+  bool have_ = false;
+};
+
+}  // namespace
+}  // namespace rex::input
 
 REXCVAR_DEFINE_STRING(input_backend, kDefaultInputBackend, "Input", "Input backend: sdl, xinput")
     .allowed({"sdl", "xinput"});
@@ -524,6 +644,12 @@ X_RESULT InputSystem::GetState(uint32_t user_index, X_INPUT_STATE* out_state) {
   if (!active) {
     std::memset(&merged.gamepad, 0, sizeof(merged.gamepad));
   }
+  // --input_record: player 1's real pad as the game sees it (before scripted input).
+  if (user_index == 0) {
+    if (InputRecorder* recorder = InputRecorder::Get()) {
+      recorder->Observe(merged.gamepad);
+    }
+  }
 
   // With a virtual test pad, the script presses its buttons instead (user 0), so the input goes
   // through SDL like a real controller's: menus, detection and rumble see it.
@@ -742,6 +868,9 @@ std::unique_ptr<InputSystem> CreateDefaultInputSystem(bool tool_mode) {
   input->AddDriver(std::make_unique<nop::NopInputDriver>(nullptr, nop_index));
   input->SetDeviceAssignment(std::make_unique<SlotAssignment>());
 
+  if (!tool_mode) {
+    InputRecorder::Get();  // start the recording clock with the script clock
+  }
   const std::string script_path = REXCVAR_GET(input_script);
   if (!tool_mode && !script_path.empty()) {
     std::filesystem::path path(script_path);

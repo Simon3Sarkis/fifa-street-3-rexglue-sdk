@@ -47,6 +47,15 @@ REXCVAR_DEFINE_INT32(vulkan_debug_log_3d_as_2d_remaining, 0, "GPU/Vulkan",
     .lifecycle(rex::cvar::Lifecycle::kHotReload)
     .debug_only();
 
+REXCVAR_DEFINE_STRING(debug_log_texture_loads_range, "", "GPU/Debug",
+                      "Log texture loads whose guest data overlaps this physical range, as "
+                      "\"start-end\" in hex (e.g. 1FCA0000-1FCA4000)");
+
+REXCVAR_DEFINE_STRING(debug_log_texture_loads_size, "", "GPU/Debug",
+                      "Log loads of textures of this size, as \"WxH\" (e.g. 32x512), with the "
+                      "number of non-zero bytes in the guest base level (first 4096 loads); the first 8 "
+                      "are also written raw to debug_texdump_<base>.bin in the working folder");
+
 REXCVAR_DEFINE_BOOL(vulkan_texel_buffer_texture_loads, false, "GPU/Vulkan",
                     "Read guest texture data through uniform texel buffers instead of raw "
                     "storage buffer loads where a texel-buffer variant of the load shader is "
@@ -1771,6 +1780,75 @@ bool VulkanTextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture,
   VulkanCommandProcessor::frame_work_.texture_loads.fetch_add(1, std::memory_order_relaxed);
   VulkanTexture& vulkan_texture = static_cast<VulkanTexture&>(texture);
   TextureKey texture_key = vulkan_texture.key();
+  {
+    static std::string range_text;
+    static uint32_t range_start = 0, range_end = 0;
+    const std::string& cvar_text = REXCVAR_GET(debug_log_texture_loads_range);
+    if (cvar_text != range_text) {
+      range_text = cvar_text;
+      range_start = range_end = 0;
+      size_t dash = range_text.find('-');
+      if (dash != std::string::npos) {
+        range_start = uint32_t(std::strtoul(range_text.substr(0, dash).c_str(), nullptr, 16));
+        range_end = uint32_t(std::strtoul(range_text.substr(dash + 1).c_str(), nullptr, 16));
+      }
+    }
+    if (range_end > range_start) {
+      uint32_t base = texture_key.base_page << 12, base_size = texture.GetGuestBaseSize();
+      uint32_t mips = texture_key.mip_page << 12, mips_size = texture.GetGuestMipsSize();
+      bool hit = (load_base && base_size && base < range_end && range_start < base + base_size) ||
+                 (load_mips && mips_size && mips < range_end && range_start < mips + mips_size);
+      if (hit) {
+        REXGPU_WARN(
+            "texture load in debug range: base {:08X}+{:X} mips {:08X}+{:X} {}x{}x{} format {} "
+            "tiled {} endian {} pitch {} load_base {} load_mips {} scaled {}",
+            base, base_size, mips, mips_size, texture_key.GetWidth(), texture_key.GetHeight(),
+            texture_key.GetDepthOrArraySize(), uint32_t(texture_key.format),
+            uint32_t(texture_key.tiled), uint32_t(texture_key.endianness), uint32_t(texture_key.pitch),
+            load_base, load_mips, uint32_t(texture_key.scaled_resolve));
+      }
+    }
+  }
+  {
+    static std::string size_text;
+    static uint32_t size_w = 0, size_h = 0, size_logged = 0;
+    const std::string& cvar_text = REXCVAR_GET(debug_log_texture_loads_size);
+    if (cvar_text != size_text) {
+      size_text = cvar_text;
+      size_w = size_h = 0;
+      size_t x = size_text.find('x');
+      if (x != std::string::npos) {
+        size_w = uint32_t(std::strtoul(size_text.substr(0, x).c_str(), nullptr, 10));
+        size_h = uint32_t(std::strtoul(size_text.substr(x + 1).c_str(), nullptr, 10));
+      }
+    }
+    if (size_w && texture_key.GetWidth() == size_w && texture_key.GetHeight() == size_h &&
+        size_logged < 4096) {
+      ++size_logged;
+      uint32_t base = texture_key.base_page << 12, base_size = texture.GetGuestBaseSize();
+      const uint8_t* data = shared_memory().DebugTranslatePhysical(base);
+      uint32_t nonzero = 0;
+      uint64_t sum = 0;
+      if (data) {
+        for (uint32_t i = 0; i < base_size; ++i) {
+          nonzero += data[i] != 0;
+          sum = sum * 31 + data[i];
+        }
+      }
+      REXGPU_WARN(
+          "texture load of debug size: base {:08X}+{:X} format {} tiled {} load_base {} "
+          "load_mips {} nonzero bytes {} hash {:016X}",
+          base, base_size, uint32_t(texture_key.format), uint32_t(texture_key.tiled), load_base,
+          load_mips, nonzero, sum);
+      if (data && size_logged <= 8) {
+        std::string path = fmt::format("debug_texdump_{:08X}.bin", base);
+        if (FILE* f = std::fopen(path.c_str(), "wb")) {
+          std::fwrite(data, 1, base_size, f);
+          std::fclose(f);
+        }
+      }
+    }
+  }
   DebugLogTeamProfileBackgroundGpuEvent("load-enter", UINT32_MAX, texture);
 
   // Get the pipeline.
