@@ -297,6 +297,13 @@ class VulkanCommandProcessor : public CommandProcessor {
   Shader* LoadShader(xenos::ShaderType shader_type, uint32_t guest_address,
                      const uint32_t* host_address, uint32_t dword_count) override;
 
+  void LogUiExtents(const Shader& vertex_shader, uint32_t index_count,
+                    const IndexBufferInfo* index_buffer_info);
+  bool ReadUiExtents(const Shader& vertex_shader, uint32_t index_count,
+                     const IndexBufferInfo* index_buffer_info, float& min_x, float& max_x, float& min_y,
+                     float& max_y);
+  void PlaceUiDraw(const Shader& vertex_shader, char mode, float squeeze, uint32_t index_count,
+                   const IndexBufferInfo* index_buffer_info, float& a, float& b);
   bool IssueDraw(xenos::PrimitiveType prim_type, uint32_t index_count,
                  IndexBufferInfo* index_buffer_info, bool major_mode_explicit) override;
   bool IssueCopy() override;
@@ -540,7 +547,8 @@ class VulkanCommandProcessor : public CommandProcessor {
   void DestroySwapFxaaSourceImage();
 
   void UpdateDynamicState(const draw_util::ViewportInfo& viewport_info, bool primitive_polygonal,
-                          reg::RB_DEPTHCONTROL normalized_depth_control, float squeeze_x = 1.0f);
+                          reg::RB_DEPTHCONTROL normalized_depth_control, float place_a = 1.0f,
+                          float place_b = 0.0f);
   void UpdateOfflineDynamicState();
   void UpdateSystemConstantValues(
       bool primitive_polygonal,
