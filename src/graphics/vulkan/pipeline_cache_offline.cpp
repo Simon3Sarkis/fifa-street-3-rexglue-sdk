@@ -524,6 +524,13 @@ VkPipeline VulkanPipelineCache::GetOrCreateOfflineLibrary(
                   uint32_t(full_description.geometry_shader), full_description.render_pass_key.key);
     } else {
       offline_stats_.prepared_libraries.fetch_add(1, std::memory_order_relaxed);
+      if (REXCVAR_GET(vulkan_offline_log)) {
+        REXGPU_INFO("[offline] prepared library {} (vs {:016X}/{:016X}, ps {:016X}/{:016X}, gs {})",
+                    uint32_t(type), full_description.vertex_shader_hash,
+                    full_description.vertex_shader_modification,
+                    full_description.pixel_shader_hash, full_description.pixel_shader_modification,
+                    uint32_t(full_description.geometry_shader));
+      }
     }
   });
   return library->pipeline;
