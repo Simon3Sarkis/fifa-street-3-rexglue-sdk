@@ -151,8 +151,29 @@ REXCVAR_DEFINE_DOUBLE(present_display_aspect, 0.0, "GPU",
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_STRING(ui_squeeze_vs, "", "GPU",
                       "Set by the game's code, not a setting: comma-separated vertex shader ucode "
-                      "hashes (hex) of the game's 2D layer, drawn narrower by ui_squeeze_x")
+                      "hashes (hex) of the game's 2D layer, drawn narrower by ui_squeeze_x; VS/PS for "
+                      "only that pixel shader's draws. HASH:m "
+                      "says where its position transform is, for ui_wide_fill / ui_wide_hud: e = an "
+                      "element's matrix in c12-c15 (row vectors), t = row vectors in c0-c3, s = screen "
+                      "rows in c0 (clip x = dot(c0, pos)), p = positions in clip space; none = centred only")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(ui_wide_fill, false, "GPU",
+                    "Set by the game's code, not a setting: with ui_squeeze_x, 2D draws as wide as the "
+                    "frame are drawn across the whole wide picture, and those against one side reach "
+                    "to that side of the wide picture (backgrounds, panels, bars)")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(ui_wide_hud, false, "GPU",
+                    "Set by the game's code, not a setting: with ui_squeeze_x, 2D draws in the outer "
+                    "parts of the frame (past ui_wide_hud_zone) keep their distance to the nearer side "
+                    "of the wide picture instead of to the frame's (a HUD in the corners)")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_DOUBLE(ui_wide_hud_zone, 0.35, "GPU",
+                      "With ui_wide_hud: how far from the centre (clip units, 0-1) a draw's centre must "
+                      "be to keep to the side")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_INT32(debug_log_ui_extents, 0, "GPU",
+                     "Debugging: log the position extents of this many ui_squeeze_vs draws (vertex "
+                     "binding 0's first attribute, with c0-c3)");
 REXCVAR_DEFINE_DOUBLE(ui_squeeze_x, 1.0, "GPU",
                       "Set by the game's code, not a setting: width factor for the draws of "
                       "ui_squeeze_vs around their viewport's centre (1 = as the game draws them; a "
@@ -4427,10 +4448,15 @@ Shader* VulkanCommandProcessor::LoadShader(xenos::ShaderType shader_type, uint32
 
 
 namespace {
-// The ui_squeeze_vs hashes, parsed again only when the setting changes.
-bool InSqueezeList(uint64_t hash) {
+// The ui_squeeze_vs hashes and their transform kinds (HASH:m), parsed again only when the setting changes.
+struct UiShaderEntry {
+  uint64_t vs;
+  uint64_t ps;  // 0 = any pixel shader
+  char mode;
+};
+bool UiSqueezeMode(uint64_t hash, uint64_t ps_hash, char* mode) {
   static std::string parsed_from;
-  static std::vector<uint64_t> hashes;
+  static std::vector<UiShaderEntry> hashes;
   const std::string& list = REXCVAR_GET(ui_squeeze_vs);
   if (list != parsed_from) {
     parsed_from = list;
@@ -4443,12 +4469,24 @@ bool InSqueezeList(uint64_t hash) {
       }
       const std::string item = list.substr(start, end - start);
       if (item.find_first_not_of(" ") != std::string::npos) {
-        hashes.push_back(std::strtoull(item.c_str(), nullptr, 16));
+        const size_t colon = item.find(':');
+        const char m = colon != std::string::npos && colon + 1 < item.size() ? item[colon + 1] : 'c';
+        const size_t slash = item.find('/');
+        const uint64_t ps = slash != std::string::npos ? std::strtoull(item.c_str() + slash + 1, nullptr, 16) : 0;
+        hashes.push_back({std::strtoull(item.c_str(), nullptr, 16), ps, m});
       }
       start = end + 1;
     }
   }
-  return std::find(hashes.begin(), hashes.end(), hash) != hashes.end();
+  for (const auto& e : hashes) {
+    if (e.vs == hash && (!e.ps || e.ps == ps_hash)) {
+      if (mode) {
+        *mode = e.mode;
+      }
+      return true;
+    }
+  }
+  return false;
 }
 
 // Parses a comma-separated list of hex hashes (cached per distinct setting string).
@@ -4475,6 +4513,180 @@ bool HashInList(const std::string& list, uint64_t hash) {
   return false;
 }
 }  // namespace
+
+// The extents of a 2D draw's positions (vertex binding 0's first attribute, two or more floats); false if
+// they can't be read.
+bool VulkanCommandProcessor::ReadUiExtents(const Shader& vertex_shader, uint32_t index_count,
+                                           const IndexBufferInfo* index_buffer_info, float& min_x,
+                                           float& max_x, float& min_y, float& max_y) {
+  const auto& bindings = vertex_shader.vertex_bindings();
+  if (bindings.empty() || bindings[0].attributes.empty() || !index_count) {
+    return false;
+  }
+  const auto& binding = bindings[0];
+  const auto* attr = &binding.attributes[0];
+  for (const auto& a : binding.attributes) {
+    if (a.fetch_instr.attributes.offset < attr->fetch_instr.attributes.offset) {
+      attr = &a;
+    }
+  }
+  const auto format = attr->fetch_instr.attributes.data_format;
+  const bool half = format == xenos::VertexFormat::k_16_16_FLOAT ||
+                    format == xenos::VertexFormat::k_16_16_16_16_FLOAT;
+  if (!half && format != xenos::VertexFormat::k_32_32_FLOAT &&
+      format != xenos::VertexFormat::k_32_32_32_FLOAT && format != xenos::VertexFormat::k_32_32_32_32_FLOAT) {
+    return false;
+  }
+  const xenos::xe_gpu_vertex_fetch_t fetch = register_file_->GetVertexFetch(binding.fetch_constant);
+  const uint32_t base = uint32_t(fetch.address) << 2;
+  const uint32_t stride = binding.stride_words * 4;
+  const int32_t offset = attr->fetch_instr.attributes.offset * 4;
+  const uint32_t buffer_end = base + (uint32_t(fetch.size) << 2);
+  const uint32_t index_offset = register_file_->values[XE_GPU_REG_VGT_INDX_OFFSET];
+  min_x = min_y = 1e30f;
+  max_x = max_y = -1e30f;
+  const uint32_t count = std::min<uint32_t>(index_count, 4096);
+  for (uint32_t i = 0; i < count; ++i) {
+    uint32_t index = i;
+    if (index_buffer_info && index_buffer_info->guest_base) {
+      if (index_buffer_info->format == xenos::IndexFormat::kInt16) {
+        index = xenos::GpuSwap(memory_->TranslatePhysical<const uint16_t*>(index_buffer_info->guest_base)[i],
+                               index_buffer_info->endianness);
+      } else {
+        index = xenos::GpuSwap(memory_->TranslatePhysical<const uint32_t*>(index_buffer_info->guest_base)[i],
+                               index_buffer_info->endianness);
+      }
+    }
+    const uint32_t at = base + (index + index_offset) * stride + offset;
+    if (at + (half ? 4u : 8u) > buffer_end) {
+      return false;
+    }
+    const uint32_t* w = memory_->TranslatePhysical<const uint32_t*>(at);
+    float x, y;
+    if (half) {
+      // Two halves in one word: x in the upper 16 bits (as the guest reads it, big-endian).
+      const uint32_t word = xenos::GpuSwap(w[0], fetch.endian);
+      x = rex::xenos_half_to_float(uint16_t(word >> 16));
+      y = rex::xenos_half_to_float(uint16_t(word & 0xFFFF));
+    } else {
+      const uint32_t wx = xenos::GpuSwap(w[0], fetch.endian), wy = xenos::GpuSwap(w[1], fetch.endian);
+      std::memcpy(&x, &wx, 4);
+      std::memcpy(&y, &wy, 4);
+    }
+    if (!std::isfinite(x) || !std::isfinite(y)) {
+      return false;
+    }
+    min_x = std::min(min_x, x);
+    max_x = std::max(max_x, x);
+    min_y = std::min(min_y, y);
+    max_y = std::max(max_y, y);
+  }
+  return min_x <= max_x;
+}
+
+// Where a draw of the game's 2D layer goes on a wide picture: x_wide = a * x + b in clip units. By default
+// the layer keeps its shape in the middle (a = squeeze); ui_wide_fill draws layers as wide as the frame
+// across the wide picture and stretches those against one side to it; ui_wide_hud keeps draws in the
+// outer parts at their distance to the nearer side.
+void VulkanCommandProcessor::PlaceUiDraw(const Shader& vertex_shader, char mode, float squeeze,
+                                         uint32_t index_count, const IndexBufferInfo* index_buffer_info,
+                                         float& a, float& b) {
+  a = squeeze;
+  b = 0.0f;
+  const bool fill = REXCVAR_GET(ui_wide_fill), hud = REXCVAR_GET(ui_wide_hud);
+  if (mode == 'c' || (!fill && !hud)) {
+    return;
+  }
+  const uint32_t* r = register_file_->values;
+  auto c = [r](uint32_t i) {
+    float v;
+    std::memcpy(&v, &r[XE_GPU_REG_SHADER_CONSTANT_000_X + i], 4);
+    return v;
+  };
+  // The draw's clip-space x range in the 16:9 frame.
+  float x0, x1;
+  bool has_extents = false;
+  {
+    float lx0, lx1, ly0, ly1;
+    if (!ReadUiExtents(vertex_shader, index_count, index_buffer_info, lx0, lx1, ly0, ly1)) {
+      return;
+    }
+    float m_x, m_y, m_w;  // clip x = lx * m_x + ly * m_y + m_w
+    if (mode == 'e') {
+      m_x = c(12 * 4 + 0);
+      m_y = c(13 * 4 + 0);
+      m_w = c(15 * 4 + 0);
+    } else if (mode == 't') {
+      m_x = c(0);
+      m_y = c(4);
+      m_w = c(12);
+    } else if (mode == 's') {
+      m_x = c(0);
+      m_y = c(1);
+      m_w = c(3);
+    } else if (mode == 'p') {
+      m_x = 1.0f;  // positions already in clip space
+      m_y = 0.0f;
+      m_w = 0.0f;
+    } else {
+      return;
+    }
+    const float xs[4] = {lx0 * m_x + ly0 * m_y + m_w, lx1 * m_x + ly0 * m_y + m_w,
+                         lx0 * m_x + ly1 * m_y + m_w, lx1 * m_x + ly1 * m_y + m_w};
+    x0 = std::min(std::min(xs[0], xs[1]), std::min(xs[2], xs[3]));
+    x1 = std::max(std::max(xs[0], xs[1]), std::max(xs[2], xs[3]));
+    has_extents = std::isfinite(x0) && std::isfinite(x1) && x1 > x0;
+  }
+  if (fill && has_extents) {
+    constexpr float kEdge = 0.985f;
+    const bool left = x0 <= -kEdge, right = x1 >= kEdge;
+    if (left && right) {
+      a = 1.0f;  // as wide as the frame: across the wide picture
+      return;
+    }
+    if (left && x1 > -kEdge) {
+      // Against the left side: the left side goes to the picture's, the right edge stays where it was.
+      a = std::min(8.0f, (squeeze * x1 + 1.0f) / (x1 + 1.0f));
+      b = a - 1.0f;
+      return;
+    }
+    if (right && x0 < kEdge) {
+      a = std::min(8.0f, (1.0f - squeeze * x0) / (1.0f - x0));
+      b = 1.0f - a;
+      return;
+    }
+  }
+  if (hud) {
+    const float centre = (x0 + x1) * 0.5f;
+    const float zone = float(REXCVAR_GET(ui_wide_hud_zone));
+    if (centre < -zone) {
+      b = squeeze - 1.0f;
+    } else if (centre > zone) {
+      b = 1.0f - squeeze;
+    }
+  }
+}
+
+// Debugging the 2D layer's placement: the extents of a draw's positions and the constants that transform
+// them.
+void VulkanCommandProcessor::LogUiExtents(const Shader& vertex_shader, uint32_t index_count,
+                                          const IndexBufferInfo* index_buffer_info) {
+  float min_x, max_x, min_y, max_y;
+  if (!ReadUiExtents(vertex_shader, index_count, index_buffer_info, min_x, max_x, min_y, max_y)) {
+    REXGPU_INFO("[ui extents] vs={:016X} not read", vertex_shader.ucode_data_hash());
+    return;
+  }
+  const uint32_t* r = register_file_->values;
+  auto c = [r](uint32_t i) {
+    float v;
+    std::memcpy(&v, &r[XE_GPU_REG_SHADER_CONSTANT_000_X + i], 4);
+    return v;
+  };
+  REXGPU_INFO("[ui extents] vs={:016X} n={} x {:.2f}..{:.2f} y {:.2f}..{:.2f} | c0 {:.5f} {:.5f} {:.5f} {:.5f} "
+              "| c12.x {:.5f} c13.x {:.5f} c15 {:.5f} {:.5f}",
+              vertex_shader.ucode_data_hash(), index_count, min_x, max_x, min_y, max_y, c(0), c(1), c(2), c(3),
+              c(48), c(52), c(60), c(61));
+}
 
 bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t index_count,
                                        IndexBufferInfo* index_buffer_info,
@@ -5196,17 +5408,28 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
         host_render_targets_used, pixel_shader && pixel_shader->writes_depth(), viewport_info);
 
     // Update dynamic graphics pipeline state. The game's 2D layer may be drawn narrower (wide pictures).
-    float squeeze_x = 1.0f;
+    float place_a = 1.0f, place_b = 0.0f;
+    char ui_mode = 'c';
     if (const double ui_squeeze = REXCVAR_GET(ui_squeeze_x);
-        ui_squeeze > 0.0 && ui_squeeze < 1.0 && InSqueezeList(vertex_shader->ucode_data_hash())) {
-      squeeze_x = float(ui_squeeze);
+        ui_squeeze > 0.0 && ui_squeeze < 1.0 &&
+        UiSqueezeMode(vertex_shader->ucode_data_hash(), pixel_shader ? pixel_shader->ucode_data_hash() : 0,
+                      &ui_mode)) {
+      PlaceUiDraw(*vertex_shader, ui_mode, float(ui_squeeze), index_count, index_buffer_info, place_a,
+                  place_b);
       static bool logged = false;
       if (!logged) {
         logged = true;
-        REXGPU_INFO("2D layer drawn at {:.3f} of its width (ui_squeeze_x)", ui_squeeze);
+        REXGPU_INFO("2D layer drawn at {:.3f} of its width (ui_squeeze_x), fill {}, HUD to the sides {}",
+                    ui_squeeze, REXCVAR_GET(ui_wide_fill), REXCVAR_GET(ui_wide_hud));
       }
     }
-    UpdateDynamicState(viewport_info, primitive_polygonal, normalized_depth_control, squeeze_x);
+    if (int32_t left = REXCVAR_GET(debug_log_ui_extents);
+        left > 0 && UiSqueezeMode(vertex_shader->ucode_data_hash(),
+                                  pixel_shader ? pixel_shader->ucode_data_hash() : 0, nullptr)) {
+      REXCVAR_SET(debug_log_ui_extents, left - 1);
+      LogUiExtents(*vertex_shader, index_count, index_buffer_info);
+    }
+    UpdateDynamicState(viewport_info, primitive_polygonal, normalized_depth_control, place_a, place_b);
   }
 
   if (debug_team_profile_bg_draw) {
@@ -8438,7 +8661,7 @@ void VulkanCommandProcessor::DestroySwapFxaaSourceImage() {
 void VulkanCommandProcessor::UpdateDynamicState(const draw_util::ViewportInfo& viewport_info,
                                                 bool primitive_polygonal,
                                                 reg::RB_DEPTHCONTROL normalized_depth_control,
-                                                float squeeze_x) {
+                                                float place_a, float place_b) {
 #if XE_GPU_FINE_GRAINED_DRAW_SCOPES
   SCOPE_profile_cpu_f("gpu");
 #endif  // XE_GPU_FINE_GRAINED_DRAW_SCOPES
@@ -8484,14 +8707,16 @@ void VulkanCommandProcessor::UpdateDynamicState(const draw_util::ViewportInfo& v
   scissor_rect.offset.y = int32_t(scissor.offset[1]);
   scissor_rect.extent.width = scissor.extent[0];
   scissor_rect.extent.height = scissor.extent[1];
-  if (squeeze_x < 1.0f && viewport.width > 1.0f) {
-    // Narrower around the viewport's centre, the scissor with it (clip rectangles of the 2D layer).
+  if ((place_a != 1.0f || place_b != 0.0f) && viewport.width > 1.0f) {
+    // The 2D layer on a wide picture (PlaceUiDraw): clip x -> a * x + b, the scissor with it (clip
+    // rectangles of the 2D layer).
     const float center = viewport.x + viewport.width * 0.5f;
-    viewport.width *= squeeze_x;
-    viewport.x = center - viewport.width * 0.5f;
-    const float left = center + (float(scissor_rect.offset.x) - center) * squeeze_x;
-    const float right =
-        center + (float(scissor_rect.offset.x) + float(scissor_rect.extent.width) - center) * squeeze_x;
+    const float half = viewport.width * 0.5f;
+    auto map = [&](float px) { return center + (px - center) * place_a + place_b * half; };
+    viewport.width *= place_a;
+    viewport.x = center + place_b * half - viewport.width * 0.5f;
+    const float left = map(float(scissor_rect.offset.x));
+    const float right = map(float(scissor_rect.offset.x) + float(scissor_rect.extent.width));
     scissor_rect.offset.x = std::max(int32_t(0), int32_t(std::floor(left)));
     scissor_rect.extent.width = uint32_t(std::max(0.0f, std::ceil(right) - float(scissor_rect.offset.x)));
   }
