@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <string>
 
 #include <rex/cvar.h>
@@ -31,7 +32,13 @@
 #include <rex/system/export_resolver.h>
 #include <rex/system/kernel_state.h>
 #include <rex/system/xtypes.h>
+#include <rex/thread.h>
 #include <rex/ui/flags.h>
+
+REXCVAR_DEFINE_DOUBLE(guest_swap_limit_hz, 0.0, "GPU",
+                      "Most guest VdSwap calls per second, 0 for no limit. Holds the calling guest "
+                      "thread, like Xenia's framerate_limit: for titles that present with "
+                      "D3DPRESENT_INTERVAL_IMMEDIATE and so are not held to vblank");
 
 namespace {
 // Display gamma type: 0 - linear, 1 - sRGB (CRT), 2 - BT.709 (HDTV), 3 - power
@@ -447,6 +454,38 @@ u32 VdRetrainEDRAM_entry(u32 unk0, u32 unk1, u32 unk2, u32 unk3, u32 unk4, u32 u
   return 0;
 }
 
+namespace {
+// guest_swap_limit_hz: holds the swapping guest thread to at most N swaps a second. Sleeps
+// coarsely, then yields for the last 1.5 ms so the slot is hit within tens of microseconds.
+void LimitGuestSwapRate() {
+  const double hz = REXCVAR_GET(guest_swap_limit_hz);
+  if (hz <= 0.0) {
+    return;
+  }
+  using clock = std::chrono::steady_clock;
+  static clock::time_point next_slot{};
+  const auto period = std::chrono::duration_cast<clock::duration>(
+      std::chrono::duration<double>(1.0 / std::clamp(hz, 1.0, 10000.0)));
+  auto now = clock::now();
+  if (next_slot.time_since_epoch().count() == 0 || now > next_slot + period * 4) {
+    // First swap, or far behind (a load): start a new schedule instead of catching up.
+    next_slot = now + period;
+    return;
+  }
+  const auto coarse_margin = std::chrono::microseconds(1500);
+  while (now < next_slot) {
+    auto left = next_slot - now;
+    if (left > coarse_margin) {
+      rex::thread::Sleep(std::chrono::duration_cast<std::chrono::milliseconds>(left - coarse_margin));
+    } else {
+      rex::thread::MaybeYield();
+    }
+    now = clock::now();
+  }
+  next_slot += period;
+}
+}  // namespace
+
 void VdSwap_entry(mapped_void buffer_ptr,      // ptr into primary ringbuffer
                   mapped_void fetch_ptr,       // frontbuffer Direct3D 9 texture header fetch
                   mapped_void unk2,            // system writeback ptr
@@ -530,6 +569,8 @@ void VdSwap_entry(mapped_void buffer_ptr,      // ptr into primary ringbuffer
   for (uint32_t i = offset; i < 64; i++) {
     dwords[i] = xenos::MakePacketType2();
   }
+
+  LimitGuestSwapRate();
 }
 
 void RegisterVideoExports(rex::runtime::ExportResolver* export_resolver,
