@@ -41,6 +41,9 @@ class SettingsModel {
     // That row's label and help line; empty = the built-in ones.
     std::string aspect_label;
     std::string aspect_help;
+    // In game: applies the aspect_ratio cvar now (the game's own wide-picture setup). When set, a new
+    // picture shape applies at once instead of at the next start.
+    std::function<void()> apply_aspect_ratio;
   };
   // One setting for a game's own menu: short texts, its choices and the current one.
   struct Row {

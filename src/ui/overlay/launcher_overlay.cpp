@@ -28,6 +28,7 @@
 #include <rex/logging.h>
 #include <rex/ui/imgui_drawer.h>
 #include <rex/ui/presenter.h>
+#include <rex/ui/window.h>
 #include <rex/ui/window_sdl.h>
 #include <rex/ui/windowed_app_context.h>
 
@@ -1033,6 +1034,29 @@ void SettingsModel::SaveForNextStart() {
       rex::cvar::SetFlagByName("draw_resolution_scale_y", old_y);
     }
   }
+  // The frame rate applies now: the guest vblank follows video_mode_refresh_rate.
+  {
+    const bool match = frame_rate_ == 0;
+    const bool even = frame_rate_ == kAutomaticFrameRate;
+    const double rate = frame_rate_ > 0 ? double(frame_rate_) : 60.0;
+    if (rex::cvar::Query<bool>("frame_rate_match_display") != match ||
+        rex::cvar::Query<bool>("frame_rate_even") != even ||
+        (!match && !even && std::abs(rex::cvar::Query<double>("video_mode_refresh_rate") - rate) > 0.01)) {
+      rex::cvar::SetFlagByName("frame_rate_match_display", match ? "true" : "false");
+      rex::cvar::SetFlagByName("frame_rate_even", even ? "true" : "false");
+      rex::cvar::SetFlagByName("video_mode_refresh_rate", fmt::format("{}", rate));
+      ResolveFrameRateForDisplay();
+      REXLOG_INFO("Options: frame rate {:.2f} FPS applied now",
+                  rex::cvar::Query<double>("video_mode_refresh_rate"));
+    }
+  }
+  // The picture shape, when the game can apply it now.
+  if (has_aspect_ && config_.apply_aspect_ratio &&
+      rex::cvar::Query<std::string>("aspect_ratio") != kAspects[aspect_index_].value) {
+    rex::cvar::SetFlagByName("aspect_ratio", kAspects[aspect_index_].value);
+    config_.apply_aspect_ratio();
+    REXLOG_INFO("Options: picture shape {} applied now", kAspects[aspect_index_].value);
+  }
   // These two also apply now: new pipelines read async_shader_compilation as they are made, and
   // the present mode is picked when the presenter reconnects to the window (a new swapchain).
   rex::cvar::SetFlagByName("async_shader_compilation", async_shaders_index_ == 1 ? "true" : "false");
@@ -1471,7 +1495,7 @@ std::vector<SettingsModel::Row> SettingsModel::Rows() const {
         !config_.aspect_help.empty()
             ? config_.aspect_help
             : "Wider shapes show more of the pitch; the menus stay 16:9. Auto: your display's shape.",
-        true, std::move(aspects), AspectRow());
+        !(config_.in_game && config_.apply_aspect_ratio), std::move(aspects), AspectRow());
   }
   add("Display", "fps_counter", "FPS counter", "Frames per second in the top right corner.",
       false, {"Off", "FPS", "FPS + frame time", "Detailed"}, fps_index_);
@@ -1506,7 +1530,7 @@ std::vector<SettingsModel::Row> SettingsModel::Rows() const {
                           DisplayHz())
             : std::string("Automatic: 60 as on the console. Higher rates need a display that runs "
                           "at them; the game keeps its normal speed."),
-        true, std::move(rates), FrameRateIndex());
+        !config_.in_game, std::move(rates), FrameRateIndex());
   }
   if (has_smooth_pacing_) {
     add("Performance", "frame_pacing", "Frame pacing",

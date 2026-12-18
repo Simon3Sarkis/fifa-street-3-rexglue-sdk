@@ -39,7 +39,7 @@
 REXCVAR_DEFINE_INT32(vblank_rate_multiplier, 1, "Display",
                      "Guest vblanks per frame of video_mode_refresh_rate (1 = as on the console)")
     .range(1, 4)
-    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
 namespace {
 // Display gamma type: 0 - linear, 1 - sRGB (CRT), 2 - BT.709 (HDTV), 3 - power
