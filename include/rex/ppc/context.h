@@ -203,13 +203,24 @@ struct FPSCRRegister {
     setcsr(csr);
   }
 
+  // A context whose FPSCR was never set up (fpu_csr / vmx_csr still 0) must not load 0 into MXCSR: that unmasks
+  // every host FP exception, and the next inexact float op traps (GRAW 2: STATUS_FLOAT_INEXACT_RESULT 0xC000008F
+  // 3 s after boot). Set it up first.
+  inline void ensureHost() noexcept {
+    if (fpu_csr == 0 || vmx_csr == 0) [[unlikely]] {
+      InitHost();
+    }
+  }
+
   inline void enableFlushModeUnconditional() noexcept {
+    ensureHost();
     csr = vmx_csr;
     vmx_mode = true;
     setcsr(csr);
   }
 
   inline void disableFlushModeUnconditional() noexcept {
+    ensureHost();
     csr = fpu_csr;
     vmx_mode = false;
     setcsr(csr);
@@ -217,6 +228,7 @@ struct FPSCRRegister {
 
   inline void enableFlushMode() noexcept {
     if (!vmx_mode || getcsr() != vmx_csr) [[unlikely]] {
+      ensureHost();
       csr = vmx_csr;
       vmx_mode = true;
       setcsr(csr);
@@ -225,6 +237,7 @@ struct FPSCRRegister {
 
   inline void disableFlushMode() noexcept {
     if (vmx_mode || getcsr() != fpu_csr) [[unlikely]] {
+      ensureHost();
       csr = fpu_csr;
       vmx_mode = false;
       setcsr(csr);
