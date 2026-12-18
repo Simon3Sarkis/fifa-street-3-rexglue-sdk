@@ -114,8 +114,6 @@ class VulkanDevice {
     bool shaderCullDistance = false;
     bool sparseBinding = false;
     bool sparseResidencyBuffer = false;
-    bool shaderStorageImageExtendedFormats = false;  // host effects (temporal upscalers)
-    bool shaderStorageImageWriteWithoutFormat = false;
 
     // VK_KHR_sampler_mirror_clamp_to_edge (#15, promoted to 1.2)
 

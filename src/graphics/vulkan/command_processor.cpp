@@ -2358,7 +2358,6 @@ bool VulkanCommandProcessor::SetupContext() {
 
 void VulkanCommandProcessor::ShutdownContext() {
   AwaitAllQueueOperationsCompletion();
-  UpscalerShutdown();
   InvalidateAllVertexBufferResidency();
   ShutdownGpuTimestampResources();
   ShutdownOcclusionQueryResources();
@@ -3026,20 +3025,6 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontb
       frontbuffer_width_scaled, frontbuffer_height_scaled, frontbuffer_width_unscaled,
       frontbuffer_height_unscaled, guest_output_width, guest_output_height,
       static_cast<uint32_t>(frontbuffer_format));
-
-  // Temporal upscaler: the frame upscaled with its HUD over it, at the screen's size.
-  {
-    VkImageView upscaled_view = VK_NULL_HANDLE;
-    uint32_t upscaled_width = 0, upscaled_height = 0;
-    if (UpscalerEvaluate(swap_texture_view, guest_output_width, guest_output_height, upscaled_view,
-                         upscaled_width, upscaled_height)) {
-      swap_texture_view = upscaled_view;
-      guest_output_width = upscaled_width;
-      guest_output_height = upscaled_height;
-      swap_source_needs_rb_swap = false;
-      frontbuffer_format = xenos::TextureFormat::k_8_8_8_8;
-    }
-  }
 
   system::X_VIDEO_MODE video_mode;
   kernel::xboxkrnl::VdQueryVideoMode(&video_mode);
@@ -4885,22 +4870,6 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
     }
   }
 
-  // Temporal upscaler: scene draws are jittered, its composite draw may replace instead of blend
-  // (restored when this draw is done).
-  bool upscaler_blend_replaced = false;
-  uint32_t upscaler_blend_restore = 0;
-  UpscalerOnDraw(*vertex_shader, pixel_shader, upscaler_blend_replaced, upscaler_blend_restore);
-  struct UpscalerBlendGuard {
-    RegisterFile* regs;
-    const bool& replaced;
-    const uint32_t& value;
-    ~UpscalerBlendGuard() {
-      if (replaced) {
-        regs->values[XE_GPU_REG_RB_BLENDCONTROL0] = value;
-      }
-    }
-  } upscaler_blend_guard{register_file_, upscaler_blend_replaced, upscaler_blend_restore};
-
   // Update the textures before most other work in the submission because
   // samplers depend on this (and in case of sampler overflow in a submission,
   // submissions must be split) - may perform dispatches and copying.
@@ -5848,9 +5817,6 @@ bool VulkanCommandProcessor::IssueCopy() {
   if (!BeginSubmission(true)) {
     return false;
   }
-
-  // The temporal upscaler takes the scene's depth before its colour is resolved.
-  UpscalerOnResolve();
 
   ReadbackResolveMode readback_mode =
       ResolveAutoReadbackMode(GetReadbackResolveMode(REXCVAR_GET(vulkan_readback_resolve)),
@@ -8309,7 +8275,6 @@ void VulkanCommandProcessor::UpdateDynamicState(const draw_util::ViewportInfo& v
   }
   viewport.minDepth = viewport_info.z_min;
   viewport.maxDepth = viewport_info.z_max;
-  UpscalerJitterViewport(viewport);
 
   // Scissor.
   draw_util::Scissor scissor;

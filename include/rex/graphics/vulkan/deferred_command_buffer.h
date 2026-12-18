@@ -417,15 +417,6 @@ class DeferredCommandBuffer {
     std::memcpy(args_ptr + header_size, viewports, sizeof(VkViewport) * viewport_count);
   }
 
-  // Records raw Vulkan commands at this point of the stream, called with the real command buffer when
-  // it's executed (host effects that call into other APIs, like NVIDIA NGX). The callee must leave
-  // the state it changed to the command processor's own rebinding.
-  void CmdCallback(std::function<void(VkCommandBuffer)> callback) {
-    auto& args = *reinterpret_cast<ArgsCallback*>(WriteCommand(Command::kCallback, sizeof(ArgsCallback)));
-    args.index = callbacks_.size();
-    callbacks_.push_back(std::move(callback));
-  }
-
   void CmdVkWriteTimestamp(VkPipelineStageFlagBits pipeline_stage, VkQueryPool query_pool,
                            uint32_t query) {
     auto& args = *reinterpret_cast<ArgsVkWriteTimestamp*>(
@@ -469,7 +460,6 @@ class DeferredCommandBuffer {
     kVkSetStencilWriteMask,
     kVkSetViewport,
     kVkWriteTimestamp,
-    kCallback,
   };
 
   struct CommandHeader {
@@ -633,10 +623,6 @@ class DeferredCommandBuffer {
     uint32_t query_count;
   };
 
-  struct ArgsCallback {
-    size_t index;
-  };
-
   struct ArgsVkWriteTimestamp {
     VkPipelineStageFlagBits pipeline_stage;
     VkQueryPool query_pool;
@@ -709,7 +695,6 @@ class DeferredCommandBuffer {
 
   // uintmax_t to ensure uint64_t and pointer alignment of all structures.
   std::vector<uintmax_t> command_stream_;
-  std::vector<std::function<void(VkCommandBuffer)>> callbacks_;
 };
 
 }  // namespace rex::graphics::vulkan

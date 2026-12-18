@@ -22,7 +22,6 @@
 #include <rex/platform.h>
 #include <rex/string.h>
 #include <rex/ui/vulkan/device.h>
-#include <rex/ui/vulkan/ngx.h>
 
 REXCVAR_DEFINE_BOOL(vulkan_require_fragment_stores_and_atomics, true, "UI/Vulkan",
                     "Deprecated and ignored for parity; fragmentStoresAndAtomics is always "
@@ -257,15 +256,6 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
 #undef XE_UI_VULKAN_LOCAL_EXTENSION
 #undef XE_UI_VULKAN_STRUCT_PROMOTED_EXTENSION
 #undef XE_UI_VULKAN_LOCAL_PROMOTED_EXTENSION
-
-  // NVIDIA DLSS: what the driver's NGX core needs, on NVIDIA GPUs (already enabled ones stay).
-  std::deque<bool> ngx_extension_enabled;
-  if (const ngx::Api* ngx_api = ngx::Get(); ngx_api && properties.vendorID == 0x10DE &&
-                                            with_gpu_emulation) {
-    for (const std::string& name : ngx_api->device_extensions) {
-      requested_extensions.emplace(name, &ngx_extension_enabled.emplace_back(false));
-    }
-  }
 
   std::vector<const char*> enabled_extensions;
   {
@@ -682,8 +672,6 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
     XE_UI_VULKAN_FEATURE(shaderCullDistance)
     XE_UI_VULKAN_FEATURE(sparseBinding)
     XE_UI_VULKAN_FEATURE(sparseResidencyBuffer)
-    XE_UI_VULKAN_FEATURE(shaderStorageImageExtendedFormats)
-    XE_UI_VULKAN_FEATURE(shaderStorageImageWriteWithoutFormat)
   }
 
   if (properties.apiVersion >= VK_MAKE_API_VERSION(0, 1, 2, 0)) {

@@ -31,7 +31,6 @@ DeferredCommandBuffer::DeferredCommandBuffer(const VulkanCommandProcessor& comma
 
 void DeferredCommandBuffer::Reset() {
   command_stream_.clear();
-  callbacks_.clear();
 }
 
 void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
@@ -367,11 +366,6 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
       case Command::kVkWriteTimestamp: {
         auto& args = *reinterpret_cast<const ArgsVkWriteTimestamp*>(stream);
         dfn.vkCmdWriteTimestamp(command_buffer, args.pipeline_stage, args.query_pool, args.query);
-      } break;
-
-      case Command::kCallback: {
-        auto& args = *reinterpret_cast<const ArgsCallback*>(stream);
-        callbacks_[args.index](command_buffer);
       } break;
 
       default:
