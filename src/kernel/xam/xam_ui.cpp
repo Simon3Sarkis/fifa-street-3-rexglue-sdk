@@ -22,8 +22,17 @@
 
 REXCVAR_DEFINE_BOOL(headless, false, "Kernel",
                     "Don't display any UI, using defaults for prompts as needed");
+REXCVAR_DEFINE_BOOL(xam_message_box_gamepad, true, "Kernel",
+                    "System message boxes (XamShowMessageBoxUI) answer to the controller as on the "
+                    "console: left/right move, A picks, B cancels. The mouse works either way.");
+REXCVAR_DEFINE_BOOL(xam_ui_hides_input_from_title, true, "Kernel",
+                    "While a system dialog is open the title reads no pad input (buttons, triggers "
+                    "and sticks at rest), as on the console, so answering the dialog doesn't also "
+                    "act in the game.");
 #include <rex/kernel/xam/private.h>
 #include <rex/hook.h>
+#include <rex/input/input.h>
+#include <rex/input/input_system.h>
 #include <rex/types.h>
 #include <rex/system/xtypes.h>
 #include <rex/thread.h>
@@ -220,13 +229,18 @@ class MessageBoxDialog : public XamDialog {
         description_(description),
         buttons_(std::move(buttons)),
         default_button_(default_button),
-        chosen_button_(default_button) {
+        chosen_button_(default_button),
+        focused_button_(default_button) {
     if (!title_.size()) {
       title_ = "Message Box";
+    }
+    if (focused_button_ >= buttons_.size()) {
+      focused_button_ = 0;
     }
   }
 
   uint32_t chosen_button() const { return chosen_button_; }
+  bool cancelled() const { return cancelled_; }
 
   void OnDraw(ImGuiIO& io) override {
     bool first_draw = false;
@@ -234,6 +248,15 @@ class MessageBoxDialog : public XamDialog {
       ImGui::OpenPopup(title_.c_str());
       has_opened_ = true;
       first_draw = true;
+    }
+    // The console's message box is answered with the controller: left / right (or up / down) move
+    // between the buttons, A picks the highlighted one, B cancels. Read from the guest pad of user
+    // 0 (real controllers and test input scripts alike), and only after every button has been
+    // released once, so the press that opened the box doesn't answer it.
+    int pad_choice = -1;
+    bool pad_cancel = false;
+    if (REXCVAR_GET(xam_message_box_gamepad)) {
+      PollPad(pad_choice, pad_cancel);
     }
     if (ImGui::BeginPopupModal(title_.c_str(), nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
       if (description_.size()) {
@@ -243,12 +266,25 @@ class MessageBoxDialog : public XamDialog {
         ImGui::SetKeyboardFocusHere();
       }
       for (size_t i = 0; i < buttons_.size(); ++i) {
-        if (ImGui::Button(buttons_[i].c_str())) {
+        const bool focused = i == focused_button_ && buttons_.size() > 1;
+        if (focused) {
+          ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_ButtonActive));
+        }
+        const bool clicked = ImGui::Button(buttons_[i].c_str());
+        if (focused) {
+          ImGui::PopStyleColor();
+        }
+        if (clicked || pad_choice == static_cast<int>(i)) {
           chosen_button_ = static_cast<uint32_t>(i);
           ImGui::CloseCurrentPopup();
           Close();
         }
         ImGui::SameLine();
+      }
+      if (pad_cancel) {
+        cancelled_ = true;
+        ImGui::CloseCurrentPopup();
+        Close();
       }
       ImGui::Spacing();
       ImGui::Spacing();
@@ -259,12 +295,53 @@ class MessageBoxDialog : public XamDialog {
   }
 
  private:
+  void PollPad(int& choice, bool& cancel) {
+    auto* runtime = REX_KERNEL_STATE()->emulator();
+    auto* is = runtime ? static_cast<rex::input::InputSystem*>(runtime->input_system()) : nullptr;
+    if (!is) {
+      return;
+    }
+    rex::input::X_INPUT_STATE state{};
+    if (is->GetState(0, &state) != X_ERROR_SUCCESS) {
+      return;
+    }
+    uint16_t buttons = state.gamepad.buttons;
+    const int16_t lx = state.gamepad.thumb_lx;
+    if (lx < -16000) buttons |= rex::input::X_INPUT_GAMEPAD_DPAD_LEFT;
+    if (lx > 16000) buttons |= rex::input::X_INPUT_GAMEPAD_DPAD_RIGHT;
+    if (!pad_armed_) {
+      pad_armed_ = buttons == 0;
+      pad_previous_ = buttons;
+      return;
+    }
+    const uint16_t pressed = buttons & ~pad_previous_;
+    pad_previous_ = buttons;
+    const size_t count = buttons_.size();
+    if (count > 1) {
+      if (pressed & (rex::input::X_INPUT_GAMEPAD_DPAD_LEFT | rex::input::X_INPUT_GAMEPAD_DPAD_UP)) {
+        focused_button_ = (focused_button_ + count - 1) % count;
+      }
+      if (pressed & (rex::input::X_INPUT_GAMEPAD_DPAD_RIGHT | rex::input::X_INPUT_GAMEPAD_DPAD_DOWN)) {
+        focused_button_ = (focused_button_ + 1) % count;
+      }
+    }
+    if ((pressed & rex::input::X_INPUT_GAMEPAD_A) && count) {
+      choice = static_cast<int>(focused_button_);
+    } else if (pressed & rex::input::X_INPUT_GAMEPAD_B) {
+      cancel = true;
+    }
+  }
+
   bool has_opened_ = false;
   std::string title_;
   std::string description_;
   std::vector<std::string> buttons_;
   uint32_t default_button_ = 0;
   uint32_t chosen_button_ = 0;
+  size_t focused_button_ = 0;
+  bool cancelled_ = false;
+  bool pad_armed_ = false;
+  uint16_t pad_previous_ = 0;
 };
 
 // https://www.se7ensins.com/forums/threads/working-xshowmessageboxui.844116/
@@ -295,6 +372,8 @@ u32 XamShowMessageBoxUI_entry(u32 user_index, mapped_wstring title_ptr, mapped_w
         REX_KERNEL_MEMORY()->TranslateVirtual(button_ptr));
     buttons.push_back(rex::string::to_utf8(button));
   }
+  REXKRNL_DEBUG("XamShowMessageBoxUI: title '{}', text '{}', {} buttons, focus {}", title, text_str,
+                buttons.size(), uint32_t(active_button));
 
   X_RESULT result;
   if (REXCVAR_GET(headless)) {
@@ -321,6 +400,9 @@ u32 XamShowMessageBoxUI_entry(u32 user_index, mapped_wstring title_ptr, mapped_w
         break;
     }
     auto close = [result_ptr](MessageBoxDialog* dialog) -> X_RESULT {
+      if (dialog->cancelled()) {
+        return X_ERROR_CANCELLED;
+      }
       *result_ptr = dialog->chosen_button();
       return X_ERROR_SUCCESS;
     };
