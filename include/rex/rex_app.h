@@ -18,6 +18,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <vector>
 #include <string_view>
 #include <thread>
 
@@ -186,6 +187,19 @@ class ReXApp : public ui::WindowedApp, public ui::WindowListener, public ui::Win
   /// Called when the main guest thread exits. The runtime is still alive.
   /// Use for cleanup that depends on runtime resources.
   virtual void OnGuestThreadExit(system::XThread* thread) { (void)thread; }
+
+  /// The title ended by asking for another program (XamLoaderLaunchTitle / XLaunchNewImage): guest_path is
+  /// the full guest path it asked for, flags its launch flags, launch_data what XamLoaderSetLaunchData left.
+  /// Return true when the app has started that program itself (multi-program titles: one host exe per guest
+  /// executable); the app then quits as usual. Default: false, the title just ends (the old behaviour).
+  /// The started program gets the data back with --launch_data_file.
+  virtual bool OnTitleLaunchRequest(const std::string& guest_path, uint32_t flags,
+                                    const std::vector<uint8_t>& launch_data) {
+    (void)guest_path;
+    (void)flags;
+    (void)launch_data;
+    return false;
+  }
 
   /// Detached overlay mode ("bring your own renderer"). Called once from
   /// SetupPresentation when the SDK has no graphics backend
