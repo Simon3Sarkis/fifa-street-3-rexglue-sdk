@@ -22,7 +22,9 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
+#include <string>
 #include <memory>
 #include <mutex>
 #include <unordered_set>
@@ -71,6 +73,15 @@ REXCVAR_DEFINE_BOOL(vulkan_offline_geometry_variants, true, "GPU/Vulkan",
 REXCVAR_DEFINE_BOOL(vulkan_offline_centroid_variants, true, "GPU/Vulkan",
                     "vulkan_offline_pipelines: at start, also make every pixel shader's library "
                     "with all inputs sampled at the centroid (multisampled draws)")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+
+REXCVAR_DEFINE_STRING(vulkan_offline_centroid_patterns, "", "GPU/Vulkan",
+                      "vulkan_offline_pipelines: per-interpolator centroid patterns a game sets "
+                      "(SQ_INTERPOLATOR_CNTL sampling_pattern, \"centers and centroids\"), as a "
+                      "comma list of hex masks of the interpolators sampled at the CENTER (e.g. "
+                      "\"F,3F,7F\": interpolators 0-3, 0-5, 0-6 at the center, the rest at the "
+                      "centroid). At start every pixel shader also gets a library for each. Empty = "
+                      "only none / all at the centroid")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
 REXCVAR_DEFINE_BOOL(vulkan_offline_vertex_fetch, true, "GPU/Vulkan",
@@ -767,9 +778,32 @@ void VulkanPipelineCache::GetOfflinePredictedModifications(
     const bool early_hint_variant =
         render_target_cache_.GetPath() == RenderTargetCache::Path::kHostRenderTargets &&
         shader.implicit_early_z_write_allowed();
+    // Centroid masks: none, all, and each per-interpolator pattern (vulkan_offline_centroid_patterns)
+    // that gives a mask of its own for this shader's inputs.
+    std::vector<uint32_t> centroid_masks;
+    const uint32_t input_mask = modification.pixel.interpolator_mask;
     for (uint32_t centroid = 0; centroid < centroid_variants; ++centroid) {
-      modification.pixel.interpolators_centroid =
-          centroid ? modification.pixel.interpolator_mask : 0;
+      centroid_masks.push_back(centroid ? input_mask : 0);
+    }
+    if (centroid_variants > 1) {
+      const std::string patterns = REXCVAR_GET(vulkan_offline_centroid_patterns);
+      size_t start = 0;
+      while (start < patterns.size()) {
+        size_t end = patterns.find(',', start);
+        if (end == std::string::npos) end = patterns.size();
+        const std::string item = patterns.substr(start, end - start);
+        start = end + 1;
+        char* parse_end = nullptr;
+        const unsigned long center = std::strtoul(item.c_str(), &parse_end, 16);
+        if (parse_end == item.c_str()) continue;
+        const uint32_t mask = input_mask & ~uint32_t(center);
+        if (std::find(centroid_masks.begin(), centroid_masks.end(), mask) == centroid_masks.end()) {
+          centroid_masks.push_back(mask);
+        }
+      }
+    }
+    for (uint32_t centroid_mask : centroid_masks) {
+      modification.pixel.interpolators_centroid = centroid_mask;
       modification.pixel.depth_stencil_mode =
           SpirvShaderTranslator::Modification::DepthStencilMode::kNoModifiers;
       modifications_out.push_back(modification.value);
