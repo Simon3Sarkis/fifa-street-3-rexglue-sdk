@@ -10,6 +10,7 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
+#include <atomic>
 #include <cstdint>
 
 #include <rex/graphics/pipeline/shader/spirv.h>
@@ -60,6 +61,11 @@ class VulkanShader : public SpirvShader {
     offline_vertex_fetch_template_ = template_shader;
     offline_vertex_fetch_template_known_ = true;
   }
+  // vulkan_offline_pipelines: the shader's pipeline libraries are being made on the background
+  // thread (its translations must not be touched until it's done), and whether they were made.
+  std::atomic<bool>& offline_preparing() { return offline_preparing_; }
+  bool offline_prepared() const { return offline_prepared_; }
+  void SetOfflinePrepared() { offline_prepared_ = true; }
   bool is_offline_vertex_fetch_template() const { return is_offline_vertex_fetch_template_; }
   void SetIsOfflineVertexFetchTemplate() { is_offline_vertex_fetch_template_ = true; }
 
@@ -76,6 +82,8 @@ class VulkanShader : public SpirvShader {
   VulkanShader* offline_vertex_fetch_template_ = nullptr;
   bool offline_vertex_fetch_template_known_ = false;
   bool is_offline_vertex_fetch_template_ = false;
+  std::atomic<bool> offline_preparing_{false};
+  bool offline_prepared_ = false;
 };
 
 }  // namespace rex::graphics::vulkan

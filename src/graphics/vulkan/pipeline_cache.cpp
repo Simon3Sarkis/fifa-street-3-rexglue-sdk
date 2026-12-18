@@ -1016,6 +1016,7 @@ void VulkanPipelineCache::EndSubmission() {
 }
 
 void VulkanPipelineCache::Shutdown() {
+  ShutdownOfflineBackground();
   // Shut down creation threads before destroying any pipelines they may touch.
   if (!creation_threads_.empty()) {
     {
@@ -1069,11 +1070,12 @@ void VulkanPipelineCache::Shutdown() {
     REXGPU_INFO(
         "[offline] Session: {} libraries prepared, {} made while playing ({:.1f} ms), {} fast "
         "links ({:.1f} ms, longest {:.2f} ms), {} optimized links ({:.1f} ms), {} shaders "
-        "translated while playing",
+        "translated while playing, {} waits for background libraries, {} vertex fetch templates",
         stats.prepared_libraries.load(), stats.runtime_libraries.load(),
         stats.runtime_library_us.load() / 1000.0, stats.links.load(), stats.link_us.load() / 1000.0,
         stats.link_max_us.load() / 1000.0, stats.optimized_links.load(),
-        stats.optimized_link_us.load() / 1000.0, stats.runtime_translations.load());
+        stats.optimized_link_us.load() / 1000.0, stats.runtime_translations.load(),
+        stats.background_waits.load(), offline_vertex_fetch_template_count_);
   }
   for (auto& library_map : offline_libraries_) {
     for (const auto& library_pair : library_map) {
@@ -4005,14 +4007,8 @@ void VulkanPipelineCache::ProcessPreparedShaders() {
     ++new_shaders;
     waiting_pipelines_changed_ = true;
     if (offline_) {
-      // Its pipeline libraries now, before a draw needs them.
-      const auto offline_start = std::chrono::steady_clock::now();
-      uint32_t libraries = PrepareOfflineShaderNow(*shader);
-      REXGPU_INFO("[offline] Game-made {} shader {:016X}: {} pipeline libraries in {:.1f} ms",
-                  type == xenos::ShaderType::kVertex ? "vertex" : "pixel", hash, libraries,
-                  std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
-                                                            offline_start)
-                      .count());
+      // Its pipeline libraries before a draw needs them (on the background thread).
+      PrepareOfflineShaderInBackground(*shader);
     }
     // Into the shader storage too, so the next start loads it from the file.
     if (shader_storage_file_ && shader->ucode_storage_index() != shader_storage_index_) {

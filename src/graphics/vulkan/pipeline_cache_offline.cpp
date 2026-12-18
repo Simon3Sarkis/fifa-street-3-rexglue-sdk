@@ -80,6 +80,12 @@ REXCVAR_DEFINE_BOOL(vulkan_offline_vertex_fetch, true, "GPU/Vulkan",
                     "rewrites its vertex shaders for; off = a translation per rewritten shader")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
+REXCVAR_DEFINE_BOOL(vulkan_offline_background, true, "GPU/Vulkan",
+                    "vulkan_offline_pipelines: make the pipeline libraries of the shaders a game "
+                    "creates while running on a background thread (a draw that needs one waits "
+                    "for it); off = on the GPU thread when the shader is given")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+
 REXCVAR_DEFINE_BOOL(vulkan_offline_log, false, "GPU/Vulkan",
                     "vulkan_offline_pipelines: log every link and every library made while "
                     "playing")
@@ -873,8 +879,117 @@ uint32_t VulkanPipelineCache::PrepareOfflineShaderNow(VulkanShader& shader) {
     return 0;
   }
   VulkanShader* template_shader = GetOfflineVertexFetchTemplate(shader);
-  return PrepareOfflineShader(template_shader ? *template_shader : shader, *shader_translator_,
-                              ucode_disasm_buffer_, false);
+  VulkanShader& prepared = template_shader ? *template_shader : shader;
+  WaitForOfflineShaderPrepared(prepared);
+  if (prepared.offline_prepared()) {
+    return 0;
+  }
+  prepared.SetOfflinePrepared();
+  return PrepareOfflineShader(prepared, *shader_translator_, ucode_disasm_buffer_, false);
+}
+
+void VulkanPipelineCache::PrepareOfflineShaderInBackground(VulkanShader& shader) {
+  if (!offline_) {
+    return;
+  }
+  if (!REXCVAR_GET(vulkan_offline_background)) {
+    const auto start = std::chrono::steady_clock::now();
+    uint32_t libraries = PrepareOfflineShaderNow(shader);
+    REXGPU_INFO("[offline] Game-made {} shader {:016X}: {} pipeline libraries in {:.1f} ms",
+                shader.type() == xenos::ShaderType::kVertex ? "vertex" : "pixel",
+                shader.ucode_data_hash(), libraries, ElapsedUs(start) / 1000.0);
+    return;
+  }
+  // The template (made and analyzed here, on the processor thread, as the shader map isn't
+  // shared with the background thread).
+  VulkanShader* template_shader = GetOfflineVertexFetchTemplate(shader);
+  VulkanShader& prepared = template_shader ? *template_shader : shader;
+  if (!prepared.is_ucode_analyzed()) {
+    prepared.AnalyzeUcode(ucode_disasm_buffer_);
+  }
+  if (prepared.offline_prepared() || prepared.offline_preparing().load()) {
+    if (&prepared != &shader) {
+      REXGPU_INFO("[offline] Game-made vertex shader {:016X}: template {:016X} already prepared",
+                  shader.ucode_data_hash(), prepared.ucode_data_hash());
+    }
+    return;
+  }
+  prepared.SetOfflinePrepared();
+  prepared.offline_preparing().store(true, std::memory_order_release);
+  {
+    std::lock_guard<std::mutex> lock(offline_background_mutex_);
+    offline_background_queue_.push_back(&prepared);
+    if (!offline_background_thread_) {
+      offline_background_shutdown_ = false;
+      offline_background_thread_ =
+          rex::thread::Thread::Create({}, [this]() { OfflineBackgroundThread(); });
+      assert_not_null(offline_background_thread_);
+      offline_background_thread_->set_name("Vulkan Offline Game Shaders");
+    }
+  }
+  offline_background_cond_.notify_all();
+}
+
+void VulkanPipelineCache::OfflineBackgroundThread() {
+  const ui::vulkan::VulkanDevice* const vulkan_device = command_processor_.GetVulkanDevice();
+  SpirvShaderTranslator translator(
+      SpirvShaderTranslator::Features(vulkan_device),
+      render_target_cache_.msaa_2x_attachments_supported(),
+      render_target_cache_.msaa_2x_no_attachments_supported(),
+      render_target_cache_.GetPath() == RenderTargetCache::Path::kPixelShaderInterlock,
+      render_target_cache_.draw_resolution_scale_x(),
+      render_target_cache_.draw_resolution_scale_y());
+  string::StringBuffer disasm_buffer;
+  while (true) {
+    VulkanShader* shader;
+    {
+      std::unique_lock<std::mutex> lock(offline_background_mutex_);
+      offline_background_cond_.wait(lock, [this]() {
+        return offline_background_shutdown_ || !offline_background_queue_.empty();
+      });
+      if (offline_background_queue_.empty()) {
+        return;
+      }
+      shader = offline_background_queue_.front();
+    }
+    const auto start = std::chrono::steady_clock::now();
+    uint32_t libraries = PrepareOfflineShader(*shader, translator, disasm_buffer, false);
+    REXGPU_INFO("[offline] Game-made {} shader {:016X}: {} pipeline libraries in {:.1f} ms "
+                "(background)",
+                shader->type() == xenos::ShaderType::kVertex ? "vertex" : "pixel",
+                shader->ucode_data_hash(), libraries, ElapsedUs(start) / 1000.0);
+    {
+      std::lock_guard<std::mutex> lock(offline_background_mutex_);
+      offline_background_queue_.pop_front();
+      shader->offline_preparing().store(false, std::memory_order_release);
+    }
+    offline_background_cond_.notify_all();
+  }
+}
+
+void VulkanPipelineCache::WaitForOfflineShaderPreparedSlow(VulkanShader& shader) {
+  const auto start = std::chrono::steady_clock::now();
+  {
+    std::unique_lock<std::mutex> lock(offline_background_mutex_);
+    offline_background_cond_.wait(
+        lock, [&shader]() { return !shader.offline_preparing().load(std::memory_order_acquire); });
+  }
+  ++offline_stats_.background_waits;
+  REXGPU_INFO("[offline] Waited {:.1f} ms for the background pipeline libraries of shader {:016X}",
+              ElapsedUs(start) / 1000.0, shader.ucode_data_hash());
+}
+
+void VulkanPipelineCache::ShutdownOfflineBackground() {
+  if (!offline_background_thread_) {
+    return;
+  }
+  {
+    std::lock_guard<std::mutex> lock(offline_background_mutex_);
+    offline_background_shutdown_ = true;
+  }
+  offline_background_cond_.notify_all();
+  rex::thread::Wait(offline_background_thread_.get(), false);
+  offline_background_thread_.reset();
 }
 
 void VulkanPipelineCache::PrepareOfflineLibraries() {
@@ -984,6 +1099,7 @@ void VulkanPipelineCache::PrepareOfflineLibraries() {
       if (index >= shaders.size()) {
         break;
       }
+      shaders[index]->SetOfflinePrepared();
       library_count.fetch_add(PrepareOfflineShader(*shaders[index], translator, disasm_buffer,
                                                    false));
       write_progress(done_count.fetch_add(1) + 1, false);

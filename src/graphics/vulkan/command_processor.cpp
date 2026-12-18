@@ -4623,6 +4623,13 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
       }
     }
 
+    // vulkan_offline_pipelines: not while the background thread is making their libraries.
+    if (offline_pipelines) {
+      pipeline_cache_->WaitForOfflineShaderPrepared(*vertex_shader_host);
+      if (pixel_shader) {
+        pipeline_cache_->WaitForOfflineShaderPrepared(*pixel_shader);
+      }
+    }
     // Translate the shaders now to obtain the sampler bindings.
     vertex_shader_translation = static_cast<VulkanShader::VulkanTranslation*>(
         vertex_shader_host->GetOrCreateTranslation(vertex_shader_modification.value));

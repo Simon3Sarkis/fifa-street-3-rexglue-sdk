@@ -164,11 +164,22 @@ class VulkanPipelineCache {
     std::atomic<uint64_t> optimized_links{0};
     std::atomic<uint64_t> optimized_link_us{0};
     std::atomic<uint64_t> runtime_translations{0};
+    std::atomic<uint64_t> background_waits{0};
   };
   const OfflineStats& offline_stats() const { return offline_stats_; }
   // Offline mode: make the libraries of a shader the game hands over while running (see
   // IGraphicsSystem shader preparation), on the calling thread. Returns the number made.
   uint32_t PrepareOfflineShaderNow(VulkanShader& shader);
+  // vulkan_offline_pipelines: makes the pipeline libraries of a shader the game created on the
+  // background thread (vulkan_offline_background), or now. Processor thread.
+  void PrepareOfflineShaderInBackground(VulkanShader& shader);
+  // Waits until the background thread is done with the shader, if it's working on it. Before
+  // the processor thread touches the shader's translations.
+  void WaitForOfflineShaderPrepared(VulkanShader& shader) {
+    if (shader.offline_preparing().load(std::memory_order_acquire)) {
+      WaitForOfflineShaderPreparedSlow(shader);
+    }
+  }
   void GetPipelineAndLayoutByHandle(void* handle, VkPipeline& pipeline_out,
                                     const PipelineLayoutProvider*& pipeline_layout_out,
                                     bool* is_placeholder_out = nullptr) const;
@@ -511,6 +522,14 @@ class VulkanPipelineCache {
                                            size_t sampler_count);
   bool offline_ = false;
   bool offline_vertex_fetch_ = false;
+  void WaitForOfflineShaderPreparedSlow(VulkanShader& shader);
+  void OfflineBackgroundThread();
+  void ShutdownOfflineBackground();
+  std::unique_ptr<rex::thread::Thread> offline_background_thread_;
+  std::mutex offline_background_mutex_;
+  std::condition_variable offline_background_cond_;
+  std::deque<VulkanShader*> offline_background_queue_;
+  bool offline_background_shutdown_ = false;
   uint64_t offline_vertex_fetch_template_count_ = 0;
   bool offline_dynamic_polygon_mode_ = false;
   bool offline_dynamic_depth_clamp_ = false;
