@@ -295,6 +295,11 @@ u32 XamShowMessageBoxUI_entry(u32 user_index, mapped_wstring title_ptr, mapped_w
         REX_KERNEL_MEMORY()->TranslateVirtual(button_ptr));
     buttons.push_back(rex::string::to_utf8(button));
   }
+  // The dialog is drawn over the game, so captures of the game's frames don't show it: log it.
+  std::string button_list;
+  for (const auto& b : buttons) button_list += (button_list.empty() ? "" : " | ") + b;
+  REXKRNL_INFO("XamShowMessageBoxUI: \"{}\": \"{}\" [{}] (button {} active)", title, text_str,
+               button_list, uint32_t(active_button));
 
   X_RESULT result;
   if (REXCVAR_GET(headless)) {
