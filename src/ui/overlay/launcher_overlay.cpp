@@ -45,6 +45,12 @@ REXCVAR_DEFINE_INT32(options_menu_focus_row, -1, "UI",
     .range(-1, 16)
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
+REXCVAR_DEFINE_BOOL(game_has_1080p_mode, true, "UI",
+                    "The game draws more pixels in the console's 1080p video mode. Off for games "
+                    "that draw 1280 x 720 in both (the console's scaler did the rest; Top Spin 3): "
+                    "the resolution list then offers only 1280 x 720 times the render scale.")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
 REXCVAR_DEFINE_INT32(options_menu_tab, 0, "UI",
                      "Options menu tab shown when it opens: 0 Display, 1 Graphics, 2 Controls, "
                      "3 Updates (follows the last tab used)")
@@ -1281,6 +1287,9 @@ std::vector<SettingsModel::ResolutionOption> SettingsModel::ResolutionOptions() 
   const int presets = has_render_height_ ? int(std::size(kResolutions)) : kFirstLowEndResolution;
   std::vector<ResolutionOption> out;
   for (int p = 0; p < presets; ++p) {
+    if (p == 1 && !REXCVAR_GET(game_has_1080p_mode) && resolution_index_ != 1) {
+      continue;  // the game's 1080p mode draws no more pixels than its 720p one
+    }
     // Low-end sizes only at 1x: scaled up they are just a slower way to an existing size.
     const int max_scale = p >= kFirstLowEndResolution ? 1 : kMaxRenderScale;
     for (int scale = 1; scale <= max_scale; ++scale) {
