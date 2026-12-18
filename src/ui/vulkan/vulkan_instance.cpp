@@ -10,6 +10,7 @@
  */
 
 #include <cstdlib>
+#include <deque>
 #include <sstream>
 #include <string>
 #include <unordered_map>
@@ -21,6 +22,7 @@
 #include <rex/logging.h>
 #include <rex/platform.h>
 #include <rex/ui/vulkan/instance.h>
+#include <rex/ui/vulkan/ngx.h>
 #include <rex/ui/vulkan/presenter.h>
 
 #if REX_PLATFORM_MAC
@@ -167,6 +169,14 @@ std::unique_ptr<VulkanInstance> VulkanInstance::Create(const bool with_surface,
     requested_extensions.emplace("VK_EXT_metal_surface",
                                  &vulkan_instance->extensions_.ext_EXT_metal_surface);
 #endif
+  }
+
+  // NVIDIA DLSS: what the driver's NGX core needs (when it's there).
+  std::deque<bool> ngx_extension_enabled;
+  if (const ngx::Api* ngx_api = ngx::Get()) {
+    for (const std::string& name : ngx_api->instance_extensions) {
+      requested_extensions.emplace(name, &ngx_extension_enabled.emplace_back(false));
+    }
   }
 
   std::vector<const char*> enabled_extensions;

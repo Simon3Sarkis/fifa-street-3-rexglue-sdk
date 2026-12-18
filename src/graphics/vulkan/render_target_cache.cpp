@@ -2037,6 +2037,36 @@ uint32_t VulkanRenderTargetCache::GetMaxRenderTargetHeight() const {
   return std::min(device_properties.maxFramebufferHeight, device_properties.maxImageDimension2D);
 }
 
+bool VulkanRenderTargetCache::GetLastUpdateHostTarget(uint32_t attachment,
+                                                      HostTargetView& out) const {
+  if (GetPath() != Path::kHostRenderTargets || attachment > xenos::kMaxColorRenderTargets ||
+      !(last_update_render_pass_key_.depth_and_color_used & (1 << attachment))) {
+    return false;
+  }
+  RenderTarget* const* rts = last_update_accumulated_render_targets();
+  if (!rts || !rts[attachment]) {
+    return false;
+  }
+  const auto& rt = *static_cast<const VulkanRenderTarget*>(rts[attachment]);
+  const RenderTargetKey key = rt.key();
+  out.image = rt.image();
+  out.view = rt.view_depth_color();
+  out.view_stencil = key.is_depth ? rt.view_stencil() : VK_NULL_HANDLE;
+  out.format = key.is_depth ? GetDepthVulkanFormat(key.GetDepthFormat())
+                            : GetColorVulkanFormat(key.GetColorFormat());
+  out.samples = key.msaa_samples == xenos::MsaaSamples::k2X && !msaa_2x_attachments_supported_
+                    ? VK_SAMPLE_COUNT_4_BIT
+                    : VkSampleCountFlagBits(uint32_t(1) << uint32_t(key.msaa_samples));
+  out.width = key.GetWidth() * draw_resolution_scale_x();
+  out.height =
+      GetRenderTargetHeight(key.pitch_tiles_at_32bpp, key.msaa_samples) * draw_resolution_scale_y();
+  out.edram_base_tiles = key.base_tiles;
+  out.stage_mask = rt.current_stage_mask();
+  out.access_mask = rt.current_access_mask();
+  out.layout = rt.current_layout();
+  return true;
+}
+
 RenderTargetCache::RenderTarget* VulkanRenderTargetCache::CreateRenderTarget(RenderTargetKey key) {
   const ui::vulkan::VulkanDevice* const vulkan_device = command_processor_.GetVulkanDevice();
   const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();

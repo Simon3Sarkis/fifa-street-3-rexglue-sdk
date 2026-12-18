@@ -57,6 +57,9 @@ REXCVAR_DEFINE_STRING(readback_resolve_force_size, "", "GPU",
                       "drain, so pick sizes no per-frame resolve shares. Empty disables (default).")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
+REXCVAR_DEFINE_INT32(debug_log_resolves_remaining, 0, "GPU/Debug",
+                     "Log the next N resolves, any destination (can be set while running, e.g. from an "
+                     "input script, to trace one frame together with debug_log_draws_remaining)");
 REXCVAR_DEFINE_STRING(debug_log_resolves_range, "", "GPU/Debug",
                       "Log every resolve whose destination overlaps this physical range, as "
                       "\"start-end\" in hex (first 4096)")
@@ -1250,8 +1253,13 @@ bool GetResolveInfo(const RegisterFile& regs, const memory::Memory& memory,
       }
     });
     static std::atomic<uint32_t> log_count{0};
-    if (log_range_end > log_range_start && copy_dest_extent_end > log_range_start &&
-        copy_dest_extent_start < log_range_end && log_count.fetch_add(1) < 4096) {
+    const int32_t remaining = REXCVAR_GET(debug_log_resolves_remaining);
+    if (remaining > 0) {
+      REXCVAR_SET(debug_log_resolves_remaining, remaining - 1);
+    }
+    if (remaining > 0 ||
+        (log_range_end > log_range_start && copy_dest_extent_end > log_range_start &&
+         copy_dest_extent_start < log_range_end && log_count.fetch_add(1) < 4096)) {
       REXGPU_WARN(
           "resolve in debug range: {} fmt {} edram base {} pitch {} msaa {} | {},{}-{},{} -> "
           "dest {:08X} fmt {} number {} bias {} pitch {} height {} array {} slice {} swap {} | "

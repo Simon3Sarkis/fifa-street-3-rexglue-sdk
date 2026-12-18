@@ -622,6 +622,19 @@ T SettingsModel::Setting(std::string_view name) const {
 }
 
 void SettingsModel::RestoreDefaults() {
+  LoadDefaults();
+  ApplyLive();
+  ApplyDisplay();
+  REXLOG_INFO("Options: settings restored to their defaults");
+}
+
+std::vector<SettingsModel::Row> SettingsModel::DefaultRows() const {
+  SettingsModel copy(*this);
+  copy.LoadDefaults();
+  return copy.Rows();
+}
+
+void SettingsModel::LoadDefaults() {
   // The shipped file's values (any table), else the built-in default.
   toml::table shipped;
   try {
@@ -669,9 +682,6 @@ void SettingsModel::RestoreDefaults() {
   defaults_["monitor"] = std::to_string(display_index_ + 1);  // stays
   LoadFromSettings();
   defaults_.clear();
-  ApplyLive();
-  ApplyDisplay();
-  REXLOG_INFO("Options: settings restored to their defaults");
 }
 
 void SettingsModel::ApplyLive() {
@@ -1008,6 +1018,37 @@ void SettingsModel::SaveForNextStart() {
   std::filesystem::rename(temp, config_.settings_path, ec);
   if (ec) {
     REXLOG_ERROR("Options: cannot replace {}: {}", config_.settings_path.string(), ec.message());
+  }
+  // A new render scale at the resolution preset the game runs at: the GPU's host state is rebuilt
+  // with it after the current frame (the game's own resolution still needs a restart).
+  const auto& running_preset = kResolutions[resolution_index_];
+  if (config_.reset_gpu_context &&
+      rex::cvar::Query<std::string>("resolution") == running_preset.resolution &&
+      (!has_render_height_ ||
+       rex::cvar::Query<int32_t>("render_height") == running_preset.render_height) &&
+      (rex::cvar::Query<int32_t>("draw_resolution_scale_x") != scale ||
+       rex::cvar::Query<int32_t>("draw_resolution_scale_y") != scale)) {
+    const std::string old_x = rex::cvar::GetFlagByName("draw_resolution_scale_x");
+    const std::string old_y = rex::cvar::GetFlagByName("draw_resolution_scale_y");
+    rex::cvar::SetFlagByName("draw_resolution_scale_x", std::to_string(scale));
+    rex::cvar::SetFlagByName("draw_resolution_scale_y", std::to_string(scale));
+    if (config_.reset_gpu_context()) {
+      REXLOG_INFO("Options: render scale {} applied now", scale);
+    } else {
+      rex::cvar::SetFlagByName("draw_resolution_scale_x", old_x);
+      rex::cvar::SetFlagByName("draw_resolution_scale_y", old_y);
+    }
+  }
+  // These two also apply now: new pipelines read async_shader_compilation as they are made, and
+  // the present mode is picked when the presenter reconnects to the window (a new swapchain).
+  rex::cvar::SetFlagByName("async_shader_compilation", async_shaders_index_ == 1 ? "true" : "false");
+  if (rex::cvar::Query<bool>("vulkan_allow_present_mode_immediate") == vsync) {
+    rex::cvar::SetFlagByName("vulkan_allow_present_mode_immediate", vsync ? "false" : "true");
+    rex::cvar::SetFlagByName("vulkan_allow_present_mode_mailbox", vsync ? "false" : "true");
+    if (window_) {
+      Window* window = window_;
+      window->app_context().CallInUIThreadDeferred([window]() { window->ReconnectPresenter(); });
+    }
   }
 }
 
@@ -1423,7 +1464,7 @@ std::vector<SettingsModel::Row> SettingsModel::Rows() const {
         "Exclusive fullscreen only; windowed and borderless use the desktop's rate.", false,
         std::move(rates), refresh_index_);
   }
-  add("Display", "vsync", "Vsync", "On: no tearing, slightly more latency.", true, {"Off", "On"},
+  add("Display", "vsync", "Vsync", "On: no tearing, slightly more latency.", false, {"Off", "On"},
       vsync_index_);
   if (has_aspect_) {
     std::vector<std::string> aspects;
@@ -1482,7 +1523,7 @@ std::vector<SettingsModel::Row> SettingsModel::Rows() const {
   add("Performance", "new_shaders", "New shaders",
       "At once: built when first seen, a short hitch if it takes long. Background: no hitch, but "
       "the object can appear a moment late.",
-      true, {"At once", "In background"}, async_shaders_index_);
+      false, {"At once", "In background"}, async_shaders_index_);
   add("Graphics", "anti_aliasing", "Anti-aliasing", "Smooths jagged edges; a little softer.",
       false, {"Off", "FXAA", "FXAA extreme"}, fxaa_index_);
   add("Graphics", "texture_filtering", "Texture filtering",
@@ -2053,7 +2094,7 @@ void LauncherDialog::OnDraw(ImGuiIO& io) {
       ApplyDisplay();
     }
 
-    row_label("Vsync", Applies::kRestart);
+    row_label("Vsync", Applies::kNow);
     DrawCombo("##vsync", vsync_index_,
               {{"Off", "Lowest latency; the picture may tear."},
                {"On", "No tearing; slightly more latency."}},
@@ -2221,7 +2262,7 @@ void LauncherDialog::OnDraw(ImGuiIO& io) {
                   true, field_w)) {
       ApplyLive();
     }
-    row_label("New shaders", Applies::kRestart);
+    row_label("New shaders", Applies::kNow);
     DrawCombo("##newshaders", async_shaders_index_,
               {{"Build at once", "A shader the game hasn't used before is built before its frame is "
                                  "shown: nothing is ever missing, but a slow driver can hitch."},

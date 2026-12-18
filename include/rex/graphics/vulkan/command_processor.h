@@ -150,6 +150,10 @@ class VulkanCommandProcessor : public CommandProcessor {
   void InvalidateGpuMemory() override;
   void InitializeShaderStorage(const std::filesystem::path& cache_root, uint32_t title_id,
                                bool blocking) override;
+  bool RequestContextReset() override {
+    context_reset_requested_ = true;
+    return true;
+  }
 
   ui::vulkan::VulkanDevice* GetVulkanDevice() const {
     return static_cast<const ui::vulkan::VulkanProvider*>(graphics_system_->provider())
@@ -266,6 +270,11 @@ class VulkanCommandProcessor : public CommandProcessor {
  protected:
   bool SetupContext() override;
   void ShutdownContext() override;
+  // RequestContextReset, at the end of a swap.
+  void ResetContext();
+  std::atomic<bool> context_reset_requested_{false};
+  std::filesystem::path shader_storage_root_;
+  uint32_t shader_storage_title_id_ = 0;
 
   void WriteRegister(uint32_t index, uint32_t value) override;
   void WriteRegistersFromMem(uint32_t start_index, uint32_t* base, uint32_t num_registers) override;
@@ -288,6 +297,29 @@ class VulkanCommandProcessor : public CommandProcessor {
 
  private:
   friend class VulkanTextureCache;
+
+  // Temporal upscaling (NVIDIA DLSS), command_processor_upscaler.cpp: the scene's depth, stencil
+  // object ids and the HUD are captured during the frame, the scene is jittered, and at the swap
+  // the scene (without the HUD) is upscaled and the HUD drawn over it.
+  struct Upscaler;
+  struct UpscalerDeleter {
+    void operator()(Upscaler* upscaler) const;
+  };
+  std::unique_ptr<Upscaler, UpscalerDeleter> upscaler_;
+  bool upscaler_jitter_draw_ = false;
+  // Before a draw's state is set up. Returns the original RB_BLENDCONTROL0 in blend_restore when
+  // it replaced it for this draw (the scene composite, without the HUD under it).
+  void UpscalerOnDraw(const Shader& vertex_shader, const Shader* pixel_shader,
+                      bool& blend_replaced, uint32_t& blend_restore);
+  void UpscalerJitterViewport(VkViewport& viewport) const;
+  // Before a resolve.
+  void UpscalerOnResolve();
+  void UpscalerCaptureDepth();
+  // At the swap, in a submission: the frame's picture (source, its active size) upscaled with the
+  // HUD over it. False when this frame isn't upscaled (the source is shown as it is).
+  bool UpscalerEvaluate(VkImageView source_view, uint32_t width, uint32_t height,
+                        VkImageView& view_out, uint32_t& width_out, uint32_t& height_out);
+  void UpscalerShutdown();
 
   struct CommandBuffer {
     VkCommandPool pool;
