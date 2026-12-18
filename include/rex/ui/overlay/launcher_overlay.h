@@ -38,6 +38,12 @@ class SettingsModel {
     // In game: applies the aspect_ratio cvar now (the game's own wide-picture setup). When set, a new
     // picture shape applies at once instead of at the next start.
     std::function<void()> apply_aspect_ratio;
+    // The aspect_ratio values offered ("16:9", "auto", "16:10", "21:9", "32:9"); empty = all. A saved
+    // value not in the list shows as the first one.
+    std::vector<std::string> aspect_values;
+    // That row's label and help line; empty = the built-in ones.
+    std::string aspect_label;
+    std::string aspect_help;
   };
   // One setting for a game's own menu: short texts, its choices and the current one.
   struct Row {
@@ -140,6 +146,8 @@ class SettingsModel {
   bool has_button_pictures_ = false;  // the game defines the button_pictures cvar
   int button_pictures_index_ = 0;     // see kButtonPictures
   bool has_aspect_ = false;    // the game defines the aspect_ratio cvar
+  std::vector<int> aspect_rows_;  // the kAspects offered (Config::aspect_values), in order
+  int AspectRow() const;          // aspect_index_ in aspect_rows_ (0 if not offered)
   bool has_render_height_ = false;  // the game defines render_height (low-end sizes)
   // Frames per second (60 as on the console); 0 = match the display, -1 = automatic: 60, or the
   // nearest rate above that is even on the display (frame_rate_even)
@@ -238,6 +246,11 @@ class LauncherDialog final : public ImGuiDialog, public SettingsModel {
       std::string cvar;    // "keybind_right_trigger"
     };
     std::vector<KeyBinding> key_bindings;
+    // As SettingsModel::Config: the aspect_ratio values offered (empty = all), that row's label
+    // and help.
+    std::vector<std::string> aspect_values;
+    std::string aspect_label;
+    std::string aspect_help;
   };
   using CheckGameCallback = std::function<GameCheck(const std::filesystem::path&)>;
   using PlayCallback = std::function<void(const std::filesystem::path& game_path)>;
