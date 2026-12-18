@@ -21,6 +21,7 @@ set(REXSYSTEM_SOURCES
     xobject.cpp
     xmodule.cpp
     guest_path.cpp
+    guest_shader_setup.cpp
 
     # Utilities
     util/object_table.cpp
