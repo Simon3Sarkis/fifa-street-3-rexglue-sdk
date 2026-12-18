@@ -193,6 +193,13 @@ class LauncherDialog final : public ImGuiDialog, public SettingsModel {
     // progress goes.
     std::function<std::vector<std::string>(const std::filesystem::path& game_path)>
         build_shaders_args;
+    // Setup flow (with build_shaders_args): once the game checks out, its shaders are prepared
+    // right away, with the progress under the game, unless this says they already are; Play
+    // waits for it. shaders_built is called when a build ends well.
+    std::function<bool(const std::filesystem::path& game_path)> shaders_ready;
+    std::function<void(const std::filesystem::path& game_path)> shaders_built;
+    // The Play button's text ("PLAY" when empty).
+    std::string play_label;
   };
   using CheckGameCallback = std::function<GameCheck(const std::filesystem::path&)>;
   using PlayCallback = std::function<void(const std::filesystem::path& game_path)>;

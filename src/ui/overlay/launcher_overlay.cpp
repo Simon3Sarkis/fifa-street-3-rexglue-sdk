@@ -777,6 +777,9 @@ void LauncherDialog::PollShaderBuild() {
   std::error_code ec;
   std::filesystem::remove(build.progress_file, ec);
   build.ok = exit_code == 0;
+  if (build.ok && options_.shaders_built) {
+    options_.shaders_built(game_path_);
+  }
   build.message = !build.ok        ? std::string("The build failed (see the logs folder)")
                   : build.total > 0 ? fmt::format("Ready: {} built for this PC", build.total)
                                     : std::string("Ready");
@@ -1946,6 +1949,42 @@ void LauncherDialog::OnDraw(ImGuiIO& io) {
   ImGui::PopFont();
   ImGui::PopTextWrapPos();
   ImGui::PopStyleColor();
+  // Setup flow: the shaders, prepared as soon as the game checks out.
+  if (options_.shaders_ready && options_.build_shaders_args && game_check_.ok) {
+    PollShaderBuild();
+    if (!shader_build_ && !played_ && !options_.shaders_ready(game_path_)) {
+      StartShaderBuild();
+    }
+    row_label("Shaders");
+    const bool running = shader_build_ && shader_build_->process;
+    if (running) {
+      const float part = shader_build_->total
+                             ? float(shader_build_->done) / float(shader_build_->total)
+                             : 0.0f;
+      const std::string text =
+          shader_build_->total
+              ? fmt::format("Preparing every shader for this PC: {} of {}", shader_build_->done,
+                            shader_build_->total)
+              : std::string("Reading the game's files");
+      ImGui::PushStyleColor(ImGuiCol_PlotHistogram, kAccent);
+      ImGui::ProgressBar(part, ImVec2(field_w, ImGui::GetFrameHeight()), text.c_str());
+      ImGui::PopStyleColor();
+    } else {
+      const bool ok = !shader_build_ || shader_build_->ok;
+      const std::string text = !shader_build_ ? std::string("Prepared for this PC")
+                               : shader_build_->ok
+                                   ? shader_build_->message
+                                   : shader_build_->message +
+                                         ". You can still play: shaders are then built as the "
+                                         "game first needs them.";
+      ImGui::AlignTextToFramePadding();
+      ImGui::PushStyleColor(ImGuiCol_Text, ok ? kGood : kBad);
+      ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + field_w);
+      ImGui::TextUnformatted(text.c_str());
+      ImGui::PopTextWrapPos();
+      ImGui::PopStyleColor();
+    }
+  }
   }
 
   // Settings, one tab per area. The body has a fixed height so the panel doesn't jump between tabs.
@@ -2554,7 +2593,10 @@ void LauncherDialog::OnDraw(ImGuiIO& io) {
   ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, button_h * 0.5f);
   ImGui::PushFont(font_display, (condensed ? 33.0f : 22.0f) * s);
   bool play =
-      ImGui::Button(options_.in_game ? "BACK TO GAME" : "PLAY", ImVec2(play_w, button_h));
+      ImGui::Button(options_.in_game                 ? "BACK TO GAME"
+                    : options_.play_label.empty() ? "PLAY"
+                                                  : options_.play_label.c_str(),
+                    ImVec2(play_w, button_h));
   if (const int autoplay_ms = REXCVAR_GET(launcher_autoplay_ms); autoplay_ms > 0) {
     if (first_frame_) {
       shown_time_ = ImGui::GetTime();
