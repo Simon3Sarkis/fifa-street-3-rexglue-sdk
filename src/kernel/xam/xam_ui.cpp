@@ -19,6 +19,9 @@
 
 REXCVAR_DEFINE_BOOL(headless, false, "Kernel",
                     "Don't display any UI, using defaults for prompts as needed");
+REXCVAR_DEFINE_STRING(xam_keyboard_test_text, "", "Kernel",
+                      "Test runs: the keyboard UI returns this text at once, as if typed and "
+                      "confirmed (empty = show the keyboard dialog)");
 #include <rex/kernel/xam/private.h>
 #include <rex/hook.h>
 #include <rex/types.h>
@@ -443,7 +446,16 @@ u32 XamShowKeyboardUI_entry(u32 user_index, u32 flags, mapped_wstring default_te
   auto buffer_size = static_cast<size_t>(buffer_length) * 2;
 
   X_RESULT result;
-  if (REXCVAR_GET(headless)) {
+  if (!REXCVAR_GET(xam_keyboard_test_text).empty()) {
+    // Test runs: answer at once with the given text, as if typed and confirmed.
+    auto text = rex::string::to_utf16(REXCVAR_GET(xam_keyboard_test_text));
+    auto run = [buffer, buffer_length, text]() -> X_RESULT {
+      rex::string::copy_and_swap_truncating(buffer, text, buffer_length);
+      return X_ERROR_SUCCESS;
+    };
+    REXKRNL_INFO("XamShowKeyboardUI: answered with xam_keyboard_test_text");
+    result = xeXamDispatchHeadless(run, overlapped.guest_address());
+  } else if (REXCVAR_GET(headless)) {
     auto run = [default_text, buffer, buffer_length, buffer_size]() -> X_RESULT {
       // Redirect default_text back into the buffer.
       if (!default_text) {
