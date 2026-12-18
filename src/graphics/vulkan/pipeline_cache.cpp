@@ -3777,8 +3777,11 @@ void VulkanPipelineCache::CreationThread(size_t thread_index) {
     const double create_ms = std::chrono::duration<double, std::milli>(
                                  std::chrono::steady_clock::now() - create_start)
                                  .count();
-    if (create_ms >= 5.0) {
-      REXGPU_INFO("[first use] background pipeline took {:.1f} ms", create_ms);
+    // Every pipeline built here was missing from the prepared set: name it so a recipe can add it.
+    {
+      const PipelineDescription& d = creation_arguments.pipeline->first;
+      REXGPU_INFO("[first use] background pipeline took {:.1f} ms (pipeline {:016X}, VS {:016X}, PS {:016X})",
+                  create_ms, d.GetHash(), d.vertex_shader_hash, d.pixel_shader_hash);
     }
     if (!created) {
       bool has_placeholder =
