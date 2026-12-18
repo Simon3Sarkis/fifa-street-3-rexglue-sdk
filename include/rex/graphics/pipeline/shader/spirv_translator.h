@@ -317,6 +317,9 @@ class SpirvShaderTranslator : public ShaderTranslator {
 
     // vulkan_offline_pipelines: interpolators the vertex shader writes (0...N-1).
     uint32_t vs_interpolator_count;
+    // vulkan_offline_pipelines: pixel shader inputs sampled at the centroid (with multisampling),
+    // chosen in the shader rather than by the translation.
+    uint32_t ps_interpolators_centroid;
   };
 
   enum ConstantBuffer : uint32_t {
@@ -890,6 +893,7 @@ class SpirvShaderTranslator : public ShaderTranslator {
     kSystemConstantEdramRTClamp,
     kSystemConstantEdramBlendConstant,
     kSystemConstantVsInterpolatorCount,
+    kSystemConstantPsInterpolatorsCentroid,
   };
   spv::Id uniform_system_constants_;
   spv::Id uniform_float_constants_;

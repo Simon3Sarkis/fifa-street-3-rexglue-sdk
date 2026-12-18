@@ -487,7 +487,7 @@ VkPipeline VulkanPipelineCache::GetOrCreateOfflineLibrary(
       offline_stats_.runtime_libraries.fetch_add(1, std::memory_order_relaxed);
       offline_stats_.runtime_library_us.fetch_add(us, std::memory_order_relaxed);
       if (type == OfflineLibraryType::kPreRasterization ||
-          type == OfflineLibraryType::kFragmentShader) {
+          (type == OfflineLibraryType::kFragmentShader && ci.stageCount)) {
         // A shader compile while playing: counted with the pipelines built during play.
         VulkanCommandProcessor::frame_work_.pipelines_created.fetch_add(1,
                                                                         std::memory_order_relaxed);
@@ -792,6 +792,16 @@ void VulkanPipelineCache::PrepareOfflineLibraries() {
       GetOrCreateOfflineLibrary(OfflineLibraryType::kVertexInput, description, creation_arguments,
                                 false);
     }
+  }
+  // The fragment shader library of draws without a pixel shader (depth only, or no
+  // rasterization; sample rate shading is only for the float24 depth modes, not offline).
+  {
+    PipelineCreationArguments creation_arguments;
+    PipelineDescription description;
+    description.render_pass_key.msaa_samples = xenos::MsaaSamples::k1X;
+    description.render_pass_key.depth_and_color_used = 0b1;
+    GetOrCreateOfflineLibrary(OfflineLibraryType::kFragmentShader, description,
+                              creation_arguments, false);
   }
   if (shaders.empty()) {
     return;
