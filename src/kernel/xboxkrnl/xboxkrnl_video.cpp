@@ -33,6 +33,14 @@
 #include <rex/system/xtypes.h>
 #include <rex/ui/flags.h>
 
+// A game that draws some scenes every second vblank (D3D present interval 2) can show them at the full
+// frame rate when the guest vblank runs at a multiple of it and the game's interval 1 becomes 2 (the game's
+// own hook does that). The video mode the game sees reports the multiplied rate too.
+REXCVAR_DEFINE_INT32(vblank_rate_multiplier, 1, "Display",
+                     "Guest vblanks per frame of video_mode_refresh_rate (1 = as on the console)")
+    .range(1, 4)
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
 namespace {
 // Display gamma type: 0 - linear, 1 - sRGB (CRT), 2 - BT.709 (HDTV), 3 - power
 constexpr uint32_t kDisplayGammaType = 2;
@@ -84,7 +92,8 @@ uint32_t GetConfiguredVideoModeHeight() {
 }
 
 float GetConfiguredVideoModeRefreshRate() {
-  double refresh_rate_hz = std::clamp(REXCVAR_GET(video_mode_refresh_rate), 24.0, 240.0);
+  double refresh_rate_hz = std::clamp(REXCVAR_GET(video_mode_refresh_rate), 24.0, 240.0) *
+                           double(std::clamp(REXCVAR_GET(vblank_rate_multiplier), 1, 4));
   return float(refresh_rate_hz);
 }
 
