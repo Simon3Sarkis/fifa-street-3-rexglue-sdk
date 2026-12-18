@@ -102,6 +102,9 @@ class InputScript {
   int64_t wait_begin_ms_ = 0;
   int64_t last_probe_ms_ = 0;
   bool probe_matched_ = false;
+  // Last probe result for the timeout log: count, reads that failed, last colour read.
+  uint32_t probe_count_ = 0, probe_failed_ = 0;
+  uint8_t probe_last_[3] = {};
   int64_t epoch_ms_ = 0;
   std::mutex mutex_;
   struct UserState {
