@@ -57,6 +57,10 @@ REXCVAR_DEFINE_INT32(
     .range(-1, 32)
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
+REXCVAR_DEFINE_BOOL(log_first_use_pipelines, false, "GPU/Vulkan",
+                    "Log every pipeline the game first draws with that wasn't built before "
+                    "(numbered, with its shader hashes): counts first-use builds for shader "
+                    "preparation tests");
 REXCVAR_DEFINE_BOOL(vulkan_async_in_background, false, "GPU/Vulkan",
                     "async_shader_compilation: never wait for a pipeline. A draw whose pipeline "
                     "isn't built yet is left out until it is, and the frame is shown without it "
@@ -1347,6 +1351,12 @@ bool VulkanPipelineCache::ConfigurePipeline(
   }
 
   // Create the pipeline if not already existing.
+  if (REXCVAR_GET(log_first_use_pipelines)) {
+    static uint32_t first_use_count = 0;
+    REXGPU_INFO("[first use] pipeline {} built at its first draw: vs {:016X} ps {:016X}",
+                ++first_use_count, description.vertex_shader_hash,
+                description.pixel_shader_hash);
+  }
   auto& pipeline = *pipelines_.emplace(description, Pipeline()).first;
   PipelineCreationArguments creation_arguments_real;
   if (!TryGetPipelineCreationArgumentsForDescription(description, &pipeline,
