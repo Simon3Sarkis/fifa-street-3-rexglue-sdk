@@ -94,6 +94,14 @@ REXCVAR_DEFINE_BOOL(clear_memory_page_state, false, "GPU",
 REXCVAR_DEFINE_BOOL(draw_resolution_scaled_texture_offsets, true, "GPU/Shader",
                     "Scale texture offsets with draw resolution");
 
+REXCVAR_DEFINE_BOOL(draw_resolution_scaled_pixel_position_center, false, "GPU/Shader",
+                    "With resolution scaling, give pixel shaders the guest position of the host pixel's "
+                    "centre ((host + 0.5) / scale - 0.5) as the pixel position (VPOS) instead of "
+                    "host / scale. A game that samples a screen texture at VPOS + 0.5 then reads the host "
+                    "texel under the pixel instead of one (3x) or half a (2x) host row/column further "
+                    "down/right, which crosses into the next predicated tile at the tile's last host row "
+                    "(GRAW 2: dark line at 4K rows 767/1535). No effect at 1x.");
+
 REXCVAR_DEFINE_BOOL(occlusion_query_enable, true, "GPU", "Enable host occlusion query handling")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 

@@ -563,6 +563,8 @@ class SpirvShaderTranslator : public ShaderTranslator {
 
   // Returns UINT32_MAX if PsParamGen doesn't need to be written.
   uint32_t GetPsParamGenInterpolator() const;
+  // floor(host FragCoord) of one axis -> the guest pixel position for ps_param_gen (before the sign bits).
+  spv::Id ScaledPixelPositionToGuest(spv::Id floored_host, uint32_t resolution_scale);
 
   // Must be called before emitting any SPIR-V operations that must be in a
   // block in translator callbacks to ensure that if the last instruction added
