@@ -2846,13 +2846,16 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontb
       REXCVAR_SET(debug_log_frame_timing, REXCVAR_GET(debug_log_frame_timing) - 1);
       REXGPU_INFO(
           "[frame cpu] {} interval_us={} wait_reg_mem_us={} no_commands_us={} gpu_fence_us={} "
-          "swap_us={} submit_us={} thread_cpu_us={} draws={} copies={} texture_loads={} "
+          "swap_us={} submit_us={} (replay {} queue_lock {} call {}) thread_cpu_us={} draws={} "
+          "copies={} texture_loads={} "
           "upload_kb={} pipelines={} vblank_phase_us={}",
           frame_current_,
           std::chrono::duration_cast<std::chrono::microseconds>(now - last_swap).count(),
           delta[uint32_t(WaitStat::kWaitRegMem)], delta[uint32_t(WaitStat::kIdleNoCommands)],
           delta[uint32_t(WaitStat::kGpuFence)], delta[uint32_t(WaitStat::kSwap)],
-          delta[uint32_t(WaitStat::kSubmit)], thread_cpu_us - last_thread_cpu_us,
+          delta[uint32_t(WaitStat::kSubmit)], delta[uint32_t(WaitStat::kSubmitReplay)],
+          delta[uint32_t(WaitStat::kSubmitQueueLock)], delta[uint32_t(WaitStat::kSubmitCall)],
+          thread_cpu_us - last_thread_cpu_us,
           frame_work_.draws.exchange(0), frame_work_.copies.exchange(0),
           frame_work_.texture_loads.exchange(0), frame_work_.upload_bytes.exchange(0) >> 10,
           frame_work_.pipelines_created.exchange(0),
