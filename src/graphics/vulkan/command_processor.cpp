@@ -4598,17 +4598,10 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
                                                    *pixel_shader, ps_interpolator_mask,
                                                    ps_param_gen_pos, normalized_depth_control)
                                              : SpirvShaderTranslator::Modification(0);
-    offline_ps_interpolators_centroid_ = 0;
     if (offline_pipelines) {
       vertex_shader_modification.vertex.offline = 1;
       if (pixel_shader) {
         pixel_shader_modification.pixel.offline = 1;
-        if (GetVulkanDevice()->properties().sampleRateShading) {
-          // Centroid sampling chosen in the shader (see the system constant).
-          offline_ps_interpolators_centroid_ =
-              pixel_shader_modification.pixel.interpolators_centroid;
-          pixel_shader_modification.pixel.interpolators_centroid = 0;
-        }
       }
     }
 
@@ -8570,8 +8563,6 @@ void VulkanCommandProcessor::UpdateSystemConstantValues(
   // vulkan_offline_pipelines: pixel shader inputs from this index on are zero.
   dirty |= system_constants_.vs_interpolator_count != offline_vs_interpolator_count_;
   system_constants_.vs_interpolator_count = offline_vs_interpolator_count_;
-  dirty |= system_constants_.ps_interpolators_centroid != offline_ps_interpolators_centroid_;
-  system_constants_.ps_interpolators_centroid = offline_ps_interpolators_centroid_;
 
   // Conversion to host normalized device coordinates.
   for (uint32_t i = 0; i < 3; ++i) {

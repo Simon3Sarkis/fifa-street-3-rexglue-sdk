@@ -310,8 +310,6 @@ void SpirvShaderTranslator::StartTranslation() {
       {"edram_rt_clamp", offsetof(SystemConstants, edram_rt_clamp), type_float4_array_4},
       {"edram_blend_constant", offsetof(SystemConstants, edram_blend_constant), type_float4_},
       {"vs_interpolator_count", offsetof(SystemConstants, vs_interpolator_count), type_uint_},
-      {"ps_interpolators_centroid", offsetof(SystemConstants, ps_interpolators_centroid),
-       type_uint_},
   };
   id_vector_temp_.clear();
   id_vector_temp_.reserve(rex::countof(system_constants));
@@ -3185,9 +3183,6 @@ void SpirvShaderTranslator::StartFragmentShaderInMain() {
   // vulkan_offline_pipelines: the vertex shader of the draw is not known at translation time, the
   // inputs it doesn't write read as 0, as with the stock vertex/pixel mask intersection.
   spv::Id offline_vs_interpolator_count = spv::NoResult;
-  // Centroid sampling (with multisampling) chosen per draw too, from a system constant, where
-  // interpolateAtCentroid is available (sampleRateShading).
-  spv::Id offline_ps_interpolators_centroid = spv::NoResult;
   if (GetSpirvShaderModification().pixel.offline && interpolator_mask) {
     id_vector_temp_.clear();
     id_vector_temp_.push_back(builder_->makeIntConstant(kSystemConstantVsInterpolatorCount));
@@ -3195,15 +3190,6 @@ void SpirvShaderTranslator::StartFragmentShaderInMain() {
         builder_->createAccessChain(spv::StorageClassUniform, uniform_system_constants_,
                                     id_vector_temp_),
         spv::NoPrecision);
-    if (features_.sample_rate_shading) {
-      builder_->addCapability(spv::CapabilityInterpolationFunction);
-      id_vector_temp_.clear();
-      id_vector_temp_.push_back(builder_->makeIntConstant(kSystemConstantPsInterpolatorsCentroid));
-      offline_ps_interpolators_centroid = builder_->createLoad(
-          builder_->createAccessChain(spv::StorageClassUniform, uniform_system_constants_,
-                                      id_vector_temp_),
-          spv::NoPrecision);
-    }
   }
   for (uint32_t i = 0; i < register_count(); ++i) {
     if (i == param_gen_interpolator) {
@@ -3214,22 +3200,6 @@ void SpirvShaderTranslator::StartFragmentShaderInMain() {
     spv::Id register_value = const_float4_0_;
     if (i < xenos::kMaxInterpolators && (interpolator_mask & (UINT32_C(1) << i))) {
       register_value = builder_->createLoad(input_output_interpolators_[i], spv::NoPrecision);
-      if (offline_ps_interpolators_centroid != spv::NoResult) {
-        id_vector_temp_.clear();
-        id_vector_temp_.push_back(input_output_interpolators_[i]);
-        spv::Id centroid_value =
-            builder_->createBuiltinCall(type_float4_, ext_inst_glsl_std_450_,
-                                        GLSLstd450InterpolateAtCentroid, id_vector_temp_);
-        register_value = builder_->createTriOp(
-            spv::OpSelect, type_float4_,
-            builder_->createBinOp(
-                spv::OpINotEqual, type_bool_,
-                builder_->createBinOp(spv::OpBitwiseAnd, type_uint_,
-                                      offline_ps_interpolators_centroid,
-                                      builder_->makeUintConstant(UINT32_C(1) << i)),
-                const_uint_0_),
-            centroid_value, register_value);
-      }
       if (offline_vs_interpolator_count != spv::NoResult) {
         register_value = builder_->createTriOp(
             spv::OpSelect, type_float4_,
