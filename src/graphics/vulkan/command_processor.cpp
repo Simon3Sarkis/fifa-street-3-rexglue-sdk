@@ -134,7 +134,9 @@ REXCVAR_DEFINE_STRING(ui_squeeze_vs, "", "GPU",
                       "only that pixel shader's draws. HASH:m "
                       "says where its position transform is, for ui_wide_fill / ui_wide_hud: e = an "
                       "element's matrix in c12-c15 (row vectors), t = row vectors in c0-c3, s = screen "
-                      "rows in c0 (clip x = dot(c0, pos)), p = positions in clip space; none = centred only")
+                      "rows in c0 (clip x = dot(c0, pos)), p = positions in clip space, f = pictures (full-frame "
+                      "copies of the GPU's own frames drawn across, others squeezed around the frame's "
+                      "centre); none = centred only")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_BOOL(ui_wide_fill, false, "GPU",
                     "Set by the game's code, not a setting: with ui_squeeze_x, 2D draws as wide as the "
@@ -4561,11 +4563,37 @@ void VulkanCommandProcessor::PlaceUiDraw(const Shader& vertex_shader, char mode,
                                          float& a, float& b) {
   a = squeeze;
   b = 0.0f;
+  const uint32_t* r = register_file_->values;
+  if (mode == 'f') {
+    // A picture drawn into the frame (f = full-frame pictures and their small inserts). One that fills the
+    // frame and was resolved from the GPU's own (scaled) render targets is a copy of a frame already laid
+    // out for the wide picture: drawn across it as it is (a loading screen shown from a capture of itself,
+    // a menu over a captured frame). Others (pictures from files, small inserts) keep the 16:9 shape and
+    // their place in the frame: squeezed around the frame's centre, not their own viewport's.
+    float vp_scale, vp_offset;
+    std::memcpy(&vp_scale, &r[XE_GPU_REG_PA_CL_VPORT_XSCALE], 4);
+    std::memcpy(&vp_offset, &r[XE_GPU_REG_PA_CL_VPORT_XOFFSET], 4);
+    const float pitch = float(r[XE_GPU_REG_RB_SURFACE_INFO] & 0x3FFF);
+    vp_scale = std::abs(vp_scale);
+    const bool full_frame = pitch > 0.0f && std::abs(vp_scale * 2.0f - pitch) <= 2.0f &&
+                            std::abs(vp_offset - pitch * 0.5f) <= 2.0f;
+    if (full_frame) {
+      const Shader* ps = active_pixel_shader();
+      if (ps && !ps->texture_bindings().empty() &&
+          texture_cache_->IsActiveTextureResolutionScaled(ps->texture_bindings()[0].fetch_constant)) {
+        a = 1.0f;
+      }
+      return;
+    }
+    if (pitch > 0.0f && vp_scale > 0.0f) {
+      b = (pitch * 0.5f - vp_offset) * (1.0f - squeeze) / vp_scale;
+    }
+    return;
+  }
   const bool fill = REXCVAR_GET(ui_wide_fill), hud = REXCVAR_GET(ui_wide_hud);
   if (mode == 'c' || (!fill && !hud)) {
     return;
   }
-  const uint32_t* r = register_file_->values;
   auto c = [r](uint32_t i) {
     float v;
     std::memcpy(&v, &r[XE_GPU_REG_SHADER_CONSTANT_000_X + i], 4);
