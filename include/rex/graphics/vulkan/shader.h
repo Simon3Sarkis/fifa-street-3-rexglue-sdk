@@ -10,6 +10,7 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
+#include <atomic>
 #include <cstdint>
 
 #include <rex/graphics/pipeline/shader/spirv.h>
@@ -51,6 +52,23 @@ class VulkanShader : public SpirvShader {
   void SetTextureBindingLayoutUserUID(size_t uid) { texture_binding_layout_user_uid_ = uid; }
   void SetSamplerBindingLayoutUserUID(size_t uid) { sampler_binding_layout_user_uid_ = uid; }
 
+  // vulkan_offline_vertex_fetch (owned by the pipeline cache): for a vertex shader, the shader with
+  // its vertex fetch fields cleared that is translated in its place (nullptr if none), and whether
+  // this shader is such a template itself.
+  VulkanShader* offline_vertex_fetch_template() const { return offline_vertex_fetch_template_; }
+  bool offline_vertex_fetch_template_known() const { return offline_vertex_fetch_template_known_; }
+  void SetOfflineVertexFetchTemplate(VulkanShader* template_shader) {
+    offline_vertex_fetch_template_ = template_shader;
+    offline_vertex_fetch_template_known_ = true;
+  }
+  // vulkan_offline_pipelines: the shader's pipeline libraries are being made on the background
+  // thread (its translations must not be touched until it's done), and whether they were made.
+  std::atomic<bool>& offline_preparing() { return offline_preparing_; }
+  bool offline_prepared() const { return offline_prepared_; }
+  void SetOfflinePrepared() { offline_prepared_ = true; }
+  bool is_offline_vertex_fetch_template() const { return is_offline_vertex_fetch_template_; }
+  void SetIsOfflineVertexFetchTemplate() { is_offline_vertex_fetch_template_ = true; }
+
  protected:
   Translation* CreateTranslationInstance(uint64_t modification) override;
 
@@ -60,6 +78,12 @@ class VulkanShader : public SpirvShader {
   std::atomic_flag binding_layout_user_uids_set_up_ = ATOMIC_FLAG_INIT;
   size_t texture_binding_layout_user_uid_ = 0;
   size_t sampler_binding_layout_user_uid_ = 0;
+
+  VulkanShader* offline_vertex_fetch_template_ = nullptr;
+  bool offline_vertex_fetch_template_known_ = false;
+  bool is_offline_vertex_fetch_template_ = false;
+  std::atomic<bool> offline_preparing_{false};
+  bool offline_prepared_ = false;
 };
 
 }  // namespace rex::graphics::vulkan

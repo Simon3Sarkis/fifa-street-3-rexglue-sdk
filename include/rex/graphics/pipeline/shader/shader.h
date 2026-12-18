@@ -426,6 +426,9 @@ struct ParsedVertexFetchInstruction {
   // The previous fetch source and constant data will be populated.
   bool is_mini_fetch = false;
 
+  // Index of the instruction in the microcode (3 dwords each), when known.
+  uint32_t instruction_offset = UINT32_MAX;
+
   // True if the instruction is predicated on the specified
   // predicate_condition.
   bool is_predicated = false;
@@ -836,6 +839,11 @@ class Shader {
   size_t ucode_dword_count() const { return ucode_data_.size(); }
 
   bool is_ucode_analyzed() const { return is_ucode_analyzed_; }
+  // Offsets (in 3-dword instructions, ascending) of the vertex fetch instructions, after the
+  // analysis.
+  const std::vector<uint32_t>& vertex_fetch_instruction_offsets() const {
+    return vertex_fetch_instruction_offsets_;
+  }
   // ucode_disasm_buffer is temporary storage for disassembly (provided
   // externally so it won't need to be reallocated for every shader).
   void AnalyzeUcode(string::StringBuffer& ucode_disasm_buffer);
@@ -1004,6 +1012,7 @@ class Shader {
 
   std::string ucode_disassembly_;
   std::vector<VertexBinding> vertex_bindings_;
+  std::vector<uint32_t> vertex_fetch_instruction_offsets_;
   std::vector<TextureBinding> texture_bindings_;
   ConstantRegisterMap constant_register_map_ = {};
   std::set<uint32_t> label_addresses_;

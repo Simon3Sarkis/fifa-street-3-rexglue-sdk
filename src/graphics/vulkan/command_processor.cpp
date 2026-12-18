@@ -2388,6 +2388,10 @@ void VulkanCommandProcessor::ShutdownContext() {
     dfn.vkDestroyPipelineLayout(device, pipeline_layout_pair.second.GetPipelineLayout(), nullptr);
   }
   pipeline_layouts_.clear();
+  for (VkPipelineLayout offline_layout : offline_library_pipeline_layouts_) {
+    dfn.vkDestroyPipelineLayout(device, offline_layout, nullptr);
+  }
+  offline_library_pipeline_layouts_.clear();
   for (const auto& descriptor_set_layout_pair : descriptor_set_layouts_textures_) {
     dfn.vkDestroyDescriptorSetLayout(device, descriptor_set_layout_pair.second, nullptr);
   }
@@ -4055,7 +4059,11 @@ const VulkanPipelineCache::PipelineLayoutProvider* VulkanCommandProcessor::GetPi
   VkPipelineLayoutCreateInfo pipeline_layout_create_info;
   pipeline_layout_create_info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
   pipeline_layout_create_info.pNext = nullptr;
-  pipeline_layout_create_info.flags = 0;
+  // vulkan_offline_pipelines links pipelines from libraries with their own partial layouts.
+  pipeline_layout_create_info.flags =
+      (pipeline_cache_ && pipeline_cache_->IsOffline())
+          ? VK_PIPELINE_LAYOUT_CREATE_INDEPENDENT_SETS_BIT_EXT
+          : 0;
   pipeline_layout_create_info.setLayoutCount = uint32_t(rex::countof(descriptor_set_layouts));
   pipeline_layout_create_info.pSetLayouts = descriptor_set_layouts;
   pipeline_layout_create_info.pushConstantRangeCount = 0;
@@ -4075,6 +4083,45 @@ const VulkanPipelineCache::PipelineLayoutProvider* VulkanCommandProcessor::GetPi
                             descriptor_set_layout_textures_pixel));
   // unordered_map insertion doesn't invalidate element references.
   return &emplaced_pair.first->second;
+}
+
+VkPipelineLayout VulkanCommandProcessor::CreateOfflineLibraryPipelineLayout(bool is_vertex,
+                                                                          size_t texture_count,
+                                                                          size_t sampler_count) {
+  // vulkan_offline_pipelines: the layout of a pre-rasterization (is_vertex) or fragment shader
+  // library, with the texture set of the other stage left out (independent sets). Called by the
+  // pipeline cache under its lock, also from its library threads at start.
+  std::lock_guard<std::mutex> lock(offline_layouts_mutex_);
+  VkDescriptorSetLayout textures = GetTextureDescriptorSetLayout(is_vertex, texture_count,
+                                                                 sampler_count);
+  if (textures == VK_NULL_HANDLE) {
+    return VK_NULL_HANDLE;
+  }
+  VkDescriptorSetLayout descriptor_set_layouts[SpirvShaderTranslator::kDescriptorSetCount];
+  descriptor_set_layouts[SpirvShaderTranslator::kDescriptorSetSharedMemoryAndEdram] =
+      descriptor_set_layout_shared_memory_and_edram_;
+  descriptor_set_layouts[SpirvShaderTranslator::kDescriptorSetConstants] =
+      descriptor_set_layout_constants_;
+  descriptor_set_layouts[SpirvShaderTranslator::kDescriptorSetTexturesVertex] =
+      is_vertex ? textures : VK_NULL_HANDLE;
+  descriptor_set_layouts[SpirvShaderTranslator::kDescriptorSetTexturesPixel] =
+      is_vertex ? VK_NULL_HANDLE : textures;
+  VkPipelineLayoutCreateInfo pipeline_layout_create_info = {
+      VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+  pipeline_layout_create_info.flags = VK_PIPELINE_LAYOUT_CREATE_INDEPENDENT_SETS_BIT_EXT;
+  pipeline_layout_create_info.setLayoutCount = uint32_t(rex::countof(descriptor_set_layouts));
+  pipeline_layout_create_info.pSetLayouts = descriptor_set_layouts;
+  const ui::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
+  VkPipelineLayout pipeline_layout = VK_NULL_HANDLE;
+  if (vulkan_device->functions().vkCreatePipelineLayout(
+          vulkan_device->device(), &pipeline_layout_create_info, nullptr, &pipeline_layout) !=
+      VK_SUCCESS) {
+    REXGPU_ERROR("[offline] Failed to create a library pipeline layout ({} shader, {} textures)",
+                 is_vertex ? "vertex" : "pixel", texture_count);
+    return VK_NULL_HANDLE;
+  }
+  offline_library_pipeline_layouts_.push_back(pipeline_layout);
+  return pipeline_layout;
 }
 
 VulkanCommandProcessor::ScratchBufferAcquisition VulkanCommandProcessor::AcquireScratchGpuBuffer(
@@ -4151,6 +4198,9 @@ void VulkanCommandProcessor::BindExternalGraphicsPipeline(VkPipeline pipeline,
                                                           bool keep_dynamic_depth_bias,
                                                           bool keep_dynamic_blend_constants,
                                                           bool keep_dynamic_stencil_mask_ref) {
+  // A pipeline with the render state static makes the dynamic values of the offline guest
+  // pipelines undefined.
+  offline_dynamic_state_invalid_ = UINT32_MAX;
   if (!keep_dynamic_depth_bias) {
     dynamic_depth_bias_update_needed_ = true;
   }
@@ -4420,12 +4470,28 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
   reg::RB_DEPTHCONTROL normalized_depth_control = draw_util::GetNormalizedDepthControl(regs);
 
   uint32_t ps_param_gen_pos = UINT32_MAX;
-  uint32_t interpolator_mask =
-      pixel_shader ? (vertex_shader->writes_interpolators() &
-                      pixel_shader->GetInterpolatorInputMask(regs.Get<reg::SQ_PROGRAM_CNTL>(),
-                                                             regs.Get<reg::SQ_CONTEXT_MISC>(),
-                                                             ps_param_gen_pos))
+  const uint32_t ps_interpolator_mask_unmasked =
+      pixel_shader ? pixel_shader->GetInterpolatorInputMask(regs.Get<reg::SQ_PROGRAM_CNTL>(),
+                                                            regs.Get<reg::SQ_CONTEXT_MISC>(),
+                                                            ps_param_gen_pos)
                    : 0;
+  uint32_t interpolator_mask = vertex_shader->writes_interpolators() & ps_interpolator_mask_unmasked;
+  const bool offline_pipelines = pipeline_cache_->IsOffline();
+  // vulkan_offline_vertex_fetch: the shader translated and bound in place of the vertex shader -
+  // the same microcode with its vertex fetch fields cleared, the real ones read from the system
+  // constants. The real shader stays the one analyzed (vertex buffers, memexport, interpolators).
+  VulkanShader* vertex_shader_host = vertex_shader;
+  if (offline_pipelines && pipeline_cache_->IsOfflineVertexFetch()) {
+    VulkanShader* vertex_fetch_template =
+        pipeline_cache_->GetOfflineVertexFetchTemplate(*vertex_shader);
+    if (vertex_fetch_template) {
+      vertex_shader_host = vertex_fetch_template;
+    }
+  }
+  offline_vertex_fetch_shader_ =
+      vertex_shader_host != vertex_shader || vertex_shader_host->is_offline_vertex_fetch_template()
+          ? vertex_shader
+          : nullptr;
 
   PrimitiveProcessor::ProcessingResult primitive_processing_result;
   SpirvShaderTranslator::Modification vertex_shader_modification;
@@ -4528,17 +4594,52 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
     }
 
     // Shader modifications.
+    uint32_t vs_interpolator_mask = interpolator_mask;
+    uint32_t ps_interpolator_mask = interpolator_mask;
+    if (offline_pipelines) {
+      // vulkan_offline_pipelines: each shader's translation doesn't depend on the other shader -
+      // the vertex shader passes on every interpolator up to the last it writes, the pixel shader
+      // reads all it needs (zeroing those past the vertex shader's count, a system constant).
+      vs_interpolator_mask =
+          (uint32_t(1) << VulkanPipelineCache::GetOfflineVertexShaderInterpolatorCount(
+               *vertex_shader)) -
+          1;
+      // The pixel parameters replace their input per draw (system constants), not in the
+      // translation.
+      ps_interpolator_mask = ps_interpolator_mask_unmasked;
+      if (ps_param_gen_pos < xenos::kMaxInterpolators) {
+        ps_interpolator_mask |= UINT32_C(1) << ps_param_gen_pos;
+      }
+    }
     vertex_shader_modification = pipeline_cache_->GetCurrentVertexShaderModification(
-        *vertex_shader, primitive_processing_result.host_vertex_shader_type, interpolator_mask,
+        *vertex_shader_host, primitive_processing_result.host_vertex_shader_type,
+        vs_interpolator_mask,
         ps_param_gen_pos != UINT32_MAX);
     pixel_shader_modification = pixel_shader ? pipeline_cache_->GetCurrentPixelShaderModification(
-                                                   *pixel_shader, interpolator_mask,
-                                                   ps_param_gen_pos, normalized_depth_control)
+                                                   *pixel_shader, ps_interpolator_mask,
+                                                   offline_pipelines ? UINT32_MAX
+                                                                     : ps_param_gen_pos,
+                                                   normalized_depth_control)
                                              : SpirvShaderTranslator::Modification(0);
+    if (offline_pipelines) {
+      vertex_shader_modification.vertex.offline = 1;
+      vertex_shader_modification.vertex.runtime_vertex_fetch =
+          uint32_t(offline_vertex_fetch_shader_ != nullptr);
+      if (pixel_shader) {
+        pixel_shader_modification.pixel.offline = 1;
+      }
+    }
 
+    // vulkan_offline_pipelines: not while the background thread is making their libraries.
+    if (offline_pipelines) {
+      pipeline_cache_->WaitForOfflineShaderPrepared(*vertex_shader_host);
+      if (pixel_shader) {
+        pipeline_cache_->WaitForOfflineShaderPrepared(*pixel_shader);
+      }
+    }
     // Translate the shaders now to obtain the sampler bindings.
     vertex_shader_translation = static_cast<VulkanShader::VulkanTranslation*>(
-        vertex_shader->GetOrCreateTranslation(vertex_shader_modification.value));
+        vertex_shader_host->GetOrCreateTranslation(vertex_shader_modification.value));
     pixel_shader_translation =
         pixel_shader ? static_cast<VulkanShader::VulkanTranslation*>(
                            pixel_shader->GetOrCreateTranslation(pixel_shader_modification.value))
@@ -4565,13 +4666,13 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
     draw_samplers_reused = false;
     if (!i && REXCVAR_GET(vulkan_reuse_unchanged_draw_bindings) && draw_binding_state_valid_ &&
         draw_binding_submission_ == GetCurrentSubmission() &&
-        draw_binding_vertex_shader_ == vertex_shader &&
+        draw_binding_vertex_shader_ == vertex_shader_host &&
         draw_binding_pixel_shader_ == pixel_shader) {
       draw_samplers_reused = true;
       for (uint32_t j = 0; draw_samplers_reused && j < 2; ++j) {
         const std::vector<std::pair<VulkanTextureCache::SamplerParameters, VkSampler>>&
             shader_samplers = j ? current_samplers_pixel_ : current_samplers_vertex_;
-        const VulkanShader* shader = j ? pixel_shader : vertex_shader;
+        const VulkanShader* shader = j ? pixel_shader : vertex_shader_host;
         if (!shader) {
           draw_samplers_reused = shader_samplers.empty();
           continue;
@@ -4599,7 +4700,7 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
       if (!i) {
         shader_samplers.clear();
       }
-      const VulkanShader* shader = j ? pixel_shader : vertex_shader;
+      const VulkanShader* shader = j ? pixel_shader : vertex_shader_host;
       if (!shader) {
         continue;
       }
@@ -4656,7 +4757,7 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
   // Record the state the binding fast path of the next draw compares against.
   draw_binding_state_valid_ = true;
   draw_binding_submission_ = GetCurrentSubmission();
-  draw_binding_vertex_shader_ = vertex_shader;
+  draw_binding_vertex_shader_ = vertex_shader_host;
   draw_binding_pixel_shader_ = pixel_shader;
 
   uint32_t normalized_color_mask =
@@ -4725,7 +4826,7 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
   // samplers depend on this (and in case of sampler overflow in a submission,
   // submissions must be split) - may perform dispatches and copying.
   uint32_t used_texture_mask =
-      vertex_shader->GetUsedTextureMaskAfterTranslation() |
+      vertex_shader_host->GetUsedTextureMaskAfterTranslation() |
       (pixel_shader != nullptr ? pixel_shader->GetUsedTextureMaskAfterTranslation() : 0);
   uint32_t debug_team_profile_bg_fetch_index = UINT32_MAX;
   bool debug_team_profile_bg_signed_view = false;
@@ -4958,6 +5059,19 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
   // Update system constants before uploading them.
   {
     rex::perf::ScopedCounterTimer stage_timer(rex::perf::CounterId::kDrawStageSystemConstantsUs);
+    // vulkan_offline_pipelines: the interpolators this vertex shader passes on.
+    offline_vs_interpolator_count_ =
+        offline_pipelines
+            ? VulkanPipelineCache::GetOfflineVertexShaderInterpolatorCount(*vertex_shader)
+            : 0;
+    offline_ps_param_gen_ = 0;
+    if (offline_pipelines && ps_param_gen_pos < xenos::kMaxInterpolators) {
+      offline_ps_param_gen_ =
+          ps_param_gen_pos | SpirvShaderTranslator::kPsParamGenEnable |
+          (regs.Get<reg::VGT_DRAW_INITIATOR>().prim_type == xenos::PrimitiveType::kPointList
+               ? SpirvShaderTranslator::kPsParamGenPoint
+               : 0);
+    }
     UpdateSystemConstantValues(primitive_polygonal, primitive_processing_result,
                                shader_32bit_index_dma, 0, viewport_info, used_texture_mask,
                                vertex_shader->ucode_data_hash(),
@@ -4969,7 +5083,7 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
   // the new layout.
   {
     rex::perf::ScopedCounterTimer stage_timer(rex::perf::CounterId::kDrawStageBindingsUs);
-    if (!UpdateBindings(vertex_shader, pixel_shader)) {
+    if (!UpdateBindings(vertex_shader_host, pixel_shader)) {
       return draw_fail("update_bindings");
     }
   }
@@ -7341,6 +7455,7 @@ bool VulkanCommandProcessor::BeginSubmission(bool is_guest_command) {
     GpuTimestampSubmissionEdge(true);
 
     // Reset cached state of the command buffer.
+    offline_dynamic_state_invalid_ = UINT32_MAX;
     dynamic_viewport_update_needed_ = true;
     dynamic_scissor_update_needed_ = true;
     dynamic_depth_bias_update_needed_ = true;
@@ -8131,8 +8246,94 @@ void VulkanCommandProcessor::UpdateDynamicState(const draw_util::ViewportInfo& v
     }
   }
 
-  // TODO(Triang3l): VK_EXT_extended_dynamic_state and
-  // VK_EXT_extended_dynamic_state2.
+  // vulkan_offline_pipelines: the render state the guest pipelines don't have, from the full
+  // description the pipeline cache made in ConfigurePipeline for this draw.
+  if (pipeline_cache_->IsOffline()) {
+    UpdateOfflineDynamicState();
+  }
+}
+
+void VulkanCommandProcessor::UpdateOfflineDynamicState() {
+  using Eds = DeferredCommandBuffer::ExtendedDynamicState;
+  const VulkanPipelineCache::OfflineDynamicState& source = pipeline_cache_->offline_dynamic_state();
+  Eds next;
+  std::memset(&next, 0, sizeof(next));
+  next.cull_mode = source.cull_mode;
+  next.front_face = source.front_face;
+  next.rasterizer_discard = source.rasterizer_discard;
+  next.depth_bias_enable = source.depth_bias_enable;
+  next.topology = source.primitive_topology;
+  next.primitive_restart = source.primitive_restart;
+  next.depth_test = source.depth_test;
+  next.depth_write = source.depth_write;
+  next.depth_compare = source.depth_compare;
+  next.stencil_test = source.stencil_test;
+  std::memcpy(next.stencil_ops, source.stencil_ops, sizeof(next.stencil_ops));
+  next.polygon_mode = source.polygon_mode;
+  next.depth_clamp = source.depth_clamp;
+  next.samples = source.rasterization_samples;
+  next.sample_mask = source.sample_mask;
+  next.sample_mask_dynamic = uint32_t(pipeline_cache_->offline_dynamic_sample_mask());
+  for (uint32_t i = 0; i < Eds::kMaxAttachments; ++i) {
+    next.blend_enable[i] = source.blend_enable[i];
+    next.blend_equation[i] = source.blend_equation[i];
+    next.write_mask[i] = source.color_write_mask[i];
+  }
+
+  const Eds& current = offline_dynamic_state_current_;
+  uint32_t set_mask = offline_dynamic_state_invalid_;
+  if (current.cull_mode != next.cull_mode || current.front_face != next.front_face ||
+      current.rasterizer_discard != next.rasterizer_discard ||
+      current.depth_bias_enable != next.depth_bias_enable) {
+    set_mask |= Eds::kRasterization;
+  }
+  if (current.topology != next.topology || current.primitive_restart != next.primitive_restart) {
+    set_mask |= Eds::kTopology;
+  }
+  if (current.depth_test != next.depth_test || current.depth_write != next.depth_write ||
+      current.depth_compare != next.depth_compare) {
+    set_mask |= Eds::kDepth;
+  }
+  if (current.stencil_test != next.stencil_test ||
+      (next.stencil_test &&
+       std::memcmp(current.stencil_ops, next.stencil_ops, sizeof(next.stencil_ops)))) {
+    set_mask |= Eds::kStencil;
+  }
+  if (current.polygon_mode != next.polygon_mode) {
+    set_mask |= Eds::kPolygonMode;
+  }
+  if (current.depth_clamp != next.depth_clamp) {
+    set_mask |= Eds::kDepthClamp;
+  }
+  if (current.samples != next.samples || current.sample_mask != next.sample_mask) {
+    set_mask |= Eds::kSamples;
+  }
+  if (std::memcmp(current.blend_enable, next.blend_enable, sizeof(next.blend_enable)) ||
+      std::memcmp(current.blend_equation, next.blend_equation, sizeof(next.blend_equation)) ||
+      std::memcmp(current.write_mask, next.write_mask, sizeof(next.write_mask))) {
+    set_mask |= Eds::kBlend;
+  }
+  // Only the groups that are dynamic on this device.
+  uint32_t dynamic_mask = Eds::kRasterization | Eds::kTopology | Eds::kDepth | Eds::kStencil;
+  if (pipeline_cache_->offline_dynamic_polygon_mode()) {
+    dynamic_mask |= Eds::kPolygonMode;
+  }
+  if (pipeline_cache_->offline_dynamic_depth_clamp()) {
+    dynamic_mask |= Eds::kDepthClamp;
+  }
+  if (pipeline_cache_->offline_dynamic_samples()) {
+    dynamic_mask |= Eds::kSamples;
+  }
+  if (pipeline_cache_->offline_dynamic_blend()) {
+    dynamic_mask |= Eds::kBlend;
+  }
+  set_mask &= dynamic_mask;
+  offline_dynamic_state_current_ = next;
+  offline_dynamic_state_invalid_ = 0;
+  if (set_mask) {
+    next.set_mask = set_mask;
+    deferred_command_buffer_.CmdVkSetExtendedDynamicState(next);
+  }
 }
 
 void VulkanCommandProcessor::UpdateSystemConstantValues(
@@ -8398,6 +8599,30 @@ void VulkanCommandProcessor::UpdateSystemConstantValues(
   dirty |= system_constants_.tessellation_factor_range_max != tessellation_factor_max;
   system_constants_.tessellation_factor_range_min = tessellation_factor_min;
   system_constants_.tessellation_factor_range_max = tessellation_factor_max;
+
+  // vulkan_offline_pipelines: pixel shader inputs from this index on are zero.
+  dirty |= system_constants_.vs_interpolator_count != offline_vs_interpolator_count_;
+  system_constants_.vs_interpolator_count = offline_vs_interpolator_count_;
+  dirty |= system_constants_.ps_param_gen != offline_ps_param_gen_;
+  system_constants_.ps_param_gen = offline_ps_param_gen_;
+
+  // vulkan_offline_vertex_fetch: the real vertex fetch instructions of the draw's vertex shader.
+  if (offline_vertex_fetch_shader_) {
+    const std::vector<uint32_t>& vfetch_offsets =
+        offline_vertex_fetch_shader_->vertex_fetch_instruction_offsets();
+    const uint32_t* vfetch_ucode = offline_vertex_fetch_shader_->ucode_data().data();
+    size_t vfetch_slot_count =
+        std::min(vfetch_offsets.size(),
+                 size_t(SpirvShaderTranslator::kMaxRuntimeVertexFetchSlots));
+    for (size_t i = 0; i < vfetch_slot_count; ++i) {
+      const uint32_t* vfetch_words = vfetch_ucode + size_t(vfetch_offsets[i]) * 3;
+      uint32_t* slot = system_constants_.vertex_fetch_slots[i];
+      if (std::memcmp(slot, vfetch_words, sizeof(uint32_t) * 3)) {
+        std::memcpy(slot, vfetch_words, sizeof(uint32_t) * 3);
+        dirty = true;
+      }
+    }
+  }
 
   // Conversion to host normalized device coordinates.
   for (uint32_t i = 0; i < 3; ++i) {
@@ -8700,19 +8925,24 @@ bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
         ~(UINT32_C(1) << SpirvShaderTranslator::kDescriptorSetConstants);
     size_t uniform_buffer_alignment =
         size_t(vulkan_device->properties().minUniformBufferOffsetAlignment);
-    // System constants.
+    // System constants (vulkan_offline_vertex_fetch: with the vertex fetch slots only where a
+    // shader may read them).
+    const size_t system_constants_upload_size =
+        pipeline_cache_->IsOfflineVertexFetch()
+            ? sizeof(SpirvShaderTranslator::SystemConstants)
+            : offsetof(SpirvShaderTranslator::SystemConstants, vertex_fetch_slots_padding);
     if (!(current_constant_buffers_up_to_date_ &
           (UINT32_C(1) << SpirvShaderTranslator::kConstantBufferSystem))) {
       VkDescriptorBufferInfo& buffer_info =
           current_constant_buffer_infos_[SpirvShaderTranslator::kConstantBufferSystem];
       uint8_t* mapping = uniform_buffer_pool_->Request(
-          frame_current_, sizeof(SpirvShaderTranslator::SystemConstants), uniform_buffer_alignment,
+          frame_current_, system_constants_upload_size, uniform_buffer_alignment,
           buffer_info.buffer, buffer_info.offset);
       if (!mapping) {
         return false;
       }
-      buffer_info.range = sizeof(SpirvShaderTranslator::SystemConstants);
-      std::memcpy(mapping, &system_constants_, sizeof(SpirvShaderTranslator::SystemConstants));
+      buffer_info.range = system_constants_upload_size;
+      std::memcpy(mapping, &system_constants_, system_constants_upload_size);
       current_constant_buffers_up_to_date_ |= UINT32_C(1)
                                               << SpirvShaderTranslator::kConstantBufferSystem;
     }

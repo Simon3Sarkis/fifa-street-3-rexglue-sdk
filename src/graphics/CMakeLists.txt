@@ -51,6 +51,7 @@ set(REXGPU_XENOS_VULKAN_SOURCES
     vulkan/command_processor.cpp
     vulkan/native_rhi_vulkan.cpp
     vulkan/pipeline_cache.cpp
+    vulkan/pipeline_cache_offline.cpp
     vulkan/primitive_processor.cpp
     vulkan/render_target_cache.cpp
     vulkan/shader.cpp

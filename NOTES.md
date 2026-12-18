@@ -1,0 +1,102 @@
+# offline-shaders: guest pipelines that depend only on the shaders
+
+Branch `offline-shaders` of the ReXGlue SDK fork, made from `fifastreet3` (f3d87e8c). Goal: a port
+prepares every shader from the game's files at setup, with no recorded play-through, and builds no
+pipeline while playing.
+
+## Switches (every change from stock has one)
+
+| cvar | default | what |
+|---|---|---|
+| `vulkan_offline_pipelines` | false | The whole mode. Off = stock pipelines, nothing below runs. |
+| `vulkan_offline_vertex_fetch` | true | Vertex shaders translated with their vertex fetch fields cleared; the real fields read per draw. Off = one translation per rewritten shader. |
+| `vulkan_offline_background` | true | Libraries of shaders the game makes while running are made on background threads. Off = on the GPU thread. |
+| `vulkan_offline_centroid_variants` | true | Pixel shaders also prepared with centroid sampling (MSAA "centroids only"). |
+| `vulkan_offline_geometry_variants` | true | Vertex shaders also prepared with the SDK's rectangle/point/quad geometry shaders. |
+| `vulkan_offline_lto` | -1 | Link-time optimised linking: -1 = only where AMD's proprietary driver needs it (depth-only pass, pixel shader can discard), 0 = never, 1 = always. |
+| `vulkan_offline_log` | false | Log every link. |
+| `guest_shader_setup_jobs` | true | Run the port's setup jobs (the game's own HLSL compiler at setup). |
+
+## How it works
+
+- **Pipeline libraries (VK_EXT_graphics_pipeline_library).** Four parts: vertex input (one per topology
+  class), pre-rasterization (vertex shader + the SDK's geometry shader), fragment shader (pixel shader),
+  fragment output (formats, samples). At a draw the four are fast-linked (no compile). Layouts use
+  INDEPENDENT_SETS.
+- **Dynamic state.** EDS1/2 (core in Vulkan 1.3): cull mode, front face, topology, depth test/write/compare,
+  stencil, depth bias, primitive restart. EDS3 where the device has it: polygon mode, depth clamp, samples,
+  sample mask, alpha to coverage, blend enable/equation/write mask.
+- **Shader translations that don't depend on the other shader.** The vertex shader writes every
+  interpolator up to the last it uses (locations = interpolator index); the pixel shader reads all it
+  needs and zeroes those past the vertex shader's count (system constant `vs_interpolator_count`).
+  Pixel parameters (param gen: screen position / face / point coordinates) are a system constant too
+  (`ps_param_gen`), not a variant.
+- **Vertex fetch read at run time (`vulkan_offline_vertex_fetch`).** Games rewrite the vertex fetch
+  instructions of a vertex shader for each mesh's vertex layout (format, stride, offset, destination,
+  swizzle...). Each vertex shader is now translated in a "cleared" form: every field a game rewrites is
+  zero, the real instruction words of the draw's shader are put in the system constants
+  (`vertex_fetch_slots[32]`, 3 words each) and decoded in the shader (fetch constant, mini fetch,
+  index rounding, stride, offset, endianness, the 15 formats, signed / normalized / integer,
+  exponent bias, destination swizzle and register). All rewritten versions of a shader share one
+  translation and one set of libraries. Shaders with more than 32 vertex fetches or a relative
+  destination are translated as they are.
+- **At start** every stored shader (the `.xsh` file) gets its libraries, on all cores. Stored pipelines
+  (`.xpso`) are ignored. Predicted variants: geometry shaders (above), pixel shader with/without
+  centroid, with/without the early-depth hint.
+- **Shaders the game makes while running** (`IGraphicsSystem::PrepareGuestShader`, port hook on the
+  game's shader creation) get their libraries on up to 4 background threads; a draw that needs one
+  first waits for it (logged, counted).
+- **Setup jobs (`rex::system::RunGuestShaderSetupJob`, include/rex/system/guest_shader_setup.h).** A port
+  runs the game's own shader compiler (D3DX HLSL) at setup on its known inputs, on a guest thread, and
+  hands each shader to PrepareGuestShader. For the shaders GRAW (about 100), Knights Contract (13) and
+  GRAW 2 (7) compile from HLSL.
+- **AMD.** Fast-linked depth-only pipelines whose pixel shader can discard are linked with link-time
+  optimisation instead (the driver dropped the discard: Super Odyssey's black squares). That link is a
+  compile and is counted as a pipeline built.
+- VK_EXT_shader_object was evaluated (both test GPUs have it) and not used: it would need every piece of
+  state dynamic including vertex input and all of EDS3 (RADV on the Deck lacks some), and GPL already
+  gives libraries per shader with the same independence. Kept as an option for later.
+- Not supported in this mode (falls back to stock): float24 depth converted in the pixel shader
+  (`depth_float24_convert_in_pixel_shader`), no GPL or dynamic rendering on the device.
+
+## Measurements
+
+All on this PC (RTX 4090 driver 610.88, Radeon 780M driver 2.0.353), Knights Contract (KC branch
+`knightscontract` d32373e7 + `offline-shaders` merged = branch `kc-offline-test`, build in
+`_shared\sdk-offline-shaders-work`), cold: empty cache folder, NVIDIA driver cache off
+(`__GL_SHADER_DISK_CACHE=0`). Other games running are noted for each run.
+
+(Numbers below.)
+
+### Results so far (Knights Contract, RTX 4090, other games running as noted)
+
+| run | what | other games | prepared at start | built during the tour |
+|---|---|---|---|---|
+| KC `coldoff2` (KC NOTES 18) | stock, no preparation | GRAW 2 | 0 | 76 pipelines (236 incl. start), 76 frames held |
+| tourB | offline, 171 used shaders, before runtime vertex fetch | Forza 3, GRAW 2, Top Spin 3, KC | 681 libraries, 0.9 s | 1 fragment library (param gen variant; now a system constant) |
+| tourC | offline + runtime vertex fetch + background game shaders, 171 shaders | Forza 3, GRAW 2, Top Spin 3, KC | 605 libraries, 5.6 s | 3 fragment libraries (34-139 ms): pixel shaders outside the 171 list |
+| tourE | + `kc_prepare_all_shaders` (1,417 file shaders) | GRAW 2, Top Spin 3 | 5,223 libraries, 53 s on 24 threads | invalid: script events fired during the preparation |
+| **tourF** | same + `kc_prepare_created_shaders` + `input_script_clock_from_first_poll` | GRAW 2, Top Spin 3, my 780M runs | 5,223 libraries, 1.9 s (NVIDIA driver cache warm, see below) | **0 pipelines, 0 libraries with a shader, 0 waits** in 28,200 frames (7 fragment-output libraries, 0.01 ms, no shader) |
+
+- tourF reached the first stage. Its slow frames (161 in play) had no shader work: a 1.75 s GPU fence wait and a
+  1.49 s gap without guest commands came while my 780M runs started (24-thread preparation).
+- `__GL_SHADER_DISK_CACHE=0` does not stop NVIDIA's Vulkan disk cache (driver 610.88, Windows): the same 5,223
+  libraries took 53 s, then 1.9 s at the next start, with the SDK's own `.vkpc` file deleted. Cold runs in all
+  ports are warm in the driver. A truly cold test needs the driver's cache cleared or redirected (owner).
+- GPU time, Radeon 780M, `fps_phases` (draw passes, us/frame; stock -> offline, same exe; GRAW, GRAW 2, Top Spin 3,
+  KC running): play 32,028 -> 35,074 (+9.5%), cutscene 10,145 -> 10,590 (+4.4%), movie 9,562 -> 9,952 (+4.1%).
+  Not yet split between runtime vertex fetch and GPL; 4090 numbers not yet taken.
+- AMD 780M: renders the same as stock in the first stage (screens compared). Depth-only pipelines whose pixel
+  shader can discard got link-time-optimised links at the draw: 4 at 128-226 ms in one `fps_phases` run.
+  With `vulkan_offline_lto=0` the first-stage screens show no missing-discard blocks on driver 2.0.353.
+
+## Where this stopped (2026-12-18 ~06:05, paused by the owner's one-game-at-a-time order, `_shared\ORDER.md`)
+
+- My KC test runs were closed at ~06:01 (all games were). The 4090/780M frame-time runs (stock / offline /
+  offline without runtime vertex fetch: nvS4, nvO4, nvN4, amdN4) were stopped before they produced numbers.
+- Next when ACTIVE again: rerun those four (`_shared\sdk-offline-shaders-work\run_kc.ps1`, script fps_phases,
+  `gpu_phases.py` to compare); write the background LTO option for AMD (fast link now, optimised link on a
+  thread, swapped in on the GPU thread, old pipeline destroyed after its submission; switch default off); a
+  cold test with the driver cache redirected; Steam Deck (RADV) check with the owner's OK and deck.lock.
+- All code commits are pushed (`offline-shaders`, last 244ffd64). KC's session has the results and its switches
+  (KC 381b6f2).

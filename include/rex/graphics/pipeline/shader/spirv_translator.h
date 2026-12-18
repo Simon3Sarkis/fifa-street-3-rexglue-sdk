@@ -70,6 +70,13 @@ class SpirvShaderTranslator : public ShaderTranslator {
       Shader::HostVertexShaderType host_vertex_shader_type : Shader::kHostVertexShaderTypeBitCount;
       // For domain host vertex shader types only, xenos::TessellationMode.
       uint32_t tessellation_mode : 2;
+      // vulkan_offline_pipelines: the translation doesn't depend on the pixel shader (the
+      // interpolator mask is every interpolator the shader writes, 0...N-1). Stock: 0.
+      uint32_t offline : 1;
+      // vulkan_offline_vertex_fetch: a vertex shader with its vertex fetch fields cleared (the
+      // fields a title rewrites per vertex layout), each vertex fetch reading its real
+      // instruction words from SystemConstants::vertex_fetch_slots. Stock: 0.
+      uint32_t runtime_vertex_fetch : 1;
     } vertex;
     struct PixelShaderModification {
       // uint32_t 0.
@@ -88,6 +95,10 @@ class SpirvShaderTranslator : public ShaderTranslator {
       uint32_t param_gen_point : 1;
       // For host render targets - depth / stencil output mode.
       DepthStencilMode depth_stencil_mode : 3;
+      // vulkan_offline_pipelines: the translation doesn't depend on the vertex shader. The
+      // interpolator mask is every interpolator the shader may read (0...N-1), and inputs at or
+      // above SystemConstants::vs_interpolator_count read as 0 (as the stock mask intersection).
+      uint32_t offline : 1;
     } pixel;
     uint64_t value = 0;
 
@@ -212,6 +223,16 @@ class SpirvShaderTranslator : public ShaderTranslator {
   //
   // Using the std140 layout - vec2 must be aligned to 8 bytes, vec3 and vec4 to
   // 16 bytes.
+  // vulkan_offline_pipelines: SystemConstants::ps_param_gen - the interpolator replaced by the
+  // pixel parameters (bits 0:3), enabled, and whether the primitive is a point.
+  static constexpr uint32_t kPsParamGenInterpolatorMask = 0xF;
+  static constexpr uint32_t kPsParamGenEnable = UINT32_C(1) << 4;
+  static constexpr uint32_t kPsParamGenPoint = UINT32_C(1) << 5;
+
+  // vulkan_offline_vertex_fetch: the most vertex fetch instructions a vertex shader may have to
+  // be translated with them read from the system constants.
+  static constexpr uint32_t kMaxRuntimeVertexFetchSlots = 32;
+
   struct SystemConstants {
     uint32_t flags;
     uint32_t vertex_index_load_address;
@@ -307,6 +328,16 @@ class SpirvShaderTranslator : public ShaderTranslator {
     uint32_t vertex_index_max;
     float tessellation_factor_range_min;
     float tessellation_factor_range_max;
+
+    // vulkan_offline_pipelines: interpolators the vertex shader writes (0...N-1).
+    uint32_t vs_interpolator_count;
+    // vulkan_offline_pipelines: pixel shader parameter generation (a render state there):
+    // kPsParamGen* bits.
+    uint32_t ps_param_gen;
+    uint32_t vertex_fetch_slots_padding[2];
+    // vulkan_offline_vertex_fetch: the words of each vertex fetch instruction of the real vertex
+    // shader of the draw (by the order of the instructions in the microcode), 3 used per slot.
+    uint32_t vertex_fetch_slots[kMaxRuntimeVertexFetchSlots][4];
   };
 
   enum ConstantBuffer : uint32_t {
@@ -486,6 +517,8 @@ class SpirvShaderTranslator : public ShaderTranslator {
   void ProcessAllocInstruction(const ParsedAllocInstruction& instr, uint8_t export_eM) override;
 
   void ProcessVertexFetchInstruction(const ParsedVertexFetchInstruction& instr) override;
+  // vulkan_offline_vertex_fetch: a vertex fetch whose fields come from the system constants.
+  void ProcessVertexFetchInstructionRuntime(const ParsedVertexFetchInstruction& instr);
   void ProcessTextureFetchInstruction(const ParsedTextureFetchInstruction& instr) override;
   void ProcessAluInstruction(const ParsedAluInstruction& instr,
                              uint8_t memexport_eM_potentially_written_before) override;
@@ -879,6 +912,9 @@ class SpirvShaderTranslator : public ShaderTranslator {
     kSystemConstantEdramRTKeepMask,
     kSystemConstantEdramRTClamp,
     kSystemConstantEdramBlendConstant,
+    kSystemConstantVsInterpolatorCount,
+    kSystemConstantPsParamGen,
+    kSystemConstantVertexFetchSlots,
   };
   spv::Id uniform_system_constants_;
   spv::Id uniform_float_constants_;
@@ -967,6 +1003,8 @@ class SpirvShaderTranslator : public ShaderTranslator {
   // `base + index * stride` in dwords from the last vfetch_full as it may be
   // needed by vfetch_mini - int.
   spv::Id var_main_vfetch_address_;
+  // vulkan_offline_vertex_fetch: the fetch constant of the last full vertex fetch.
+  spv::Id var_main_vfetch_constant_ = spv::NoResult;
   // float.
   spv::Id var_main_tfetch_lod_;
   // float3.

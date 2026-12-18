@@ -17,6 +17,7 @@
 #include <deque>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -238,6 +239,9 @@ class VulkanCommandProcessor : public CommandProcessor {
                                                                        size_t sampler_count_pixel,
                                                                        size_t texture_count_vertex,
                                                                        size_t sampler_count_vertex);
+  // vulkan_offline_pipelines: a pipeline library's partial layout (owned here).
+  VkPipelineLayout CreateOfflineLibraryPipelineLayout(bool is_vertex, size_t texture_count,
+                                                      size_t sampler_count);
 
   // Returns a single temporary GPU-side buffer within a submission for tasks
   // like texture untiling and resolving. May push a buffer memory barrier into
@@ -525,6 +529,7 @@ class VulkanCommandProcessor : public CommandProcessor {
 
   void UpdateDynamicState(const draw_util::ViewportInfo& viewport_info, bool primitive_polygonal,
                           reg::RB_DEPTHCONTROL normalized_depth_control);
+  void UpdateOfflineDynamicState();
   void UpdateSystemConstantValues(
       bool primitive_polygonal,
       const PrimitiveProcessor::ProcessingResult& primitive_processing_result,
@@ -647,6 +652,18 @@ class VulkanCommandProcessor : public CommandProcessor {
   std::array<VkDescriptorSetLayout, size_t(SingleTransientDescriptorLayout::kCount)>
       descriptor_set_layouts_single_transient_{};
   VkDescriptorSetLayout descriptor_set_layout_shared_memory_and_edram_ = VK_NULL_HANDLE;
+  std::mutex offline_layouts_mutex_;
+  uint32_t offline_vs_interpolator_count_ = 0;
+  // vulkan_offline_pipelines: SystemConstants::ps_param_gen of the draw.
+  uint32_t offline_ps_param_gen_ = 0;
+  // vulkan_offline_vertex_fetch: the real vertex shader of the draw whose vertex fetch words go to
+  // the system constants (nullptr if the vertex shader is translated as it is).
+  const VulkanShader* offline_vertex_fetch_shader_ = nullptr;
+  // vulkan_offline_pipelines: the extended dynamic state set in the command buffer, and the groups
+  // to set again regardless of their values.
+  DeferredCommandBuffer::ExtendedDynamicState offline_dynamic_state_current_{};
+  uint32_t offline_dynamic_state_invalid_ = UINT32_MAX;
+  std::vector<VkPipelineLayout> offline_library_pipeline_layouts_;
 
   // Descriptor set layouts are referenced by pipeline_layouts_.
   std::unordered_map<TextureDescriptorSetLayoutKey, VkDescriptorSetLayout,
