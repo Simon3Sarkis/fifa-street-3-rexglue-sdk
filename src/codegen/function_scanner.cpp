@@ -1385,6 +1385,11 @@ std::optional<JumpTable> detectJumpTable(DecodedBinary& decoded, uint32_t bctrAd
   bool hasPendingTableLo = false, hasPendingTableHi = false;
   bool hasPendingBaseLo = false, hasPendingBaseHi = false;
   bool pendingTableLoIsAddi = false, pendingBaseLoIsAddi = false;
+  // Whether the address's low half has been applied. A table or base that sits on a 64 KB
+  // boundary has a low half of 0 (lis r12,0x8203 / addi r12,r12,0), so "low 16 bits are zero"
+  // can't mean "low half still missing": an unrelated earlier addi was combined into it and the
+  // table was read 4 bytes early (GRAW's shader compiler, 2026-12-17).
+  bool tableLoApplied = false, baseLoApplied = false;
 
   // Helper to combine lis high bits with addi/ori low bits
   auto combineHiLo = [](uint32_t hi, uint32_t lo, bool isAddi) -> uint32_t {
@@ -1591,6 +1596,7 @@ std::optional<JumpTable> detectJumpTable(DecodedBinary& decoded, uint32_t bctrAd
           if (tableAddr == 0) {
             tableAddr =
                 hasPendingTableLo ? combineHiLo(hi, pendingTableLo, pendingTableLoIsAddi) : hi;
+            tableLoApplied = hasPendingTableLo;
             hasPendingTableLo = false;
             REXCODEGEN_TRACE("detectJumpTable: bctr=0x{:08X} set tableAddr=0x{:08X}", bctrAddr,
                              tableAddr);
@@ -1600,6 +1606,7 @@ std::optional<JumpTable> detectJumpTable(DecodedBinary& decoded, uint32_t bctrAd
           // Before load (between mtctr and load): this is baseAddr
           if (baseAddr == 0) {
             baseAddr = hasPendingBaseLo ? combineHiLo(hi, pendingBaseLo, pendingBaseLoIsAddi) : hi;
+            baseLoApplied = hasPendingBaseLo;
             hasPendingBaseLo = false;
             REXCODEGEN_TRACE("detectJumpTable: bctr=0x{:08X} set baseAddr=0x{:08X}", bctrAddr,
                              baseAddr);
@@ -1620,6 +1627,7 @@ std::optional<JumpTable> detectJumpTable(DecodedBinary& decoded, uint32_t bctrAd
           if (tableAddr == 0) {
             if (hasPendingTableHi) {
               tableAddr = combineHiLo(pendingTableHi, lo, isAddi);
+              tableLoApplied = true;
               hasPendingTableHi = false;
               REXCODEGEN_TRACE("detectJumpTable: bctr=0x{:08X} set tableAddr=0x{:08X} from pending",
                                bctrAddr, tableAddr);
@@ -1630,9 +1638,10 @@ std::optional<JumpTable> detectJumpTable(DecodedBinary& decoded, uint32_t bctrAd
               REXCODEGEN_TRACE("detectJumpTable: bctr=0x{:08X} pending tableLo=0x{:04X}", bctrAddr,
                                lo);
             }
-          } else if ((tableAddr & 0xFFFF) == 0) {
+          } else if (!tableLoApplied) {
             // tableAddr has only high bits, add low bits
             tableAddr = combineHiLo(tableAddr, lo, isAddi);
+            tableLoApplied = true;
             REXCODEGEN_TRACE("detectJumpTable: bctr=0x{:08X} combined tableAddr=0x{:08X}", bctrAddr,
                              tableAddr);
           }
@@ -1642,6 +1651,7 @@ std::optional<JumpTable> detectJumpTable(DecodedBinary& decoded, uint32_t bctrAd
           if (baseAddr == 0) {
             if (hasPendingBaseHi) {
               baseAddr = combineHiLo(pendingBaseHi, lo, isAddi);
+              baseLoApplied = true;
               hasPendingBaseHi = false;
               REXCODEGEN_TRACE("detectJumpTable: bctr=0x{:08X} set baseAddr=0x{:08X} from pending",
                                bctrAddr, baseAddr);
@@ -1652,8 +1662,9 @@ std::optional<JumpTable> detectJumpTable(DecodedBinary& decoded, uint32_t bctrAd
               REXCODEGEN_TRACE("detectJumpTable: bctr=0x{:08X} pending baseLo=0x{:04X}", bctrAddr,
                                lo);
             }
-          } else if ((baseAddr & 0xFFFF) == 0) {
+          } else if (!baseLoApplied) {
             baseAddr = combineHiLo(baseAddr, lo, isAddi);
+            baseLoApplied = true;
             REXCODEGEN_TRACE("detectJumpTable: bctr=0x{:08X} combined baseAddr=0x{:08X}", bctrAddr,
                              baseAddr);
           }
