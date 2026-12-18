@@ -50,6 +50,11 @@ REXCVAR_DEFINE_BOOL(audio_stats, false, "Audio",
                     "crackling audio reports.")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
+REXCVAR_DEFINE_STRING(audio_dump_wav, "", "Audio",
+                      "Testing: write everything handed to the audio device (after the downmix "
+                      "and volume, inserted silence included) to this WAV file (32-bit float). "
+                      "Empty = off.");
+
 REXCVAR_DEFINE_INT32(audio_device_sample_frames, 0, "Audio",
                      "Requested audio device buffer size in sample frames (0 = backend default). "
                      "Larger values (e.g. 1024 or 2048) add latency but tolerate scheduling "
@@ -151,6 +156,18 @@ bool SDLAudioDriver::Initialize() {
               device_name ? device_name : "?", obtained_spec.channels, obtained_spec.freq,
               static_cast<uint32_t>(obtained_spec.format), static_cast<int>(sdl_device_channels_));
 
+  const std::string dump_path = REXCVAR_GET(audio_dump_wav);
+  if (!dump_path.empty()) {
+    dump_file_ = std::fopen(dump_path.c_str(), "wb");
+    if (dump_file_) {
+      DumpWrite(nullptr, 0);  // header
+      REXAPU_INFO("audio_dump_wav: writing {} ch {} Hz float to {}",
+                  static_cast<int>(sdl_device_channels_), frame_frequency_, dump_path);
+    } else {
+      REXAPU_WARN("audio_dump_wav: cannot open {}", dump_path);
+    }
+  }
+
   if (!SDL_ResumeAudioDevice(sdl_device)) {
     REXAPU_ERROR("SDL_ResumeAudioDevice() failed: {}", SDL_GetError());
     return false;
@@ -203,10 +220,48 @@ void SDLAudioDriver::SubmitFrame(uint32_t frame_ptr) {
   frames_available_cv_.notify_one();
 }
 
+void SDLAudioDriver::DumpWrite(const float* data, size_t bytes) {
+  if (!dump_file_) {
+    return;
+  }
+  if (data && bytes) {
+    std::fseek(dump_file_, 0, SEEK_END);
+    std::fwrite(data, 1, bytes, dump_file_);
+    dump_bytes_ += bytes;
+  }
+  // RIFF header, WAVE_FORMAT_IEEE_FLOAT; rewritten each time so a run that is killed still leaves
+  // a readable file.
+  const uint16_t channels = std::max<uint8_t>(sdl_device_channels_, 1);
+  const uint32_t rate = frame_frequency_;
+  const uint32_t data_bytes = uint32_t(std::min<uint64_t>(dump_bytes_, 0xFFFFFFF0u));
+  uint8_t header[44];
+  auto put32 = [&](int at, uint32_t v) { std::memcpy(header + at, &v, 4); };
+  auto put16 = [&](int at, uint16_t v) { std::memcpy(header + at, &v, 2); };
+  std::memcpy(header, "RIFF", 4);
+  put32(4, 36 + data_bytes);
+  std::memcpy(header + 8, "WAVEfmt ", 8);
+  put32(16, 16);
+  put16(20, 3);  // IEEE float
+  put16(22, channels);
+  put32(24, rate);
+  put32(28, rate * channels * 4);
+  put16(32, uint16_t(channels * 4));
+  put16(34, 32);
+  std::memcpy(header + 36, "data", 4);
+  put32(40, data_bytes);
+  std::fseek(dump_file_, 0, SEEK_SET);
+  std::fwrite(header, 1, sizeof(header), dump_file_);
+  std::fflush(dump_file_);
+}
+
 void SDLAudioDriver::Shutdown() {
   if (sdl_stream_) {
     SDL_DestroyAudioStream(sdl_stream_);
     sdl_stream_ = nullptr;
+  }
+  if (dump_file_) {
+    std::fclose(dump_file_);
+    dump_file_ = nullptr;
   }
   if (sdl_initialized_) {
     SDL_QuitSubSystem(SDL_INIT_AUDIO);
@@ -328,6 +383,7 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
         driver->stats_silence_chunks_++;
       }
       std::memset(data, 0, len);
+      driver->DumpWrite(data, size_t(len));
       if (!SDL_PutAudioStreamData(stream, data, len)) {
         REXAPU_ERROR("SDL_PutAudioStreamData() failed while filling silence: {}", SDL_GetError());
         break;
@@ -351,6 +407,7 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
             break;
         }
       }
+      driver->DumpWrite(data, size_t(len));
       bool submitted = SDL_PutAudioStreamData(stream, data, len);
       {
         std::unique_lock<std::mutex> guard(driver->frames_mutex_);

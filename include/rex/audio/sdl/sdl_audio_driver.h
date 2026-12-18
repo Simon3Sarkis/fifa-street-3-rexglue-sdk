@@ -13,6 +13,7 @@
 
 #include <condition_variable>
 #include <cstdint>
+#include <cstdio>
 #include <mutex>
 #include <queue>
 #include <stack>
@@ -45,6 +46,10 @@ class SDLAudioDriver : public AudioDriver {
   // as video playback). Called only from the SDL audio thread. Returns the
   // number of credits actually released to the guest.
   uint64_t ReleasePacedCredits(uint32_t new_credits);
+
+  // audio_dump_wav: appends what is handed to the device (float, device channel count) and
+  // keeps the WAV header sizes current. Only called from the SDL audio thread.
+  void DumpWrite(const float* data, size_t bytes);
 
   rex::thread::Semaphore* semaphore_ = nullptr;
 
@@ -86,6 +91,9 @@ class SDLAudioDriver : public AudioDriver {
   bool stats_prev_frame_silent_ = true;
   size_t stats_queue_min_ = SIZE_MAX;
   size_t stats_queue_max_ = 0;
+
+  std::FILE* dump_file_ = nullptr;
+  uint64_t dump_bytes_ = 0;
 };
 
 }  // namespace rex::audio::sdl
