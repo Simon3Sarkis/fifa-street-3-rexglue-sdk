@@ -601,6 +601,17 @@ bool InputSystem::GetUiGamepadState(X_INPUT_GAMEPAD* out_gamepad) {
     }
   }
 
+  // A test script drives the SDK's own dialogs too (keyboard, quit), as it does the game. With a
+  // virtual test pad the script already shows up as a device above.
+  if (script_ && !sdl::VirtualPadActive()) {
+    X_INPUT_GAMEPAD scripted = {};
+    script_->Apply(0, scripted);
+    merged.buttons = static_cast<uint16_t>(merged.buttons) | static_cast<uint16_t>(scripted.buttons);
+    merged.thumb_lx = merge_axis(merged.thumb_lx, scripted.thumb_lx);
+    merged.thumb_ly = merge_axis(merged.thumb_ly, scripted.thumb_ly);
+    any = true;
+  }
+
   if (out_gamepad) {
     *out_gamepad = merged;
   }

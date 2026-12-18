@@ -15,7 +15,12 @@
 #include <rex/system/flags.h>
 #include <rex/system/kernel_state.h>
 
+#include <cstring>
+
 #include <imgui.h>
+#include <imgui_internal.h>
+
+#include <rex/input/input_system.h>
 
 REXCVAR_DEFINE_BOOL(headless, false, "Kernel",
                     "Don't display any UI, using defaults for prompts as needed");
@@ -371,21 +376,21 @@ class KeyboardInputDialog : public XamDialog {
       has_opened_ = true;
       focus_request_frames_ = 10;
     }
+    // The console's keyboard is driven by the pad (an on-screen key grid); the text box below still
+    // takes the PC keyboard. Pad edits happen before the text box draws, with it made inactive, so
+    // ImGui doesn't put its own copy of the text back.
+    bool accept = false, cancel = false;
+    PollPad(accept, cancel);
     if (ImGui::BeginPopupModal(title_.c_str(), nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
       if (description_.size()) {
         ImGui::TextWrapped("%s", description_.c_str());
       }
-      if (focus_request_frames_) {
+      if (focus_request_frames_ && !pad_used_) {
         ImGui::SetKeyboardFocusHere();
       }
       if (ImGui::InputText("##body", text_buffer_.data(), text_buffer_.size(),
                            ImGuiInputTextFlags_EnterReturnsTrue)) {
-        // Note: constructing from the pointer only - the buffer is
-        // NUL-padded to max_length, and (data, size) would keep the padding.
-        text_ = std::string(text_buffer_.data());
-        cancelled_ = false;
-        ImGui::CloseCurrentPopup();
-        Close();
+        accept = true;
       }
       if (focus_request_frames_) {
         if (ImGui::IsItemActive()) {
@@ -394,20 +399,25 @@ class KeyboardInputDialog : public XamDialog {
           --focus_request_frames_;
         }
       }
+      DrawKeyGrid();
+      accept |= mouse_done_;
+      ImGui::TextDisabled("Pad: A type   X backspace   Y space   LS shift   START done   B cancel");
       if (ImGui::Button("OK")) {
-        text_ = std::string(text_buffer_.data());
-        cancelled_ = false;
-        ImGui::CloseCurrentPopup();
-        Close();
+        accept = true;
       }
       ImGui::SameLine();
       if (ImGui::Button("Cancel")) {
-        text_ = "";
-        cancelled_ = true;
+        cancel = true;
+      }
+      ImGui::Spacing();
+      if (accept || cancel) {
+        // Note: constructing from the pointer only - the buffer is
+        // NUL-padded to max_length, and (data, size) would keep the padding.
+        text_ = accept ? std::string(text_buffer_.data()) : "";
+        cancelled_ = !accept;
         ImGui::CloseCurrentPopup();
         Close();
       }
-      ImGui::Spacing();
       ImGui::EndPopup();
     } else {
       Close();
@@ -415,8 +425,163 @@ class KeyboardInputDialog : public XamDialog {
   }
 
  private:
+  static constexpr int kCols = 10;
+  static constexpr int kCharRows = 4;
+  static constexpr const char* kRows[kCharRows] = {"abcdefg123", "hijklmn456", "opqrstu789",
+                                                   "vwxyz-@_0."};
+  static constexpr const char* kBottom[4] = {"Shift", "Space", "Backspace", "Done"};
+
+  void TypeChar(char c) {
+    ImGui::ClearActiveID();
+    const size_t len = std::strlen(text_buffer_.data());
+    // max_length_ is the game's length + 1, and the game's length includes its terminator.
+    const size_t max_chars = max_length_ >= 2 ? max_length_ - 2 : 0;
+    if (len < max_chars && len + 1 < text_buffer_.size()) {
+      text_buffer_[len] = c;
+      text_buffer_[len + 1] = '\0';
+    }
+  }
+  void Backspace() {
+    ImGui::ClearActiveID();
+    const size_t len = std::strlen(text_buffer_.data());
+    if (len) {
+      text_buffer_[len - 1] = '\0';
+    }
+  }
+  // Returns true for Done.
+  bool Activate() {
+    if (row_ < kCharRows) {
+      char c = kRows[row_][col_];
+      if (shift_ && c >= 'a' && c <= 'z') {
+        c = char(c - 'a' + 'A');
+      }
+      TypeChar(c);
+      return false;
+    }
+    switch (col_ * 4 / kCols) {
+      case 0: shift_ = !shift_; return false;
+      case 1: TypeChar(' '); return false;
+      case 2: Backspace(); return false;
+      default: return true;
+    }
+  }
+
+  void PollPad(bool& accept, bool& cancel) {
+    auto* is = static_cast<rex::input::InputSystem*>(REX_KERNEL_STATE()->emulator()->input_system());
+    rex::input::X_INPUT_GAMEPAD pad = {};
+    if (!is || !is->GetUiGamepadState(&pad)) {
+      pad = {};
+    }
+    const uint16_t buttons = static_cast<uint16_t>(pad.buttons);
+    if (first_poll_) {
+      // The press that opened the keyboard may still be held.
+      first_poll_ = false;
+      prev_buttons_ = buttons;
+      return;
+    }
+    const uint16_t pressed = buttons & ~prev_buttons_;
+    prev_buttons_ = buttons;
+    int dx = 0, dy = 0;
+    const int16_t lx = pad.thumb_lx, ly = pad.thumb_ly;
+    if ((buttons & 0x0001) || ly > 16000) dy = -1;
+    else if ((buttons & 0x0002) || ly < -16000) dy = 1;
+    if ((buttons & 0x0004) || lx < -16000) dx = -1;
+    else if ((buttons & 0x0008) || lx > 16000) dx = 1;
+    // A direction moves once, then repeats after 0.4 s every 0.1 s while held.
+    const double now = ImGui::GetTime();
+    bool move = false;
+    if (dx != dir_x_ || dy != dir_y_) {
+      move = dx || dy;
+      next_repeat_ = now + 0.4;
+    } else if ((dx || dy) && now >= next_repeat_) {
+      move = true;
+      next_repeat_ = now + 0.1;
+    }
+    dir_x_ = dx;
+    dir_y_ = dy;
+    if (pressed || move) {
+      pad_used_ = true;
+      focus_request_frames_ = 0;
+    }
+    if (move) {
+      const int rows = kCharRows + 1;
+      if (dy) {
+        const int old_row = row_;
+        row_ = (row_ + dy + rows) % rows;
+        if (row_ == kCharRows && old_row != kCharRows) {
+          col_ = (col_ * 4 / kCols) * kCols / 4 + 1;  // land on the bottom key under the cursor
+        }
+      }
+      if (dx) {
+        if (row_ < kCharRows) {
+          col_ = (col_ + dx + kCols) % kCols;
+        } else {
+          const int key = ((col_ * 4 / kCols) + dx + 4) % 4;
+          col_ = key * kCols / 4 + 1;
+        }
+      }
+    }
+    if (pressed & 0x1000) accept |= Activate();          // A
+    if (pressed & 0x4000) Backspace();                   // X
+    if (pressed & 0x8000) TypeChar(' ');                 // Y
+    if (pressed & 0x0040) shift_ = !shift_;              // LS
+    if (pressed & 0x0010) accept = true;                 // START
+    if (pressed & 0x2000) cancel = true;                 // B
+  }
+
+  void DrawKeyGrid() {
+    const ImVec2 key(34.0f, 30.0f);
+    const ImU32 sel_col = IM_COL32(255, 200, 60, 255);
+    for (int r = 0; r <= kCharRows; ++r) {
+      const int count = r < kCharRows ? kCols : 4;
+      for (int c = 0; c < count; ++c) {
+        if (c) ImGui::SameLine();
+        std::string label;
+        ImVec2 size = key;
+        bool selected;
+        if (r < kCharRows) {
+          char ch = kRows[r][c];
+          if (shift_ && ch >= 'a' && ch <= 'z') ch = char(ch - 'a' + 'A');
+          label = std::string(1, ch);
+          selected = pad_used_ && row_ == r && col_ == c;
+        } else {
+          label = kBottom[c];
+          if (c == 0 && shift_) label = "SHIFT";
+          size.x = key.x * kCols / 4 + 1.0f;
+          selected = pad_used_ && row_ == r && (col_ * 4 / kCols) == c;
+        }
+        ImGui::PushID(r * 16 + c);
+        if (selected) {
+          ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_ButtonActive));
+        }
+        if (ImGui::Button(label.c_str(), size)) {
+          // Mouse clicks on the grid work too.
+          row_ = r;
+          col_ = r < kCharRows ? c : c * kCols / 4 + 1;
+          if (Activate()) {
+            mouse_done_ = true;
+          }
+        }
+        if (selected) {
+          ImGui::PopStyleColor();
+          ImGui::GetWindowDrawList()->AddRect(ImGui::GetItemRectMin(), ImGui::GetItemRectMax(),
+                                              sel_col, 3.0f, 0, 2.0f);
+        }
+        ImGui::PopID();
+      }
+    }
+  }
+
   bool has_opened_ = false;
   uint32_t focus_request_frames_ = 0;
+  bool first_poll_ = true;
+  bool pad_used_ = false;
+  bool shift_ = false;  // lower case first, as on the console's keyboard
+  bool mouse_done_ = false;
+  uint16_t prev_buttons_ = 0;
+  int dir_x_ = 0, dir_y_ = 0;
+  double next_repeat_ = 0.0;
+  int row_ = 0, col_ = 0;
   std::string title_;
   std::string description_;
   std::string default_text_;
