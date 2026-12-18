@@ -654,6 +654,9 @@ class VulkanCommandProcessor : public CommandProcessor {
   VkDescriptorSetLayout descriptor_set_layout_shared_memory_and_edram_ = VK_NULL_HANDLE;
   std::mutex offline_layouts_mutex_;
   uint32_t offline_vs_interpolator_count_ = 0;
+  // vulkan_offline_vertex_fetch: the real vertex shader of the draw whose vertex fetch words go to
+  // the system constants (nullptr if the vertex shader is translated as it is).
+  const VulkanShader* offline_vertex_fetch_shader_ = nullptr;
   // vulkan_offline_pipelines: the extended dynamic state set in the command buffer, and the groups
   // to set again regardless of their values.
   DeferredCommandBuffer::ExtendedDynamicState offline_dynamic_state_current_{};

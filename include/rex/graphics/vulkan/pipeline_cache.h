@@ -108,6 +108,15 @@ class VulkanPipelineCache {
   // shader, which are prepared for every stored shader at start. See NOTES.md of the
   // offline-shaders SDK branch.
   bool IsOffline() const { return offline_; }
+  // vulkan_offline_vertex_fetch (with vulkan_offline_pipelines): vertex shaders are translated
+  // with their vertex fetch fields cleared, the real fields read per draw from the system
+  // constants, so one translation serves every vertex layout a title rewrites its vertex shaders
+  // for.
+  bool IsOfflineVertexFetch() const { return offline_vertex_fetch_; }
+  // The shader translated in place of a vertex shader (analyzed), or nullptr to translate it as
+  // it is (no vertex fetches, too many, or relative destinations). Processor thread, or start.
+  VulkanShader* GetOfflineVertexFetchTemplate(VulkanShader& vertex_shader,
+                                              bool analyze_template = true);
   // The dynamic part of the state of the pipeline last returned by ConfigurePipeline, for the
   // command processor to set (only when IsOffline()).
   struct OfflineDynamicState {
@@ -501,6 +510,8 @@ class VulkanPipelineCache {
   VkPipelineLayout GetOfflineLibraryLayout(bool is_vertex, size_t texture_count,
                                            size_t sampler_count);
   bool offline_ = false;
+  bool offline_vertex_fetch_ = false;
+  uint64_t offline_vertex_fetch_template_count_ = 0;
   bool offline_dynamic_polygon_mode_ = false;
   bool offline_dynamic_depth_clamp_ = false;
   bool offline_dynamic_samples_ = false;

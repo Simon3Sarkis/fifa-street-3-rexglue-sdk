@@ -4477,6 +4477,21 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
                    : 0;
   uint32_t interpolator_mask = vertex_shader->writes_interpolators() & ps_interpolator_mask_unmasked;
   const bool offline_pipelines = pipeline_cache_->IsOffline();
+  // vulkan_offline_vertex_fetch: the shader translated and bound in place of the vertex shader -
+  // the same microcode with its vertex fetch fields cleared, the real ones read from the system
+  // constants. The real shader stays the one analyzed (vertex buffers, memexport, interpolators).
+  VulkanShader* vertex_shader_host = vertex_shader;
+  if (offline_pipelines && pipeline_cache_->IsOfflineVertexFetch()) {
+    VulkanShader* vertex_fetch_template =
+        pipeline_cache_->GetOfflineVertexFetchTemplate(*vertex_shader);
+    if (vertex_fetch_template) {
+      vertex_shader_host = vertex_fetch_template;
+    }
+  }
+  offline_vertex_fetch_shader_ =
+      vertex_shader_host != vertex_shader || vertex_shader_host->is_offline_vertex_fetch_template()
+          ? vertex_shader
+          : nullptr;
 
   PrimitiveProcessor::ProcessingResult primitive_processing_result;
   SpirvShaderTranslator::Modification vertex_shader_modification;
@@ -4592,7 +4607,8 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
       ps_interpolator_mask = ps_interpolator_mask_unmasked;
     }
     vertex_shader_modification = pipeline_cache_->GetCurrentVertexShaderModification(
-        *vertex_shader, primitive_processing_result.host_vertex_shader_type, vs_interpolator_mask,
+        *vertex_shader_host, primitive_processing_result.host_vertex_shader_type,
+        vs_interpolator_mask,
         ps_param_gen_pos != UINT32_MAX);
     pixel_shader_modification = pixel_shader ? pipeline_cache_->GetCurrentPixelShaderModification(
                                                    *pixel_shader, ps_interpolator_mask,
@@ -4600,6 +4616,8 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
                                              : SpirvShaderTranslator::Modification(0);
     if (offline_pipelines) {
       vertex_shader_modification.vertex.offline = 1;
+      vertex_shader_modification.vertex.runtime_vertex_fetch =
+          uint32_t(offline_vertex_fetch_shader_ != nullptr);
       if (pixel_shader) {
         pixel_shader_modification.pixel.offline = 1;
       }
@@ -4607,7 +4625,7 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
 
     // Translate the shaders now to obtain the sampler bindings.
     vertex_shader_translation = static_cast<VulkanShader::VulkanTranslation*>(
-        vertex_shader->GetOrCreateTranslation(vertex_shader_modification.value));
+        vertex_shader_host->GetOrCreateTranslation(vertex_shader_modification.value));
     pixel_shader_translation =
         pixel_shader ? static_cast<VulkanShader::VulkanTranslation*>(
                            pixel_shader->GetOrCreateTranslation(pixel_shader_modification.value))
@@ -4634,13 +4652,13 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
     draw_samplers_reused = false;
     if (!i && REXCVAR_GET(vulkan_reuse_unchanged_draw_bindings) && draw_binding_state_valid_ &&
         draw_binding_submission_ == GetCurrentSubmission() &&
-        draw_binding_vertex_shader_ == vertex_shader &&
+        draw_binding_vertex_shader_ == vertex_shader_host &&
         draw_binding_pixel_shader_ == pixel_shader) {
       draw_samplers_reused = true;
       for (uint32_t j = 0; draw_samplers_reused && j < 2; ++j) {
         const std::vector<std::pair<VulkanTextureCache::SamplerParameters, VkSampler>>&
             shader_samplers = j ? current_samplers_pixel_ : current_samplers_vertex_;
-        const VulkanShader* shader = j ? pixel_shader : vertex_shader;
+        const VulkanShader* shader = j ? pixel_shader : vertex_shader_host;
         if (!shader) {
           draw_samplers_reused = shader_samplers.empty();
           continue;
@@ -4668,7 +4686,7 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
       if (!i) {
         shader_samplers.clear();
       }
-      const VulkanShader* shader = j ? pixel_shader : vertex_shader;
+      const VulkanShader* shader = j ? pixel_shader : vertex_shader_host;
       if (!shader) {
         continue;
       }
@@ -4725,7 +4743,7 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
   // Record the state the binding fast path of the next draw compares against.
   draw_binding_state_valid_ = true;
   draw_binding_submission_ = GetCurrentSubmission();
-  draw_binding_vertex_shader_ = vertex_shader;
+  draw_binding_vertex_shader_ = vertex_shader_host;
   draw_binding_pixel_shader_ = pixel_shader;
 
   uint32_t normalized_color_mask =
@@ -4794,7 +4812,7 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
   // samplers depend on this (and in case of sampler overflow in a submission,
   // submissions must be split) - may perform dispatches and copying.
   uint32_t used_texture_mask =
-      vertex_shader->GetUsedTextureMaskAfterTranslation() |
+      vertex_shader_host->GetUsedTextureMaskAfterTranslation() |
       (pixel_shader != nullptr ? pixel_shader->GetUsedTextureMaskAfterTranslation() : 0);
   uint32_t debug_team_profile_bg_fetch_index = UINT32_MAX;
   bool debug_team_profile_bg_signed_view = false;
@@ -5043,7 +5061,7 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
   // the new layout.
   {
     rex::perf::ScopedCounterTimer stage_timer(rex::perf::CounterId::kDrawStageBindingsUs);
-    if (!UpdateBindings(vertex_shader, pixel_shader)) {
+    if (!UpdateBindings(vertex_shader_host, pixel_shader)) {
       return draw_fail("update_bindings");
     }
   }
@@ -8564,6 +8582,24 @@ void VulkanCommandProcessor::UpdateSystemConstantValues(
   dirty |= system_constants_.vs_interpolator_count != offline_vs_interpolator_count_;
   system_constants_.vs_interpolator_count = offline_vs_interpolator_count_;
 
+  // vulkan_offline_vertex_fetch: the real vertex fetch instructions of the draw's vertex shader.
+  if (offline_vertex_fetch_shader_) {
+    const std::vector<uint32_t>& vfetch_offsets =
+        offline_vertex_fetch_shader_->vertex_fetch_instruction_offsets();
+    const uint32_t* vfetch_ucode = offline_vertex_fetch_shader_->ucode_data().data();
+    size_t vfetch_slot_count =
+        std::min(vfetch_offsets.size(),
+                 size_t(SpirvShaderTranslator::kMaxRuntimeVertexFetchSlots));
+    for (size_t i = 0; i < vfetch_slot_count; ++i) {
+      const uint32_t* vfetch_words = vfetch_ucode + size_t(vfetch_offsets[i]) * 3;
+      uint32_t* slot = system_constants_.vertex_fetch_slots[i];
+      if (std::memcmp(slot, vfetch_words, sizeof(uint32_t) * 3)) {
+        std::memcpy(slot, vfetch_words, sizeof(uint32_t) * 3);
+        dirty = true;
+      }
+    }
+  }
+
   // Conversion to host normalized device coordinates.
   for (uint32_t i = 0; i < 3; ++i) {
     dirty |= system_constants_.ndc_scale[i] != viewport_info.ndc_scale[i];
@@ -8865,19 +8901,24 @@ bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
         ~(UINT32_C(1) << SpirvShaderTranslator::kDescriptorSetConstants);
     size_t uniform_buffer_alignment =
         size_t(vulkan_device->properties().minUniformBufferOffsetAlignment);
-    // System constants.
+    // System constants (vulkan_offline_vertex_fetch: with the vertex fetch slots only where a
+    // shader may read them).
+    const size_t system_constants_upload_size =
+        pipeline_cache_->IsOfflineVertexFetch()
+            ? sizeof(SpirvShaderTranslator::SystemConstants)
+            : offsetof(SpirvShaderTranslator::SystemConstants, vertex_fetch_slots_padding);
     if (!(current_constant_buffers_up_to_date_ &
           (UINT32_C(1) << SpirvShaderTranslator::kConstantBufferSystem))) {
       VkDescriptorBufferInfo& buffer_info =
           current_constant_buffer_infos_[SpirvShaderTranslator::kConstantBufferSystem];
       uint8_t* mapping = uniform_buffer_pool_->Request(
-          frame_current_, sizeof(SpirvShaderTranslator::SystemConstants), uniform_buffer_alignment,
+          frame_current_, system_constants_upload_size, uniform_buffer_alignment,
           buffer_info.buffer, buffer_info.offset);
       if (!mapping) {
         return false;
       }
-      buffer_info.range = sizeof(SpirvShaderTranslator::SystemConstants);
-      std::memcpy(mapping, &system_constants_, sizeof(SpirvShaderTranslator::SystemConstants));
+      buffer_info.range = system_constants_upload_size;
+      std::memcpy(mapping, &system_constants_, system_constants_upload_size);
       current_constant_buffers_up_to_date_ |= UINT32_C(1)
                                               << SpirvShaderTranslator::kConstantBufferSystem;
     }

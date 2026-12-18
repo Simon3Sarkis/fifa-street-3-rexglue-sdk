@@ -76,6 +76,7 @@ REXCVAR_DEFINE_STRING(shader_build_progress_file, "", "GPU/Vulkan",
 
 REXCVAR_DECLARE(bool, vulkan_offline_pipelines);
 REXCVAR_DECLARE(bool, vulkan_dynamic_rendering);
+REXCVAR_DECLARE(bool, vulkan_offline_vertex_fetch);
 
 REXCVAR_DEFINE_BOOL(vulkan_tessellation_wireframe, false, "GPU/Vulkan",
                     "Render tessellation as wireframe")
@@ -407,13 +408,15 @@ bool VulkanPipelineCache::Initialize() {
                                properties.extendedDynamicState3ColorBlendEquation &&
                                properties.extendedDynamicState3ColorWriteMask;
       offline_amd_lto_ = properties.driverID == VK_DRIVER_ID_AMD_PROPRIETARY;
+      offline_vertex_fetch_ = REXCVAR_GET(vulkan_offline_vertex_fetch);
       REXGPU_INFO(
           "[offline] Pipelines from shader libraries: fast linking {}, dynamic polygon mode {}, "
           "depth clamp {}, samples {}, sample mask {}, blending {}, AMD depth-only LTO {}, "
-          "shader objects supported {} (not used)",
+          "shader objects supported {} (not used), vertex fetch from system constants {}",
           properties.graphicsPipelineLibraryFastLinking, offline_dynamic_polygon_mode_,
           offline_dynamic_depth_clamp_, offline_dynamic_samples_, offline_dynamic_sample_mask_,
-          offline_dynamic_blend_, offline_amd_lto_, properties.shaderObjectSupported);
+          offline_dynamic_blend_, offline_amd_lto_, properties.shaderObjectSupported,
+          offline_vertex_fetch_);
     }
   }
 

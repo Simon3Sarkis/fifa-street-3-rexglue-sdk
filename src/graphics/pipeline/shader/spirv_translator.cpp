@@ -257,6 +257,12 @@ void SpirvShaderTranslator::StartTranslation() {
   spv::Id type_uint4_array_4 =
       builder_->makeArrayType(type_uint4_, builder_->makeUintConstant(4), sizeof(uint32_t) * 4);
   builder_->addDecoration(type_uint4_array_4, spv::DecorationArrayStride, sizeof(uint32_t) * 4);
+  spv::Id type_uint4_array_vertex_fetch_slots = builder_->makeArrayType(
+      type_uint4_, builder_->makeUintConstant(kMaxRuntimeVertexFetchSlots), sizeof(uint32_t) * 4);
+  builder_->addDecoration(type_uint4_array_vertex_fetch_slots, spv::DecorationArrayStride,
+                          sizeof(uint32_t) * 4);
+  static_assert(offsetof(SystemConstants, vertex_fetch_slots) % (sizeof(uint32_t) * 4) == 0,
+                "std140 arrays of uvec4 are 16-byte aligned");
   const SystemConstant system_constants[] = {
       {"flags", offsetof(SystemConstants, flags), type_uint_},
       {"vertex_index_load_address", offsetof(SystemConstants, vertex_index_load_address),
@@ -310,14 +316,22 @@ void SpirvShaderTranslator::StartTranslation() {
       {"edram_rt_clamp", offsetof(SystemConstants, edram_rt_clamp), type_float4_array_4},
       {"edram_blend_constant", offsetof(SystemConstants, edram_blend_constant), type_float4_},
       {"vs_interpolator_count", offsetof(SystemConstants, vs_interpolator_count), type_uint_},
+      {"vertex_fetch_slots", offsetof(SystemConstants, vertex_fetch_slots),
+       type_uint4_array_vertex_fetch_slots},
   };
+  // vulkan_offline_vertex_fetch: the vertex fetch slots (the last member) are only declared where
+  // they're read, so the other shaders' constant block is as without them.
+  size_t system_constant_count = rex::countof(system_constants);
+  if (!(is_vertex_shader() && GetSpirvShaderModification().vertex.runtime_vertex_fetch)) {
+    --system_constant_count;
+  }
   id_vector_temp_.clear();
-  id_vector_temp_.reserve(rex::countof(system_constants));
-  for (size_t i = 0; i < rex::countof(system_constants); ++i) {
+  id_vector_temp_.reserve(system_constant_count);
+  for (size_t i = 0; i < system_constant_count; ++i) {
     id_vector_temp_.push_back(system_constants[i].type);
   }
   spv::Id type_system_constants = builder_->makeStructType(id_vector_temp_, "XeSystemConstants");
-  for (size_t i = 0; i < rex::countof(system_constants); ++i) {
+  for (size_t i = 0; i < system_constant_count; ++i) {
     const SystemConstant& system_constant = system_constants[i];
     builder_->addMemberName(type_system_constants, static_cast<unsigned int>(i),
                             system_constant.name);
@@ -500,6 +514,12 @@ void SpirvShaderTranslator::StartTranslation() {
     var_main_vfetch_address_ =
         builder_->createVariable(spv::NoPrecision, spv::StorageClassFunction, type_int_,
                                  "xe_var_vfetch_address", const_int_0_);
+    var_main_vfetch_constant_ = spv::NoResult;
+    if (is_vertex_shader() && GetSpirvShaderModification().vertex.runtime_vertex_fetch) {
+      var_main_vfetch_constant_ =
+          builder_->createVariable(spv::NoPrecision, spv::StorageClassFunction, type_uint_,
+                                   "xe_var_vfetch_constant", const_uint_0_);
+    }
     var_main_tfetch_lod_ =
         builder_->createVariable(spv::NoPrecision, spv::StorageClassFunction, type_float_,
                                  "xe_var_tfetch_lod", const_float_0_);

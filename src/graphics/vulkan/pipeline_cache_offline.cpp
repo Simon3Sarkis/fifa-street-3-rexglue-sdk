@@ -25,6 +25,7 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <unordered_set>
 #include <vector>
 
 #include <fmt/format.h>
@@ -43,6 +44,8 @@
 #include <rex/graphics/vulkan/shader.h>
 #include <rex/graphics/xenos.h>
 #include <rex/hash.h>
+#include <rex/memory.h>
+
 
 REXCVAR_DEFINE_BOOL(vulkan_offline_pipelines, false, "GPU/Vulkan",
                     "Guest pipelines depend only on the shaders: render state is dynamic "
@@ -68,6 +71,13 @@ REXCVAR_DEFINE_BOOL(vulkan_offline_geometry_variants, true, "GPU/Vulkan",
 REXCVAR_DEFINE_BOOL(vulkan_offline_centroid_variants, true, "GPU/Vulkan",
                     "vulkan_offline_pipelines: at start, also make every pixel shader's library "
                     "with all inputs sampled at the centroid (multisampled draws)")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+
+REXCVAR_DEFINE_BOOL(vulkan_offline_vertex_fetch, true, "GPU/Vulkan",
+                    "vulkan_offline_pipelines: translate vertex shaders with their vertex fetch "
+                    "fields cleared and read the real fields per draw (format, stride, offset, "
+                    "destination...), so one translation serves every vertex layout a game "
+                    "rewrites its vertex shaders for; off = a translation per rewritten shader")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
 REXCVAR_DEFINE_BOOL(vulkan_offline_log, false, "GPU/Vulkan",
@@ -630,6 +640,75 @@ bool VulkanPipelineCache::ConfigureOfflinePipeline(
   return pipeline_out != VK_NULL_HANDLE && pipeline_layout_out != nullptr;
 }
 
+VulkanShader* VulkanPipelineCache::GetOfflineVertexFetchTemplate(VulkanShader& vertex_shader,
+                                                                 bool analyze_template) {
+  if (!offline_vertex_fetch_ || vertex_shader.type() != xenos::ShaderType::kVertex) {
+    return nullptr;
+  }
+  if (vertex_shader.is_offline_vertex_fetch_template()) {
+    if (analyze_template && !vertex_shader.is_ucode_analyzed()) {
+      vertex_shader.AnalyzeUcode(ucode_disasm_buffer_);
+    }
+    return &vertex_shader;
+  }
+  if (vertex_shader.offline_vertex_fetch_template_known()) {
+    VulkanShader* template_shader = vertex_shader.offline_vertex_fetch_template();
+    if (template_shader && analyze_template && !template_shader->is_ucode_analyzed()) {
+      template_shader->AnalyzeUcode(ucode_disasm_buffer_);
+    }
+    return template_shader;
+  }
+  if (!vertex_shader.is_ucode_analyzed()) {
+    vertex_shader.AnalyzeUcode(ucode_disasm_buffer_);
+  }
+  const std::vector<uint32_t>& offsets = vertex_shader.vertex_fetch_instruction_offsets();
+  const std::vector<uint32_t>& ucode = vertex_shader.ucode_data();
+  bool eligible = !offsets.empty() &&
+                  offsets.size() <= SpirvShaderTranslator::kMaxRuntimeVertexFetchSlots;
+  std::vector<uint32_t> normalized;
+  if (eligible) {
+    normalized = ucode;
+    for (uint32_t offset : offsets) {
+      uint32_t* words = normalized.data() + size_t(offset) * 3;
+      if (size_t(offset) * 3 + 3 > normalized.size() || (words[0] & (UINT32_C(1) << 18))) {
+        // Out of the microcode, or a relative destination register.
+        eligible = false;
+        break;
+      }
+      // Kept: the opcode, the index source register (relative or not) and swizzle, the
+      // must-be-one bit, and the predication. Everything a title rewrites per vertex layout is
+      // cleared.
+      words[0] &= UINT32_C(0x1F) | (UINT32_C(0x3F) << 5) | (UINT32_C(1) << 11) |
+                  (UINT32_C(1) << 19) | (UINT32_C(3) << 30);
+      words[1] &= UINT32_C(1) << 31;
+      words[2] &= UINT32_C(1) << 31;
+    }
+  }
+  VulkanShader* template_shader = nullptr;
+  if (eligible) {
+    // Hashed in the guest byte order, as every shader.
+    std::vector<uint32_t> guest(normalized.size());
+    rex::memory::copy_and_swap(guest.data(), normalized.data(), normalized.size());
+    uint64_t hash = XXH3_64bits(guest.data(), guest.size() * sizeof(uint32_t));
+    if (hash == vertex_shader.ucode_data_hash()) {
+      // Already in the cleared form (from the game's files): its own template.
+      template_shader = &vertex_shader;
+    } else {
+      template_shader = LoadShader(xenos::ShaderType::kVertex, guest.data(),
+                                   uint32_t(guest.size()), hash);
+    }
+    if (!template_shader->is_offline_vertex_fetch_template()) {
+      template_shader->SetIsOfflineVertexFetchTemplate();
+      ++offline_vertex_fetch_template_count_;
+    }
+    if (analyze_template && !template_shader->is_ucode_analyzed()) {
+      template_shader->AnalyzeUcode(ucode_disasm_buffer_);
+    }
+  }
+  vertex_shader.SetOfflineVertexFetchTemplate(template_shader);
+  return template_shader;
+}
+
 void VulkanPipelineCache::GetOfflinePredictedModifications(
     const Shader& shader, std::vector<uint64_t>& modifications_out) const {
   modifications_out.clear();
@@ -642,6 +721,8 @@ void VulkanPipelineCache::GetOfflinePredictedModifications(
     uint32_t interpolator_count = GetOfflineVertexShaderInterpolatorCount(shader);
     modification.vertex.interpolator_mask = (uint32_t(1) << interpolator_count) - 1;
     modification.vertex.offline = 1;
+    modification.vertex.runtime_vertex_fetch =
+        uint32_t(static_cast<const VulkanShader&>(shader).is_offline_vertex_fetch_template());
     modification.vertex.vertex_kill_and =
         uint32_t(device_properties.shaderCullDistance &&
                  (shader.writes_point_size_edge_flag_kill_vertex() & 0b100));
@@ -791,7 +872,9 @@ uint32_t VulkanPipelineCache::PrepareOfflineShaderNow(VulkanShader& shader) {
   if (!offline_) {
     return 0;
   }
-  return PrepareOfflineShader(shader, *shader_translator_, ucode_disasm_buffer_, false);
+  VulkanShader* template_shader = GetOfflineVertexFetchTemplate(shader);
+  return PrepareOfflineShader(template_shader ? *template_shader : shader, *shader_translator_,
+                              ucode_disasm_buffer_, false);
 }
 
 void VulkanPipelineCache::PrepareOfflineLibraries() {
@@ -800,6 +883,23 @@ void VulkanPipelineCache::PrepareOfflineLibraries() {
   shaders.reserve(shaders_.size());
   for (const auto& shader_pair : shaders_) {
     shaders.push_back(shader_pair.second);
+  }
+  // vulkan_offline_vertex_fetch: vertex shaders are prepared in their cleared form, once for all
+  // their vertex layouts.
+  if (offline_vertex_fetch_) {
+    std::vector<VulkanShader*> stored_shaders = std::move(shaders);
+    shaders.clear();
+    std::unordered_set<VulkanShader*> shaders_added;
+    for (VulkanShader* shader : stored_shaders) {
+      VulkanShader* template_shader = GetOfflineVertexFetchTemplate(*shader);
+      VulkanShader* prepared = template_shader ? template_shader : shader;
+      if (shaders_added.insert(prepared).second) {
+        shaders.push_back(prepared);
+      }
+    }
+    REXGPU_INFO("[offline] Vertex fetch from the system constants: {} stored shaders, {} to prepare, "
+                "{} vertex shader templates",
+                stored_shaders.size(), shaders.size(), offline_vertex_fetch_template_count_);
   }
   // Vertex input libraries: one per topology class.
   {
