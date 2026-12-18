@@ -81,8 +81,11 @@ struct Options {
   // The steps, made when the player presses Install.
   std::function<std::vector<Step>(const Choices&)> make_steps;
   std::string done_text;  // under "<game> is installed"
-  // Update mode: no questions, the steps of `preset` run at once (a new port version).
+  // Update mode: no questions, the steps of `preset` run at once (a new port version, a new graphics
+  // driver).
   bool run_at_once = false;
+  // Done: close with kPlay at once (no Done page, no click), e.g. after a shader update at launch.
+  bool play_when_done = false;
   Choices preset;
 };
 
@@ -136,5 +139,11 @@ void ApplyWindowIcon(void* native_window, const std::filesystem::path& ico);
 
 // "7.30 GB"
 std::string FormatBytes(uint64_t bytes);
+
+// The graphics card the Vulkan backend picks (the vulkan_device setting, else the discrete GPU first, as
+// the SDK's VulkanProvider) as one line: vendor and device IDs, driver version, pipeline cache UUID and
+// name. Its driver-side pipelines are only valid for this line: save it with the prepared shaders and
+// compare it at each start. Empty if Vulkan isn't there.
+std::string GpuFingerprint();
 
 }  // namespace rex::ui::setup
