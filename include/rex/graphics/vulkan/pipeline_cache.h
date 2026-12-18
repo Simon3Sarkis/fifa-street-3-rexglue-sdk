@@ -94,6 +94,13 @@ class VulkanPipelineCache {
       VulkanRenderTargetCache::RenderPassKey render_pass_key, VkPipeline& pipeline_out,
       const PipelineLayoutProvider*& pipeline_layout_out, void** pipeline_handle_out = nullptr);
   bool IsCreatingPipelines() const;
+
+  // A shader the guest has just created, before a draw uses it (from a game hook on the title's
+  // shader creation). Any thread. The processor thread loads it at the next submission end, and
+  // every stored pipeline description that was waiting for it (vulkan_pipeline_cache_file entries
+  // whose shaders were not in the shader storage yet) is translated there and built on the
+  // creation threads, so its first draw finds it ready.
+  void PrepareGuestShader(xenos::ShaderType type, const uint32_t* ucode, uint32_t dword_count);
   void GetPipelineAndLayoutByHandle(void* handle, VkPipeline& pipeline_out,
                                     const PipelineLayoutProvider*& pipeline_layout_out,
                                     bool* is_placeholder_out = nullptr) const;
@@ -238,13 +245,16 @@ class VulkanPipelineCache {
     // destroyed by it while the pipeline cache is active.
     std::atomic<const PipelineLayoutProvider*> pipeline_layout{nullptr};
     std::atomic<bool> is_placeholder{false};
+    // Queued or being built ahead of its first draw (PrepareGuestShader).
+    std::atomic<bool> early_building{false};
     Pipeline() = default;
     Pipeline(const PipelineLayoutProvider* pipeline_layout_provider)
         : pipeline_layout(pipeline_layout_provider) {}
     Pipeline(const Pipeline& other)
         : pipeline(other.pipeline.load(std::memory_order_acquire)),
           pipeline_layout(other.pipeline_layout.load(std::memory_order_acquire)),
-          is_placeholder(other.is_placeholder.load(std::memory_order_acquire)) {}
+          is_placeholder(other.is_placeholder.load(std::memory_order_acquire)),
+          early_building(other.early_building.load(std::memory_order_acquire)) {}
     Pipeline& operator=(const Pipeline& other) {
       if (this == &other) {
         return *this;
@@ -253,6 +263,8 @@ class VulkanPipelineCache {
       pipeline_layout.store(other.pipeline_layout.load(std::memory_order_acquire),
                             std::memory_order_release);
       is_placeholder.store(other.is_placeholder.load(std::memory_order_acquire),
+                           std::memory_order_release);
+      early_building.store(other.early_building.load(std::memory_order_acquire),
                            std::memory_order_release);
       return *this;
     }
@@ -471,6 +483,24 @@ class VulkanPipelineCache {
                       PipelineCreationArgumentsPriorityComparator>
       creation_queue_;
   size_t creation_threads_busy_ = 0;
+  // Pipelines built ahead of their first draw (PrepareGuestShader): taken by creation threads 1+
+  // when creation_queue_ is empty, not awaited at submission end. Under creation_request_lock_.
+  std::deque<PipelineCreationArguments> early_creation_queue_;
+
+  // PrepareGuestShader input, under prepare_lock_.
+  std::mutex prepare_lock_;
+  std::vector<std::pair<xenos::ShaderType, std::vector<uint32_t>>> prepare_queue_;
+  std::atomic<bool> prepare_pending_{false};
+  // Stored pipeline descriptions whose shaders were not loaded yet (processor thread).
+  std::vector<PipelineStoredDescription> waiting_pipelines_;
+  bool waiting_pipelines_changed_ = false;
+  size_t prepared_shader_count_ = 0;
+  size_t prepared_pipeline_count_ = 0;
+  // Processor thread, from EndSubmission: loads prepared shaders and queues the pipelines that
+  // have all their shaders now, within a time budget.
+  void ProcessPreparedShaders();
+  // Processor thread: a draw needs a pipeline still in the early queue or being built early.
+  void FinishEarlyPipeline(std::pair<const PipelineDescription, Pipeline>& pipeline);
   bool startup_loading_ = false;
   std::unique_ptr<rex::thread::Event> creation_completion_event_;
   bool creation_completion_set_event_ = false;

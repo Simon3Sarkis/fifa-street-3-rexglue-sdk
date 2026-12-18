@@ -147,6 +147,13 @@ class CommandProcessor {
   // awaited.
   virtual void InitializeShaderStorage(const std::filesystem::path& cache_root, uint32_t title_id,
                                        bool blocking);
+  // See IGraphicsSystem::PrepareGuestShader. Any thread.
+  virtual void PrepareGuestShader(xenos::ShaderType type, const uint32_t* ucode,
+                                  uint32_t dword_count) {
+    (void)type;
+    (void)ucode;
+    (void)dword_count;
+  }
 
   void InitializeRingBuffer(uint32_t ptr, uint32_t size_log2);
   void EnableReadPointerWriteBack(uint32_t ptr, uint32_t block_size_log2);
