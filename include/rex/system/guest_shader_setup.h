@@ -46,8 +46,9 @@ class GuestShaderSetup {
   GuestShaderSetup(const GuestShaderSetup&) = delete;
   GuestShaderSetup& operator=(const GuestShaderSetup&) = delete;
 
-  // Calls a guest function (up to 8 integer arguments in r3...r10) on the job's guest thread.
-  // Returns r3.
+  // Calls a guest function on the job's guest thread: integer arguments 1-8 in r3...r10, 9-16
+  // (32-bit) on the stack where the callee reads them (84(r1), 92(r1)...; pass 0 for unused
+  // out-pointers such as D3DXCompileShader's error and constant table buffers). Returns r3.
   uint64_t Call(uint32_t guest_address, std::initializer_list<uint64_t> args = {});
 
   // Guest memory (the system heap) for inputs and outputs, freed when the job ends.

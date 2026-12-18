@@ -34,11 +34,13 @@ GuestShaderSetup::~GuestShaderSetup() {
 }
 
 uint64_t GuestShaderSetup::Call(uint32_t guest_address, std::initializer_list<uint64_t> args) {
-  uint64_t arg_values[8] = {};
+  // Arguments 1-8 in r3...r10; 9-16 on the stack at 84(r1), 92(r1)... as the callee reads them
+  // (32-bit values, the function dispatcher's stack argument path).
+  uint64_t arg_values[16] = {};
   size_t arg_count = 0;
   for (uint64_t arg : args) {
-    if (arg_count >= 8) {
-      REXSYS_ERROR("Guest shader setup: more than 8 arguments for {:08X}", guest_address);
+    if (arg_count >= 16) {
+      REXSYS_ERROR("Guest shader setup: more than 16 arguments for {:08X}", guest_address);
       return 0;
     }
     arg_values[arg_count++] = arg;
