@@ -48,6 +48,10 @@ class InputSystem : public system::IInputSystem {
   /// it is released (per button), so the press that closed the menu doesn't reach the game.
   /// Also done by itself whenever the active callback turns from false to true.
   void IgnoreButtonsHeldNow();
+  /// A system dialog (XAM message box, keyboard) opened or closed. While one is open the guest's
+  /// pads read as idle, as on a console where the system UI owns the controller; buttons held when
+  /// the last one closes stay away from the guest until released (as for a host menu).
+  void SetSystemUiOpen(bool open) { system_ui_depth_.fetch_add(open ? 1 : -1); }
   /// Timed test input merged into the guest pad (see input_script.h). Null turns it off.
   void SetScript(std::unique_ptr<InputScript> script) { script_ = std::move(script); }
   /// Hook for the script's `snap` command (no-op without a script).
@@ -103,6 +107,11 @@ class InputSystem : public system::IInputSystem {
   };
   ButtonFilter button_filters_[4];
   std::atomic<bool> ignore_held_requested_[4] = {};
+  std::atomic<int> system_ui_depth_ = 0;
+  // Input-script pad (user 0) while a system dialog is open: given to the dialog, not the guest.
+  // buttons | lx << 16 | ly << 32, and whether it is set.
+  std::atomic<uint64_t> script_ui_pad_ = 0;
+  std::atomic<bool> script_ui_pad_set_ = false;
   uint16_t FilterGuestButtons(uint32_t user_index, uint16_t physical, uint16_t delivered,
                               uint16_t chord_mask, bool active);
   std::unique_ptr<DeviceAssignment> assignment_;

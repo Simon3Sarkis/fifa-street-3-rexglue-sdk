@@ -520,7 +520,8 @@ X_RESULT InputSystem::GetState(uint32_t user_index, X_INPUT_STATE* out_state) {
       menu_chord_buttons != 0 &&
       (physical_buttons & menu_chord_buttons) == menu_chord_buttons;
 
-  const bool active = !active_callback_ || active_callback_();
+  const bool active =
+      (!active_callback_ || active_callback_()) && system_ui_depth_.load() <= 0;
   if (!active) {
     std::memset(&merged.gamepad, 0, sizeof(merged.gamepad));
   }
@@ -543,7 +544,18 @@ X_RESULT InputSystem::GetState(uint32_t user_index, X_INPUT_STATE* out_state) {
     script_to_pad = true;
   }
   // Scripted test input goes on top, after the focus gate, so background runs still play it.
-  if (script_ && !script_to_pad) {
+  if (script_ && !script_to_pad && system_ui_depth_.load() > 0) {
+    // A system dialog owns the controller: the script's pad goes to it (GetUiGamepadState).
+    X_INPUT_GAMEPAD scripted = {};
+    script_->Apply(user_index, scripted);
+    if (user_index == 0) {
+      script_ui_pad_ = uint64_t(uint16_t(scripted.buttons)) |
+                       uint64_t(uint16_t(int16_t(scripted.thumb_lx))) << 16 |
+                       uint64_t(uint16_t(int16_t(scripted.thumb_ly))) << 32;
+      script_ui_pad_set_ = true;
+    }
+  } else if (script_ && !script_to_pad) {
+    script_ui_pad_set_ = false;
     const uint32_t changes = script_->Apply(user_index, merged.gamepad);
     merged.packet_number = static_cast<uint32_t>(merged.packet_number) + changes;
     // A scripted chord counts too, so test scripts can open the menu.
@@ -599,6 +611,14 @@ bool InputSystem::GetUiGamepadState(X_INPUT_GAMEPAD* out_gamepad) {
       merged.thumb_rx = merge_axis(merged.thumb_rx, state.gamepad.thumb_rx);
       merged.thumb_ry = merge_axis(merged.thumb_ry, state.gamepad.thumb_ry);
     }
+  }
+
+  if (script_ui_pad_set_.load() && system_ui_depth_.load() > 0) {
+    const uint64_t p = script_ui_pad_.load();
+    any = true;
+    merged.buttons = static_cast<uint16_t>(merged.buttons) | uint16_t(p);
+    merged.thumb_lx = merge_axis(merged.thumb_lx, int16_t(uint16_t(p >> 16)));
+    merged.thumb_ly = merge_axis(merged.thumb_ly, int16_t(uint16_t(p >> 32)));
   }
 
   if (out_gamepad) {

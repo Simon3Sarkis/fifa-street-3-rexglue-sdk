@@ -16,12 +16,21 @@
 #include <rex/system/kernel_state.h>
 
 #include <imgui.h>
+#include <cctype>
+#include <cstdio>
+#include <cstring>
 
 REXCVAR_DEFINE_BOOL(headless, false, "Kernel",
                     "Don't display any UI, using defaults for prompts as needed");
 REXCVAR_DEFINE_STRING(xam_keyboard_test_text, "", "Kernel",
                       "Test runs: the keyboard UI returns this text at once, as if typed and "
                       "confirmed (empty = show the keyboard dialog)");
+REXCVAR_DEFINE_BOOL(xam_dialog_pad, true, "Kernel",
+                    "System dialogs (message boxes, the keyboard) take the controller while open "
+                    "and the game reads its pads as idle meanwhile, as on a console; the keyboard "
+                    "gets an on-screen key grid. false = mouse and keyboard only, the game keeps "
+                    "the pad (old behaviour)");
+#include <rex/input/input_system.h>
 #include <rex/kernel/xam/private.h>
 #include <rex/hook.h>
 #include <rex/types.h>
@@ -57,14 +66,100 @@ using namespace rex::system;
 
 extern std::atomic<int> xam_dialogs_shown_;
 
+namespace {
+rex::input::InputSystem* XamInputSystem() {
+  auto* runtime = REX_KERNEL_STATE() ? REX_KERNEL_STATE()->emulator() : nullptr;
+  return runtime ? static_cast<rex::input::InputSystem*>(runtime->input_system()) : nullptr;
+}
+// While a dialog waits: the game's pads read idle (xam_dialog_pad).
+struct SystemUiScope {
+  bool on = REXCVAR_GET(xam_dialog_pad);
+  SystemUiScope() {
+    if (auto* is = on ? XamInputSystem() : nullptr) is->SetSystemUiOpen(true);
+  }
+  ~SystemUiScope() {
+    if (auto* is = on ? XamInputSystem() : nullptr) is->SetSystemUiOpen(false);
+  }
+};
+}  // namespace
+
 class XamDialog : public rex::ui::ImGuiDialog {
  public:
   void set_close_callback(std::function<void()> close_callback) {
     close_callback_ = close_callback;
   }
+  ~XamDialog() override {
+    if (nav_flags_added_) {
+      GetIO().ConfigFlags &= ~ImGuiConfigFlags_NavEnableGamepad;
+    }
+  }
 
  protected:
   XamDialog(rex::ui::ImGuiDrawer* imgui_drawer) : rex::ui::ImGuiDialog(imgui_drawer) {}
+
+  // Call at the start of each OnDraw: gives the controller to ImGui navigation (d-pad / left stick
+  // move, A presses the focused item) and returns the buttons newly pressed this frame, for the
+  // dialog's own B / X / Y / START handling. Buttons held when the dialog opened count only once
+  // released and pressed again, so the press that opened it doesn't also answer it.
+  uint16_t PadFrame(ImGuiIO& io) {
+    using namespace rex::input;
+    pad_connected_ = false;
+    X_INPUT_GAMEPAD pad = {};
+    auto* is = REXCVAR_GET(xam_dialog_pad) ? XamInputSystem() : nullptr;
+    if (!is || !is->GetUiGamepadState(&pad)) {
+      return 0;
+    }
+    pad_connected_ = true;
+    uint16_t b = static_cast<uint16_t>(pad.buttons);
+    const int16_t lx = static_cast<int16_t>(pad.thumb_lx), ly = static_cast<int16_t>(pad.thumb_ly);
+    if (ly > 16000) b |= X_INPUT_GAMEPAD_DPAD_UP;
+    if (ly < -16000) b |= X_INPUT_GAMEPAD_DPAD_DOWN;
+    if (lx < -16000) b |= X_INPUT_GAMEPAD_DPAD_LEFT;
+    if (lx > 16000) b |= X_INPUT_GAMEPAD_DPAD_RIGHT;
+    if (!pad_started_) {
+      pad_started_ = true;
+      ignore_ = b;
+    }
+    ignore_ &= b;
+    b &= static_cast<uint16_t>(~ignore_);
+    // In the keyboard, the first move or A only says "I'm using the controller" (focus goes to the
+    // key grid); it acts once released and pressed again.
+    pad_first_press_ = false;
+    if (b && !pad_used_) {
+      pad_used_ = true;
+      pad_first_press_ = true;
+      if (swallow_first_press_) {
+        // Only moving and A: B / X / Y / START are the dialog's own and act at once.
+        const uint16_t nav = X_INPUT_GAMEPAD_DPAD_UP | X_INPUT_GAMEPAD_DPAD_DOWN |
+                             X_INPUT_GAMEPAD_DPAD_LEFT | X_INPUT_GAMEPAD_DPAD_RIGHT |
+                             X_INPUT_GAMEPAD_A;
+        ignore_ = static_cast<uint16_t>(b & nav);
+        b = static_cast<uint16_t>(b & ~nav);
+      }
+    }
+    if (!(io.ConfigFlags & ImGuiConfigFlags_NavEnableGamepad)) {
+      io.ConfigFlags |= ImGuiConfigFlags_NavEnableGamepad;
+      nav_flags_added_ = true;
+    }
+    io.BackendFlags |= ImGuiBackendFlags_HasGamepad;
+    io.AddKeyEvent(ImGuiKey_GamepadDpadUp, (b & X_INPUT_GAMEPAD_DPAD_UP) != 0);
+    io.AddKeyEvent(ImGuiKey_GamepadDpadDown, (b & X_INPUT_GAMEPAD_DPAD_DOWN) != 0);
+    io.AddKeyEvent(ImGuiKey_GamepadDpadLeft, (b & X_INPUT_GAMEPAD_DPAD_LEFT) != 0);
+    io.AddKeyEvent(ImGuiKey_GamepadDpadRight, (b & X_INPUT_GAMEPAD_DPAD_RIGHT) != 0);
+    io.AddKeyEvent(ImGuiKey_GamepadFaceDown, (b & X_INPUT_GAMEPAD_A) != 0);
+    const uint16_t pressed = static_cast<uint16_t>(b & ~last_buttons_);
+    last_buttons_ = b;
+    if (pressed || pad_first_press_) {
+      REXKRNL_DEBUG("XAM dialog: pad pressed {:04X}{}", pressed,
+                    pad_first_press_ ? " (first press)" : "");
+    }
+    return pressed;
+  }
+  bool pad_connected() const { return pad_connected_; }
+  // True on the frame the pad was first pressed while the dialog is open.
+  bool pad_first_press() const { return pad_first_press_; }
+  // Dialogs whose focus may start away from their pad controls (the keyboard's text box).
+  bool swallow_first_press_ = false;
 
   void OnClose() override {
     if (close_callback_) {
@@ -74,6 +169,13 @@ class XamDialog : public rex::ui::ImGuiDialog {
 
  private:
   std::function<void()> close_callback_ = nullptr;
+  bool pad_started_ = false;
+  bool pad_connected_ = false;
+  bool pad_used_ = false;
+  bool pad_first_press_ = false;
+  bool nav_flags_added_ = false;
+  uint16_t ignore_ = 0;
+  uint16_t last_buttons_ = 0;
 };
 
 template <typename T>
@@ -92,7 +194,10 @@ X_RESULT xeXamDispatchDialog(T* dialog, std::function<X_RESULT(T*)> close_callba
     if (app_context &&
         app_context->CallInUIThreadSynchronous([&dialog, &fence]() { dialog->Then(&fence); })) {
       ++xam_dialogs_shown_;
-      fence.Wait();
+      {
+        SystemUiScope system_ui;
+        fence.Wait();
+      }
       --xam_dialogs_shown_;
     } else {
       delete dialog;
@@ -134,7 +239,10 @@ X_RESULT xeXamDispatchDialogEx(T* dialog,
     if (app_context &&
         app_context->CallInUIThreadSynchronous([&dialog, &fence]() { dialog->Then(&fence); })) {
       ++xam_dialogs_shown_;
-      fence.Wait();
+      {
+        SystemUiScope system_ui;
+        fence.Wait();
+      }
       --xam_dialogs_shown_;
     } else {
       delete dialog;
@@ -229,6 +337,7 @@ class MessageBoxDialog : public XamDialog {
   uint32_t chosen_button() const { return chosen_button_; }
 
   void OnDraw(ImGuiIO& io) override {
+    const uint16_t pressed = PadFrame(io);
     bool first_draw = false;
     if (!has_opened_) {
       ImGui::OpenPopup(title_.c_str());
@@ -239,16 +348,28 @@ class MessageBoxDialog : public XamDialog {
       if (description_.size()) {
         ImGui::Text("%s", description_.c_str());
       }
-      if (first_draw) {
-        ImGui::SetKeyboardFocusHere();
-      }
       for (size_t i = 0; i < buttons_.size(); ++i) {
+        // Focus starts on the game's active button, as on a console.
+        if (first_draw && i == (default_button_ < buttons_.size() ? default_button_ : 0)) {
+          ImGui::SetKeyboardFocusHere();
+        }
         if (ImGui::Button(buttons_[i].c_str())) {
           chosen_button_ = static_cast<uint32_t>(i);
           ImGui::CloseCurrentPopup();
           Close();
         }
         ImGui::SameLine();
+      }
+      if (pad_connected()) {
+        ImGui::NewLine();
+        ImGui::TextDisabled("(A) select    (B) back");
+      }
+      // B backs out by choosing the last button (usually No / Cancel). Telling the game the box
+      // was cancelled (X_ERROR_CANCELLED) left Top Spin 3's menu waiting for ever (pad_cancel1).
+      if ((pressed & rex::input::X_INPUT_GAMEPAD_B) && !buttons_.empty()) {
+        chosen_button_ = static_cast<uint32_t>(buttons_.size() - 1);
+        ImGui::CloseCurrentPopup();
+        Close();
       }
       ImGui::Spacing();
       ImGui::Spacing();
@@ -327,6 +448,7 @@ u32 XamShowMessageBoxUI_entry(u32 user_index, mapped_wstring title_ptr, mapped_w
     }
     auto close = [result_ptr](MessageBoxDialog* dialog) -> X_RESULT {
       *result_ptr = dialog->chosen_button();
+      REXKRNL_INFO("XamShowMessageBoxUI: button {} chosen", dialog->chosen_button());
       return X_ERROR_SUCCESS;
     };
     const Runtime* emulator = REX_KERNEL_STATE()->emulator();
@@ -366,6 +488,7 @@ class KeyboardInputDialog : public XamDialog {
       }
     }
     text_ = default_text;
+    swallow_first_press_ = true;
     text_buffer_.resize(max_length);
     rex::string::copy_truncating(text_buffer_.data(), default_text_, text_buffer_.size());
   }
@@ -374,10 +497,14 @@ class KeyboardInputDialog : public XamDialog {
   bool cancelled() const { return cancelled_; }
 
   void OnDraw(ImGuiIO& io) override {
+    const uint16_t pressed = PadFrame(io);
+    bool first_draw = false;
     if (!has_opened_) {
       ImGui::OpenPopup(title_.c_str());
       has_opened_ = true;
-      focus_request_frames_ = 10;
+      first_draw = true;
+      // With a controller, focus starts on the key grid; otherwise on the text box, to type.
+      focus_request_frames_ = pad_connected() ? 0 : 10;
     }
     if (ImGui::BeginPopupModal(title_.c_str(), nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
       if (description_.size()) {
@@ -388,12 +515,7 @@ class KeyboardInputDialog : public XamDialog {
       }
       if (ImGui::InputText("##body", text_buffer_.data(), text_buffer_.size(),
                            ImGuiInputTextFlags_EnterReturnsTrue)) {
-        // Note: constructing from the pointer only - the buffer is
-        // NUL-padded to max_length, and (data, size) would keep the padding.
-        text_ = std::string(text_buffer_.data());
-        cancelled_ = false;
-        ImGui::CloseCurrentPopup();
-        Close();
+        Accept();
       }
       if (focus_request_frames_) {
         if (ImGui::IsItemActive()) {
@@ -402,18 +524,26 @@ class KeyboardInputDialog : public XamDialog {
           --focus_request_frames_;
         }
       }
+      if (pad_first_press()) {
+        focus_request_frames_ = 0;
+      }
+      if (REXCVAR_GET(xam_dialog_pad)) {
+        DrawKeyGrid((first_draw && pad_connected()) || pad_first_press());
+      }
       if (ImGui::Button("OK")) {
-        text_ = std::string(text_buffer_.data());
-        cancelled_ = false;
-        ImGui::CloseCurrentPopup();
-        Close();
+        Accept();
       }
       ImGui::SameLine();
       if (ImGui::Button("Cancel")) {
-        text_ = "";
-        cancelled_ = true;
-        ImGui::CloseCurrentPopup();
-        Close();
+        Cancel();
+      }
+      if (pad_connected()) {
+        ImGui::SameLine();
+        ImGui::TextDisabled("  (X) delete  (Y) space  (START) done  (B) cancel");
+        if (pressed & rex::input::X_INPUT_GAMEPAD_X) Backspace();
+        if (pressed & rex::input::X_INPUT_GAMEPAD_Y) Type(' ');
+        if (pressed & rex::input::X_INPUT_GAMEPAD_START) Accept();
+        if (pressed & rex::input::X_INPUT_GAMEPAD_B) Cancel();
       }
       ImGui::Spacing();
       ImGui::EndPopup();
@@ -423,6 +553,72 @@ class KeyboardInputDialog : public XamDialog {
   }
 
  private:
+  size_t Length() const { return std::strlen(text_buffer_.data()); }
+  void Type(char c) {
+    REXKRNL_DEBUG("XamShowKeyboardUI: key '{}'", c);
+    const size_t n = Length();
+    if (n + 1 < text_buffer_.size()) {
+      text_buffer_[n] = c;
+      text_buffer_[n + 1] = '\0';
+    }
+  }
+  void Backspace() {
+    const size_t n = Length();
+    if (n) text_buffer_[n - 1] = '\0';
+  }
+  void Accept() {
+    // Note: constructing from the pointer only - the buffer is
+    // NUL-padded to max_length, and (data, size) would keep the padding.
+    text_ = std::string(text_buffer_.data());
+    cancelled_ = false;
+    ImGui::CloseCurrentPopup();
+    Close();
+  }
+  void Cancel() {
+    text_ = "";
+    cancelled_ = true;
+    ImGui::CloseCurrentPopup();
+    Close();
+  }
+  // On-screen keys for a controller (mouse clicks work too). Shift starts on for an empty box and
+  // goes off after one letter, so names come out capitalised.
+  void DrawKeyGrid(bool focus_first) {
+    static const char* const kRows[] = {"1234567890", "qwertyuiop", "asdfghjkl-", "zxcvbnm.,'"};
+    const bool upper = shift_ || (auto_shift_ && Length() == 0);
+    const ImVec2 key(30, 30);
+    ImGui::Spacing();
+    for (const char* row : kRows) {
+      for (const char* c = row; *c; ++c) {
+        const char ch = upper ? static_cast<char>(std::toupper(*c)) : *c;
+        char label[8];
+        std::snprintf(label, sizeof(label), "%c##k%c", ch, *c);
+        if (focus_first && c == kRows[1]) {
+          ImGui::SetKeyboardFocusHere();
+          focus_first = false;
+        }
+        if (ImGui::Button(label, key)) {
+          Type(ch);
+          if (std::isalpha(static_cast<unsigned char>(ch))) shift_ = false;
+        }
+        ImGui::SameLine();
+      }
+      ImGui::NewLine();
+    }
+    if (ImGui::Button(upper ? "SHIFT##kshift" : "shift##kshift", ImVec2(76, 30))) {
+      shift_ = !upper;
+      auto_shift_ = false;
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("space##kspace", ImVec2(110, 30))) Type(' ');
+    ImGui::SameLine();
+    if (ImGui::Button("delete##kdel", ImVec2(76, 30))) Backspace();
+    ImGui::SameLine();
+    if (ImGui::Button("DONE##kdone", ImVec2(76, 30))) Accept();
+    ImGui::Spacing();
+  }
+
+  bool shift_ = false;
+  bool auto_shift_ = true;
   bool has_opened_ = false;
   uint32_t focus_request_frames_ = 0;
   std::string title_;
@@ -449,6 +645,13 @@ u32 XamShowKeyboardUI_entry(u32 user_index, u32 flags, mapped_wstring default_te
   assert_true(overlapped.guest_address() != 0);
 
   auto buffer_size = static_cast<size_t>(buffer_length) * 2;
+  auto guest_text = [](const mapped_wstring& w) -> std::string {
+    return w ? rex::string::to_utf8(rex::memory::load_and_swap<std::u16string>(
+                   REX_KERNEL_MEMORY()->TranslateVirtual(w.guest_address())))
+             : std::string();
+  };
+  REXKRNL_INFO("XamShowKeyboardUI: \"{}\" default \"{}\" (up to {} characters)",
+               guest_text(title), guest_text(default_text), uint32_t(buffer_length));
 
   X_RESULT result;
   if (!REXCVAR_GET(xam_keyboard_test_text).empty()) {
@@ -475,10 +678,12 @@ u32 XamShowKeyboardUI_entry(u32 user_index, u32 flags, mapped_wstring default_te
     auto close = [buffer, buffer_length](KeyboardInputDialog* dialog, uint32_t& extended_error,
                                          uint32_t& length) -> X_RESULT {
       if (dialog->cancelled()) {
+        REXKRNL_INFO("XamShowKeyboardUI: cancelled");
         extended_error = X_ERROR_CANCELLED;
         length = 0;
         return X_ERROR_SUCCESS;
       } else {
+        REXKRNL_INFO("XamShowKeyboardUI: returned \"{}\"", dialog->text());
         // Zero the output buffer.
         auto text = rex::string::to_utf16(dialog->text());
         rex::string::copy_and_swap_truncating(buffer, text, buffer_length);
