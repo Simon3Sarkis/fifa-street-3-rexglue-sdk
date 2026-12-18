@@ -15,6 +15,9 @@
 #include <rex/system/flags.h>
 #include <rex/system/kernel_state.h>
 
+#include <algorithm>
+#include <cstring>
+
 #include <imgui.h>
 
 REXCVAR_DEFINE_BOOL(headless, false, "Kernel",
@@ -427,6 +430,16 @@ class KeyboardInputDialog : public XamDialog {
 };
 
 // https://www.se7ensins.com/forums/threads/release-how-to-use-xshowkeyboardui-release.906568/
+// default_text.value() is the guest's big-endian text as stored: copy it into the guest buffer as it is.
+// (copy_and_swap_truncating swapped it to little-endian, so the title read a garbled name: GRAW 2
+// rejected it and went back to its campaign menu.)
+static void CopyGuestWideTruncating(char16_t* dest, std::u16string_view guest_text, size_t dest_count) {
+  if (!dest_count) return;
+  size_t n = std::min(guest_text.size(), dest_count - 1);
+  std::memcpy(dest, guest_text.data(), n * sizeof(char16_t));
+  dest[n] = u'\0';
+}
+
 u32 XamShowKeyboardUI_entry(u32 user_index, u32 flags, mapped_wstring default_text,
                             mapped_wstring title, mapped_wstring description, mapped_wstring buffer,
                             u32 buffer_length, mapped_void overlapped) {
@@ -449,7 +462,7 @@ u32 XamShowKeyboardUI_entry(u32 user_index, u32 flags, mapped_wstring default_te
       if (!default_text) {
         std::memset(buffer, 0, buffer_size);
       } else {
-        rex::string::copy_and_swap_truncating(buffer, default_text.value(), buffer_length);
+        CopyGuestWideTruncating(buffer, default_text.value(), buffer_length);
       }
       return X_ERROR_SUCCESS;
     };
@@ -499,7 +512,7 @@ u32 XamShowKeyboardUI_entry(u32 user_index, u32 flags, mapped_wstring default_te
         if (!default_text) {
           std::memset(buffer, 0, buffer_size);
         } else {
-          rex::string::copy_and_swap_truncating(buffer, default_text.value(), buffer_length);
+          CopyGuestWideTruncating(buffer, default_text.value(), buffer_length);
         }
         return X_ERROR_SUCCESS;
       };
