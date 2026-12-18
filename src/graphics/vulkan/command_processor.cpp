@@ -126,6 +126,10 @@ REXCVAR_DEFINE_BOOL(present_frontbuffer_aspect, false, "GPU",
 REXCVAR_DEFINE_STRING(debug_log_draws_ps, "", "GPU/Debug",
                       "Comma-separated pixel shader ucode hashes (hex, or * for all) whose draws log "
                       "their render-backend state (targets, formats, depth/stencil, blend)");
+REXCVAR_DEFINE_BOOL(debug_clear_gpu_caches, false, "GPU/Debug",
+                    "Set to true to drop every GPU cache once at the end of the frame (textures are loaded "
+                    "again from guest memory). Test only.")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_INT32(debug_log_draws_remaining, 0, "GPU/Debug",
                      "How many draw-state lines debug_log_draws_ps may still write");
 REXCVAR_DEFINE_BOOL(vulkan_memexport_barrier_elision, false, "GPU/Vulkan",
@@ -4708,6 +4712,26 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
           f(XE_GPU_REG_SHADER_CONSTANT_000_X + 11), f(XE_GPU_REG_SHADER_CONSTANT_000_X + 12),
           f(XE_GPU_REG_SHADER_CONSTANT_000_X + 13), f(XE_GPU_REG_SHADER_CONSTANT_000_X + 14),
           f(XE_GPU_REG_SHADER_CONSTANT_000_X + 15));
+      // The textures the pixel shader fetches: which memory a draw reads, to find a stale texture.
+      if (pixel_shader) {
+        std::string tex;
+        for (const auto& binding : pixel_shader->GetTextureBindingsAfterTranslation()) {
+          const xenos::xe_gpu_texture_fetch_t fetch =
+              register_file_->GetTextureFetch(binding.fetch_constant);
+          const bool is_3d = fetch.dimension == xenos::DataDimension::k3D;
+          tex += fmt::format(" | t{} op{} dim{} fmt{} base {:08X} {}x{}x{} tiled{} pitch{} mips{}-{}",
+                             binding.fetch_constant, uint32_t(binding.dimension),
+                             uint32_t(fetch.dimension), uint32_t(fetch.format),
+                             fetch.base_address << 12,
+                             (is_3d ? fetch.size_3d.width : fetch.size_2d.width) + 1,
+                             (is_3d ? fetch.size_3d.height : fetch.size_2d.height) + 1,
+                             (is_3d ? fetch.size_3d.depth : fetch.size_2d.stack_depth) + 1,
+                             uint32_t(fetch.tiled),
+                             uint32_t(fetch.pitch) << 5, uint32_t(fetch.mip_min_level),
+                             uint32_t(fetch.mip_max_level));
+        }
+        REXGPU_INFO("[draw tex]{}", tex);
+      }
     }
     if (HashInList(REXCVAR_GET(debug_skip_draws_ps), debug_ps_hash)) {
       return true;
@@ -7716,6 +7740,13 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
     // Submission already closed now, so minus 1.
     closed_frame_submissions_[(frame_current_++) % kMaxFramesInFlight] = GetCurrentSubmission() - 1;
 
+    // Test switch: drop every GPU cache once (textures reloaded from guest memory), to tell a stale cached
+    // texture from wrong data in memory.
+    if (REXCVAR_GET(debug_clear_gpu_caches)) {
+      REXCVAR_SET(debug_clear_gpu_caches, false);
+      REXGPU_INFO("debug_clear_gpu_caches: clearing the GPU caches");
+      cache_clear_requested_ = true;
+    }
     if (cache_clear_requested_ && AwaitAllQueueOperationsCompletion()) {
       cache_clear_requested_ = false;
 
