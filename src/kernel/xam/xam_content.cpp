@@ -226,6 +226,10 @@ u32 xeXamContentCreate(u32 user_index, mapped_string root_name, mapped_void cont
 
     extended_error = X_HRESULT_FROM_WIN32(result);
     length = static_cast<uint32_t>(disposition);
+    REXKRNL_DEBUG("XamContentCreate(root='{}', name='{}', type={:08X}, flags={:08X}) -> {:08X}, "
+                  "disposition {}",
+                  root_name, content_data.file_name(), static_cast<uint32_t>(XContentType(content_data.content_type)),
+                  uint32_t(flags), result, static_cast<uint32_t>(disposition));
     return result;
   };
 
