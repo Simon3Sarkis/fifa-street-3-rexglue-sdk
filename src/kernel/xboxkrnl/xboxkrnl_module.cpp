@@ -32,12 +32,60 @@
 #include <rex/hook.h>
 #include <rex/types.h>
 #include <rex/runtime.h>
+#include <cstring>
+#include <unordered_map>
+
 #include <rex/system/kernel_state.h>
 #include <rex/system/user_module.h>
 #include <rex/system/xthread.h>
 
 REXCVAR_DEFINE_BOOL(log_high_frequency_kernel_calls, false, "Kernel",
                     "Log kernel calls with the kHighFrequency tag");
+
+REXCVAR_DEFINE_BOOL(trace_imports, false, "Kernel",
+                    "Log every hooked kernel/XAM import: caller, r3-r6, result (very frequent ones "
+                    "skipped). Debug only: slow");
+
+namespace rex {
+bool g_trace_imports = false;
+void TraceImport(const char* name, PPCContext& ctx, bool after) {
+  // Calls made thousands of times a second would drown the log.
+  static constexpr const char* kSkip[] = {
+      "CriticalSection", "InputGet", "QueryPerformance", "Interlocked", "Tls",       "KfAcquire",
+      "KfRelease",       "KfLower",  "KfRaise",          "SpinLock",    "KeSetEvent", "KeResetEvent",
+      "KeWaitFor",       "NtWaitFor", "KeQuerySystemTime", "KeGetCurrent", "XMAP",    "XAudio",
+      "NtSetEvent",      "NtClearEvent", "KeDelayExecution", "NtYield", "XNotifyGetNext",
+      "MmGetPhysicalAddress", "KeQueryInterruptTime", "VdSwap", "VdGetSystemCommandBuffer",
+      "XamInputGetCapabilities", "RtlTimeTo", "NtQueryFullAttributesFile", "KiApc", "XMsg"};
+  thread_local std::unordered_map<const char*, bool> skip_cache;
+  auto it = skip_cache.find(name);
+  if (it == skip_cache.end()) {
+    bool skip = false;
+    for (const char* k : kSkip) {
+      if (std::strstr(name, k)) {
+        skip = true;
+        break;
+      }
+    }
+    it = skip_cache.emplace(name, skip).first;
+  }
+  if (it->second) {
+    return;
+  }
+  if (!after) {
+    std::string text;
+    if (std::strstr(name, "InitAnsiString") && ctx.r4.u32) {
+      // The path or name being set up: what the next NtCreateFile / NtOpenFile will use.
+      auto* p = REX_KERNEL_MEMORY()->TranslateVirtual<const char*>(ctx.r4.u32);
+      text = std::string(" \"") + std::string(p, strnlen(p, 260)) + "\"";
+    }
+    REXKRNL_INFO("[import] {} lr={:08X} r3={:08X} r4={:08X} r5={:08X} r6={:08X}{}", name,
+                 uint32_t(ctx.lr), ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32, text);
+  } else {
+    REXKRNL_INFO("[import] {} -> {:08X}", name, ctx.r3.u32);
+  }
+}
+}  // namespace rex
 
 REXCVAR_DEFINE_STRING(cl, "", "Kernel", "Specify additional command-line provided to guest");
 
@@ -60,6 +108,7 @@ bool XboxkrnlModule::SendPIXCommand(const char* cmd) {
 
 XboxkrnlModule::XboxkrnlModule(Runtime* emulator, KernelState* kernel_state)
     : KernelModule(kernel_state, "xe:\\xboxkrnl.exe"), timestamp_timer_(nullptr) {
+  rex::g_trace_imports = REXCVAR_GET(trace_imports);
   RegisterExportTable(export_resolver_);
 
   // Register video variable exports (VdGlobalDevice, VdGpuClockInMHz, etc.)

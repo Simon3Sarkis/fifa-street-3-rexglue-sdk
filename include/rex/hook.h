@@ -24,6 +24,12 @@
 #include <rex/system/thread_state.h>
 #include <rex/types.h>
 
+namespace rex {
+// Set from the trace_imports cvar when xboxkrnl starts (src/kernel/xboxkrnl/xboxkrnl_module.cpp).
+extern bool g_trace_imports;
+void TraceImport(const char* name, PPCContext& ctx, bool after);
+}  // namespace rex
+
 //=============================================================================
 // Hook Macros
 //=============================================================================
@@ -39,9 +45,16 @@
     rex::ppc::HostToGuestFunction<function>(ctx, base);          \
   }
 #else
-#define REX_HOOK(subroutine, function)                  \
-  extern "C" REX_FUNC(subroutine) {                     \
-    rex::ppc::HostToGuestFunction<function>(ctx, base); \
+// trace_imports (off by default): every hooked import logs its caller, r3-r6 and its result.
+#define REX_HOOK(subroutine, function)                    \
+  extern "C" REX_FUNC(subroutine) {                       \
+    if (rex::g_trace_imports) [[unlikely]] {              \
+      rex::TraceImport(#subroutine, ctx, false);          \
+      rex::ppc::HostToGuestFunction<function>(ctx, base); \
+      rex::TraceImport(#subroutine, ctx, true);           \
+      return;                                             \
+    }                                                     \
+    rex::ppc::HostToGuestFunction<function>(ctx, base);   \
   }
 #endif
 
