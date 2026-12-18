@@ -1317,6 +1317,14 @@ bool VulkanPipelineCache::ConfigurePipeline(
   }
 
   auto it = pipelines_.find(description);
+  if (it == pipelines_.end() && (prepare_pending_.load(std::memory_order_acquire) ||
+                                 waiting_pipelines_changed_)) {
+    // Shaders given since the last submission ended (a game compiling them just before their
+    // first draw, as Top Spin 3 does with its font at boot): queue their waiting pipelines now,
+    // so this draw finishes that build instead of starting one of its own.
+    ProcessPreparedShaders();
+    it = pipelines_.find(description);
+  }
   if (it != pipelines_.end()) {
     if (it->second.early_building.load(std::memory_order_acquire)) {
       FinishEarlyPipeline(*it);
@@ -3870,6 +3878,8 @@ void VulkanPipelineCache::ProcessPreparedShaders() {
   for (auto& [type, ucode] : batch) {
     const uint64_t hash = XXH3_64bits(ucode.data(), ucode.size() * sizeof(uint32_t));
     if (shaders_.count(hash)) {
+      // Already loaded by a draw: its waiting pipelines can be built now too.
+      waiting_pipelines_changed_ = !waiting_pipelines_.empty() || waiting_pipelines_changed_;
       continue;
     }
     VulkanShader* shader = LoadShader(type, ucode.data(), uint32_t(ucode.size()), hash);
