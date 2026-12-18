@@ -223,6 +223,12 @@ class SpirvShaderTranslator : public ShaderTranslator {
   //
   // Using the std140 layout - vec2 must be aligned to 8 bytes, vec3 and vec4 to
   // 16 bytes.
+  // vulkan_offline_pipelines: SystemConstants::ps_param_gen - the interpolator replaced by the
+  // pixel parameters (bits 0:3), enabled, and whether the primitive is a point.
+  static constexpr uint32_t kPsParamGenInterpolatorMask = 0xF;
+  static constexpr uint32_t kPsParamGenEnable = UINT32_C(1) << 4;
+  static constexpr uint32_t kPsParamGenPoint = UINT32_C(1) << 5;
+
   // vulkan_offline_vertex_fetch: the most vertex fetch instructions a vertex shader may have to
   // be translated with them read from the system constants.
   static constexpr uint32_t kMaxRuntimeVertexFetchSlots = 32;
@@ -325,7 +331,10 @@ class SpirvShaderTranslator : public ShaderTranslator {
 
     // vulkan_offline_pipelines: interpolators the vertex shader writes (0...N-1).
     uint32_t vs_interpolator_count;
-    uint32_t vertex_fetch_slots_padding[3];
+    // vulkan_offline_pipelines: pixel shader parameter generation (a render state there):
+    // kPsParamGen* bits.
+    uint32_t ps_param_gen;
+    uint32_t vertex_fetch_slots_padding[2];
     // vulkan_offline_vertex_fetch: the words of each vertex fetch instruction of the real vertex
     // shader of the draw (by the order of the instructions in the microcode), 3 used per slot.
     uint32_t vertex_fetch_slots[kMaxRuntimeVertexFetchSlots][4];
@@ -904,6 +913,7 @@ class SpirvShaderTranslator : public ShaderTranslator {
     kSystemConstantEdramRTClamp,
     kSystemConstantEdramBlendConstant,
     kSystemConstantVsInterpolatorCount,
+    kSystemConstantPsParamGen,
     kSystemConstantVertexFetchSlots,
   };
   spv::Id uniform_system_constants_;

@@ -4604,7 +4604,12 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
           (uint32_t(1) << VulkanPipelineCache::GetOfflineVertexShaderInterpolatorCount(
                *vertex_shader)) -
           1;
+      // The pixel parameters replace their input per draw (system constants), not in the
+      // translation.
       ps_interpolator_mask = ps_interpolator_mask_unmasked;
+      if (ps_param_gen_pos < xenos::kMaxInterpolators) {
+        ps_interpolator_mask |= UINT32_C(1) << ps_param_gen_pos;
+      }
     }
     vertex_shader_modification = pipeline_cache_->GetCurrentVertexShaderModification(
         *vertex_shader_host, primitive_processing_result.host_vertex_shader_type,
@@ -4612,7 +4617,9 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
         ps_param_gen_pos != UINT32_MAX);
     pixel_shader_modification = pixel_shader ? pipeline_cache_->GetCurrentPixelShaderModification(
                                                    *pixel_shader, ps_interpolator_mask,
-                                                   ps_param_gen_pos, normalized_depth_control)
+                                                   offline_pipelines ? UINT32_MAX
+                                                                     : ps_param_gen_pos,
+                                                   normalized_depth_control)
                                              : SpirvShaderTranslator::Modification(0);
     if (offline_pipelines) {
       vertex_shader_modification.vertex.offline = 1;
@@ -5057,6 +5064,14 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
         offline_pipelines
             ? VulkanPipelineCache::GetOfflineVertexShaderInterpolatorCount(*vertex_shader)
             : 0;
+    offline_ps_param_gen_ = 0;
+    if (offline_pipelines && ps_param_gen_pos < xenos::kMaxInterpolators) {
+      offline_ps_param_gen_ =
+          ps_param_gen_pos | SpirvShaderTranslator::kPsParamGenEnable |
+          (regs.Get<reg::VGT_DRAW_INITIATOR>().prim_type == xenos::PrimitiveType::kPointList
+               ? SpirvShaderTranslator::kPsParamGenPoint
+               : 0);
+    }
     UpdateSystemConstantValues(primitive_polygonal, primitive_processing_result,
                                shader_32bit_index_dma, 0, viewport_info, used_texture_mask,
                                vertex_shader->ucode_data_hash(),
@@ -8588,6 +8603,8 @@ void VulkanCommandProcessor::UpdateSystemConstantValues(
   // vulkan_offline_pipelines: pixel shader inputs from this index on are zero.
   dirty |= system_constants_.vs_interpolator_count != offline_vs_interpolator_count_;
   system_constants_.vs_interpolator_count = offline_vs_interpolator_count_;
+  dirty |= system_constants_.ps_param_gen != offline_ps_param_gen_;
+  system_constants_.ps_param_gen = offline_ps_param_gen_;
 
   // vulkan_offline_vertex_fetch: the real vertex fetch instructions of the draw's vertex shader.
   if (offline_vertex_fetch_shader_) {
