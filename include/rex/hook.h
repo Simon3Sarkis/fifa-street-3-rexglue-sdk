@@ -24,6 +24,11 @@
 #include <rex/system/thread_state.h>
 #include <rex/types.h>
 
+namespace rex::detail {
+bool KernelCallTraced(const char* export_name);
+void LogKernelCall(const char* export_name, const PPCContext& ctx, bool returned);
+}  // namespace rex::detail
+
 //=============================================================================
 // Hook Macros
 //=============================================================================
@@ -39,9 +44,14 @@
     rex::ppc::HostToGuestFunction<function>(ctx, base);          \
   }
 #else
-#define REX_HOOK(subroutine, function)                  \
-  extern "C" REX_FUNC(subroutine) {                     \
-    rex::ppc::HostToGuestFunction<function>(ctx, base); \
+// log_kernel_calls (comma-separated name prefixes, e.g. "Xam,XNotify"): log each matching export's call
+// (r3-r6, caller) and its result. The match is decided once per export, on its first call.
+#define REX_HOOK(subroutine, function)                                            \
+  extern "C" REX_FUNC(subroutine) {                                               \
+    static const bool rex_trace_ = ::rex::detail::KernelCallTraced(#subroutine);  \
+    if (rex_trace_) ::rex::detail::LogKernelCall(#subroutine, ctx, false);        \
+    rex::ppc::HostToGuestFunction<function>(ctx, base);                           \
+    if (rex_trace_) ::rex::detail::LogKernelCall(#subroutine, ctx, true);         \
   }
 #endif
 
