@@ -525,7 +525,7 @@ class VulkanPipelineCache {
   void WaitForOfflineShaderPreparedSlow(VulkanShader& shader);
   void OfflineBackgroundThread();
   void ShutdownOfflineBackground();
-  std::unique_ptr<rex::thread::Thread> offline_background_thread_;
+  std::vector<std::unique_ptr<rex::thread::Thread>> offline_background_threads_;
   std::mutex offline_background_mutex_;
   std::condition_variable offline_background_cond_;
   std::deque<VulkanShader*> offline_background_queue_;

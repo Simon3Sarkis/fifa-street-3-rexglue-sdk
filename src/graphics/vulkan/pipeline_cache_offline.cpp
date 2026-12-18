@@ -919,12 +919,17 @@ void VulkanPipelineCache::PrepareOfflineShaderInBackground(VulkanShader& shader)
   {
     std::lock_guard<std::mutex> lock(offline_background_mutex_);
     offline_background_queue_.push_back(&prepared);
-    if (!offline_background_thread_) {
+    if (offline_background_threads_.empty()) {
       offline_background_shutdown_ = false;
-      offline_background_thread_ =
-          rex::thread::Thread::Create({}, [this]() { OfflineBackgroundThread(); });
-      assert_not_null(offline_background_thread_);
-      offline_background_thread_->set_name("Vulkan Offline Game Shaders");
+      // A few threads: a game makes its shaders in bursts, and some drivers take 100+ ms each.
+      uint32_t thread_count = std::clamp(rex::thread::logical_processor_count() / 4, 1u, 4u);
+      for (uint32_t i = 0; i < thread_count; ++i) {
+        std::unique_ptr<rex::thread::Thread> thread =
+            rex::thread::Thread::Create({}, [this]() { OfflineBackgroundThread(); });
+        assert_not_null(thread);
+        thread->set_name("Vulkan Offline Game Shaders");
+        offline_background_threads_.push_back(std::move(thread));
+      }
     }
   }
   offline_background_cond_.notify_all();
@@ -951,6 +956,7 @@ void VulkanPipelineCache::OfflineBackgroundThread() {
         return;
       }
       shader = offline_background_queue_.front();
+      offline_background_queue_.pop_front();
     }
     const auto start = std::chrono::steady_clock::now();
     uint32_t libraries = PrepareOfflineShader(*shader, translator, disasm_buffer, false);
@@ -960,7 +966,6 @@ void VulkanPipelineCache::OfflineBackgroundThread() {
                 shader->ucode_data_hash(), libraries, ElapsedUs(start) / 1000.0);
     {
       std::lock_guard<std::mutex> lock(offline_background_mutex_);
-      offline_background_queue_.pop_front();
       shader->offline_preparing().store(false, std::memory_order_release);
     }
     offline_background_cond_.notify_all();
@@ -980,16 +985,19 @@ void VulkanPipelineCache::WaitForOfflineShaderPreparedSlow(VulkanShader& shader)
 }
 
 void VulkanPipelineCache::ShutdownOfflineBackground() {
-  if (!offline_background_thread_) {
+  if (offline_background_threads_.empty()) {
     return;
   }
   {
     std::lock_guard<std::mutex> lock(offline_background_mutex_);
     offline_background_shutdown_ = true;
+    offline_background_queue_.clear();
   }
   offline_background_cond_.notify_all();
-  rex::thread::Wait(offline_background_thread_.get(), false);
-  offline_background_thread_.reset();
+  for (const auto& thread : offline_background_threads_) {
+    rex::thread::Wait(thread.get(), false);
+  }
+  offline_background_threads_.clear();
 }
 
 void VulkanPipelineCache::PrepareOfflineLibraries() {
