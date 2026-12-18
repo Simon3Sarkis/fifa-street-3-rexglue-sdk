@@ -424,11 +424,18 @@ struct LauncherDialog::ShaderBuild {
   std::string message;  // once it has ended
 };
 
+int SettingsModel::AspectRow() const {
+  const auto it = std::find(aspect_rows_.begin(), aspect_rows_.end(), aspect_index_);
+  return it == aspect_rows_.end() ? 0 : int(it - aspect_rows_.begin());
+}
+
 LauncherDialog::LauncherDialog(ImGuiDrawer* drawer, Window* window, Options options,
                                CheckGameCallback check_game, PlayCallback play, QuitCallback quit)
     : ImGuiDialog(drawer),
       SettingsModel(window, Config{options.settings_path, options.defaults_path,
-                                   options.update_check_cvar, options.in_game}),
+                                   options.update_check_cvar, options.in_game, {},
+                                   options.aspect_values, options.aspect_label,
+                                   options.aspect_help}),
       options_(std::move(options)),
       check_game_(std::move(check_game)),
       play_(std::move(play)),
@@ -506,6 +513,18 @@ void SettingsModel::LoadFromSettings() {
         aspect_index_ = int(i);
       }
     }
+  }
+  for (size_t i = 0; i < std::size(kAspects); ++i) {
+    const auto& offered = config_.aspect_values;
+    if (offered.empty() || std::find(offered.begin(), offered.end(), kAspects[i].value) != offered.end()) {
+      aspect_rows_.push_back(int(i));
+    }
+  }
+  if (aspect_rows_.empty()) {
+    aspect_rows_.push_back(0);
+  }
+  if (std::find(aspect_rows_.begin(), aspect_rows_.end(), aspect_index_) == aspect_rows_.end()) {
+    aspect_index_ = aspect_rows_[0];
   }
 
   frame_rate_ = Setting<bool>("frame_rate_match_display")
@@ -1515,12 +1534,16 @@ std::vector<SettingsModel::Row> SettingsModel::Rows() const {
       vsync_index_);
   if (has_aspect_) {
     std::vector<std::string> aspects;
-    for (const auto& a : kAspects) {
+    for (int row : aspect_rows_) {
+      const auto& a = kAspects[row];
       aspects.push_back(std::string_view(a.value) == "auto" ? std::string("Auto") : a.value);
     }
-    add("Display", "aspect_ratio", "Aspect ratio",
-        "Wider shapes show more of the pitch; the menus stay 16:9. Auto: your display's shape.",
-        true, std::move(aspects), aspect_index_);
+    add("Display", "aspect_ratio",
+        config_.aspect_label.empty() ? "Aspect ratio" : config_.aspect_label.c_str(),
+        !config_.aspect_help.empty()
+            ? config_.aspect_help
+            : "Wider shapes show more of the pitch; the menus stay 16:9. Auto: your display's shape.",
+        true, std::move(aspects), AspectRow());
   }
   add("Display", "fps_counter", "Performance overlay",
       "Basic: frame rate. Advanced: also frame time, CPU, GPU, memory, temperatures and power.",
@@ -1660,7 +1683,9 @@ bool SettingsModel::Choose(std::string_view key, int index) {
   } else if (key == "vsync") {
     pick(vsync_index_, 2);
   } else if (key == "aspect_ratio") {
-    pick(aspect_index_, int(std::size(kAspects)));
+    int row = 0;
+    pick(row, int(aspect_rows_.size()));
+    aspect_index_ = aspect_rows_[row];
   } else if (key == "fps_counter") {
     pick(fps_index_, 3);
     ApplyLive();
@@ -2303,16 +2328,27 @@ void LauncherDialog::OnDraw(ImGuiIO& io) {
 
     if (has_aspect_) {
       std::vector<Choice> aspects;
-      for (const auto& a : kAspects) {
+      for (int row : aspect_rows_) {
+        const auto& a = kAspects[row];
         aspects.push_back({a.label, a.tooltip});
+        if (std::string_view(a.value) == "auto" && !displays_.empty() &&
+            displays_[display_index_].height > 0) {
+          const auto& d = displays_[display_index_];
+          aspects.back().label = fmt::format("Auto (your display, {:.2f}:1)",
+                                             double(d.width) / double(d.height));
+        }
       }
-      if (!displays_.empty() && displays_[display_index_].height > 0) {
-        const auto& d = displays_[display_index_];
-        aspects[1].label = fmt::format("Auto (your display, {:.2f}:1)",
-                                       double(d.width) / double(d.height));
+      if (!config_.aspect_help.empty()) {
+        for (auto& choice : aspects) {
+          choice.tooltip = config_.aspect_help;
+        }
       }
-      row_label("Aspect ratio", Applies::kRestart);
-      DrawCombo("##aspect", aspect_index_, aspects, true, field_w);
+      row_label(config_.aspect_label.empty() ? "Aspect ratio" : config_.aspect_label.c_str(),
+                Applies::kRestart);
+      int row = AspectRow();
+      if (DrawCombo("##aspect", row, aspects, true, field_w)) {
+        aspect_index_ = aspect_rows_[std::clamp(row, 0, int(aspect_rows_.size()) - 1)];
+      }
     }
 
     row_label("Performance overlay", Applies::kNow);
