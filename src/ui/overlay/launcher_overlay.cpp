@@ -2237,8 +2237,12 @@ void LauncherDialog::OnDraw(ImGuiIO& io) {
       }
     }
     ImGui::Dummy(ImVec2(0, 4.0f * s));
-    note("Not smooth? Match the frame rate to your display. If the PC can't hold it, pick a lower "
-         "rate here or a smaller Resolution under Graphics.");
+    if (REXCVAR_GET(game_frame_rate_choice)) {
+      note("Not smooth? Match the frame rate to your display. If the PC can't hold it, pick a lower "
+           "rate here or a smaller Resolution under Graphics.");
+    } else {
+      note("Not smooth? Pick a smaller Resolution under Graphics.");
+    }
   } else if (tab_ == 3) {
     // Audio: the port's own output; the game's music and effects levels are its own settings.
     if (has_audio_volume_) {
@@ -2560,10 +2564,11 @@ void LauncherDialog::OnDraw(ImGuiIO& io) {
         options_.in_game_note.empty() ? std::string() : options_.in_game_note + " ");
     ImGui::TextUnformatted(footer.c_str());
   } else {
-    ImGui::TextUnformatted(
+    const std::string footer = fmt::format(
         "Mouse, keyboard (arrows, Enter, Esc, PgUp / PgDn for tabs) or controller (D-pad, A, B, "
-        "LB / RB for tabs). Settings are saved for next time. In the game: PC "
-        "SETTINGS in the main menu and the pause menu.");
+        "LB / RB for tabs). Settings are saved for next time.{}{}",
+        options_.game_menus_note.empty() ? "" : " ", options_.game_menus_note);
+    ImGui::TextUnformatted(footer.c_str());
   }
   ImGui::PopTextWrapPos();
   ImGui::PopStyleColor();

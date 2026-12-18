@@ -186,6 +186,8 @@ class LauncherDialog final : public ImGuiDialog, public SettingsModel {
     bool in_game = false;
     // Footer line for the in-game menu (e.g. that the game is paused).
     std::string in_game_note;
+    // Launcher footer: where the settings are in the game ("" when the game's menus have no PC rows).
+    std::string game_menus_note = "In the game: PC SETTINGS in the main menu and the pause menu.";
     // Launcher only: a newer release, if the app's check found one.
     std::shared_ptr<UpdateNotice> update_notice;
     // A bool cvar that turns the app's update check on / off; shows a "Check for updates" row
