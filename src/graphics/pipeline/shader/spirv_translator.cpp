@@ -22,6 +22,7 @@
 
 #include <rex/assert.h>
 #include <rex/cvar.h>
+#include <rex/graphics/flags.h>
 #include <rex/graphics/pipeline/shader/spirv.h>
 #include <rex/graphics/pipeline/shader/spirv_translator.h>
 #include <rex/math.h>
@@ -1653,6 +1654,30 @@ spv::Id SpirvShaderTranslator::SpirvSmearScalarResultOrConstant(spv::Id scalar,
     id_vector_temp_util_.push_back(scalar);
   }
   return builder_->makeCompositeConstant(vector_type, id_vector_temp_util_, is_spec_constant);
+}
+
+spv::Id SpirvShaderTranslator::ScaledPixelPositionToGuest(spv::Id floored_host,
+                                                          uint32_t resolution_scale) {
+  if (resolution_scale <= 1) {
+    return floored_host;
+  }
+  spv::Id inv_scale = builder_->makeFloatConstant(1.0f / float(resolution_scale));
+  if (!REXCVAR_GET(draw_resolution_scaled_pixel_position_center)) {
+    // Stock: the guest position of the host pixel's top-left corner.
+    return builder_->createNoContractionBinOp(spv::OpFMul, type_float_, floored_host, inv_scale);
+  }
+  // The guest position whose centre (+0.5) is the host pixel's centre, so a fetch at VPOS + 0.5 reads the
+  // host texel under the pixel. Clamped to 0: the sign bit carries the facing / point flags.
+  spv::Id guest = builder_->createNoContractionBinOp(
+      spv::OpFAdd, type_float_,
+      builder_->createNoContractionBinOp(
+          spv::OpFMul, type_float_,
+          builder_->createNoContractionBinOp(spv::OpFAdd, type_float_, floored_host,
+                                             builder_->makeFloatConstant(0.5f)),
+          inv_scale),
+      builder_->makeFloatConstant(-0.5f));
+  return builder_->createBinBuiltinCall(type_float_, ext_inst_glsl_std_450_, GLSLstd450NMax, guest,
+                                        const_float_0_);
 }
 
 uint32_t SpirvShaderTranslator::GetPsParamGenInterpolator() const {
@@ -3288,12 +3313,8 @@ void SpirvShaderTranslator::StartFragmentShaderInMain() {
               builder_->createAccessChain(spv::StorageClassInput, input_fragment_coordinates_,
                                           id_vector_temp_),
               spv::NoPrecision));
-      uint32_t resolution_scale = i ? draw_resolution_scale_y_ : draw_resolution_scale_x_;
-      if (resolution_scale > 1) {
-        coordinate = builder_->createNoContractionBinOp(
-            spv::OpFMul, type_float_, coordinate,
-            builder_->makeFloatConstant(1.0f / float(resolution_scale)));
-      }
+      coordinate = ScaledPixelPositionToGuest(
+          coordinate, i ? draw_resolution_scale_y_ : draw_resolution_scale_x_);
       components[i] = builder_->createUnaryBuiltinCall(type_float_, ext_inst_glsl_std_450_,
                                                        GLSLstd450FAbs, coordinate);
     }
@@ -3397,11 +3418,7 @@ void SpirvShaderTranslator::StartFragmentShaderInMain() {
             builder_->createAccessChain(spv::StorageClassInput, input_fragment_coordinates_,
                                         id_vector_temp_),
             spv::NoPrecision));
-    if (draw_resolution_scale_x_ > 1) {
-      param_gen_x = builder_->createNoContractionBinOp(
-          spv::OpFMul, type_float_, param_gen_x,
-          builder_->makeFloatConstant(1.0f / float(draw_resolution_scale_x_)));
-    }
+    param_gen_x = ScaledPixelPositionToGuest(param_gen_x, draw_resolution_scale_x_);
     param_gen_x = builder_->createUnaryBuiltinCall(type_float_, ext_inst_glsl_std_450_,
                                                    GLSLstd450FAbs, param_gen_x);
     if (!modification.pixel.param_gen_point) {
@@ -3433,11 +3450,7 @@ void SpirvShaderTranslator::StartFragmentShaderInMain() {
             builder_->createAccessChain(spv::StorageClassInput, input_fragment_coordinates_,
                                         id_vector_temp_),
             spv::NoPrecision));
-    if (draw_resolution_scale_y_ > 1) {
-      param_gen_y = builder_->createNoContractionBinOp(
-          spv::OpFMul, type_float_, param_gen_y,
-          builder_->makeFloatConstant(1.0f / float(draw_resolution_scale_y_)));
-    }
+    param_gen_y = ScaledPixelPositionToGuest(param_gen_y, draw_resolution_scale_y_);
     param_gen_y = builder_->createUnaryBuiltinCall(type_float_, ext_inst_glsl_std_450_,
                                                    GLSLstd450FAbs, param_gen_y);
     if (modification.pixel.param_gen_point) {
