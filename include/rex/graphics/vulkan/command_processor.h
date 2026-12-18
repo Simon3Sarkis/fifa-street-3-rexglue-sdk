@@ -148,6 +148,8 @@ class VulkanCommandProcessor : public CommandProcessor {
 
   void ClearCaches() override;
   void InvalidateGpuMemory() override;
+  void PrepareGuestShader(xenos::ShaderType type, const uint32_t* ucode,
+                          uint32_t dword_count) override;
   void InitializeShaderStorage(const std::filesystem::path& cache_root, uint32_t title_id,
                                bool blocking) override;
 

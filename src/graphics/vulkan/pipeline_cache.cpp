@@ -414,6 +414,8 @@ void VulkanPipelineCache::InitializeShaderStorage(const std::filesystem::path& c
     std::lock_guard<std::mutex> lock(creation_request_lock_);
     startup_loading_ = false;
   }
+  waiting_pipelines_.clear();
+  waiting_pipelines_changed_ = false;
 
   auto shader_storage_root = cache_root / "shaders";
   auto shader_storage_shareable_root = shader_storage_root / "shareable";
@@ -615,6 +617,15 @@ void VulkanPipelineCache::InitializeShaderStorage(const std::filesystem::path& c
        pipeline_stored_descriptions) {
     const PipelineDescription& pipeline_description = pipeline_stored_description.description;
 
+    // A shader the game hasn't given yet (a title that compiles its shaders at run time, with
+    // pipeline descriptions prepared ahead): built as soon as PrepareGuestShader brings it.
+    if (!shaders_.count(pipeline_description.vertex_shader_hash) ||
+        (pipeline_description.pixel_shader_hash &&
+         !shaders_.count(pipeline_description.pixel_shader_hash))) {
+      waiting_pipelines_.push_back(pipeline_stored_description);
+      continue;
+    }
+
     auto find_it = pipelines_.find(pipeline_description);
     if (find_it != pipelines_.end()) {
       continue;
@@ -740,6 +751,12 @@ void VulkanPipelineCache::InitializeShaderStorage(const std::filesystem::path& c
       std::lock_guard<std::mutex> lock(creation_request_lock_);
       startup_loading_ = false;
     }
+  }
+  if (!waiting_pipelines_.empty()) {
+    REXGPU_INFO("[shader prep] {} stored pipelines wait for shaders the game hasn't created yet",
+                waiting_pipelines_.size());
+    waiting_pipelines_changed_ = true;
+    ProcessPreparedShaders();  // shaders given before the storage was loaded
   }
 
   // If any pipeline descriptions were corrupted (or the whole file has excess
@@ -895,6 +912,7 @@ void VulkanPipelineCache::ShutdownShaderStorage() {
 }
 
 void VulkanPipelineCache::EndSubmission() {
+  ProcessPreparedShaders();
   if (shader_storage_file_flush_needed_ || pipeline_storage_file_flush_needed_) {
     {
       std::lock_guard<std::mutex> lock(storage_write_request_lock_);
@@ -960,6 +978,7 @@ void VulkanPipelineCache::Shutdown() {
     while (!creation_queue_.empty()) {
       creation_queue_.pop();
     }
+    early_creation_queue_.clear();
     creation_threads_busy_ = 0;
     startup_loading_ = false;
     creation_completion_set_event_ = false;
@@ -1295,6 +1314,9 @@ bool VulkanPipelineCache::ConfigurePipeline(
 
   auto it = pipelines_.find(description);
   if (it != pipelines_.end()) {
+    if (it->second.early_building.load(std::memory_order_acquire)) {
+      FinishEarlyPipeline(*it);
+    }
     // vulkan_async_in_background: still being built (checked first: the builder stores the
     // pipeline before it clears the flag).
     if (REXCVAR_GET(vulkan_async_in_background) && pipeline_handle_out &&
@@ -3746,6 +3768,7 @@ bool VulkanPipelineCache::EnsurePipelineCreated(const PipelineCreationArguments&
 void VulkanPipelineCache::CreationThread(size_t thread_index) {
   while (true) {
     PipelineCreationArguments creation_arguments;
+    bool early = false;
     {
       std::unique_lock<std::mutex> lock(creation_request_lock_);
       if (thread_index >= creation_threads_shutdown_from_ || creation_queue_.empty()) {
@@ -3756,12 +3779,19 @@ void VulkanPipelineCache::CreationThread(size_t thread_index) {
         if (thread_index >= creation_threads_shutdown_from_) {
           return;
         }
-        creation_request_cond_.wait(lock);
-        continue;
+        // Thread 0 stays free for pipelines a draw is waiting for.
+        if (thread_index == 0 || early_creation_queue_.empty()) {
+          creation_request_cond_.wait(lock);
+          continue;
+        }
+        creation_arguments = early_creation_queue_.front();
+        early_creation_queue_.pop_front();
+        early = true;
+      } else {
+        creation_arguments = creation_queue_.top();
+        creation_queue_.pop();
+        ++creation_threads_busy_;
       }
-      creation_arguments = creation_queue_.top();
-      creation_queue_.pop();
-      ++creation_threads_busy_;
     }
 
     const auto create_start = std::chrono::steady_clock::now();
@@ -3769,6 +3799,14 @@ void VulkanPipelineCache::CreationThread(size_t thread_index) {
     const double create_ms = std::chrono::duration<double, std::milli>(
                                  std::chrono::steady_clock::now() - create_start)
                                  .count();
+    if (early) {
+      if (!created) {
+        creation_arguments.pipeline->second.pipeline.store(VK_NULL_HANDLE,
+                                                           std::memory_order_release);
+      }
+      creation_arguments.pipeline->second.early_building.store(false, std::memory_order_release);
+      continue;
+    }
     if (create_ms >= 5.0) {
       REXGPU_INFO("[first use] background pipeline took {:.1f} ms", create_ms);
     }
@@ -3790,6 +3828,179 @@ void VulkanPipelineCache::CreationThread(size_t thread_index) {
       std::lock_guard<std::mutex> lock(creation_request_lock_);
       --creation_threads_busy_;
     }
+  }
+}
+
+void VulkanPipelineCache::PrepareGuestShader(xenos::ShaderType type, const uint32_t* ucode,
+                                             uint32_t dword_count) {
+  if (!ucode || !dword_count) {
+    return;
+  }
+  std::lock_guard<std::mutex> lock(prepare_lock_);
+  prepare_queue_.emplace_back(type, std::vector<uint32_t>(ucode, ucode + dword_count));
+  prepare_pending_.store(true, std::memory_order_release);
+}
+
+void VulkanPipelineCache::ProcessPreparedShaders() {
+  if (!prepare_pending_.load(std::memory_order_acquire) && !waiting_pipelines_changed_) {
+    return;
+  }
+  const auto start = std::chrono::steady_clock::now();
+  auto elapsed_ms = [&start]() {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start)
+        .count();
+  };
+  std::vector<std::pair<xenos::ShaderType, std::vector<uint32_t>>> batch;
+  {
+    std::lock_guard<std::mutex> lock(prepare_lock_);
+    batch.swap(prepare_queue_);
+    prepare_pending_.store(false, std::memory_order_release);
+  }
+  size_t new_shaders = 0;
+  for (auto& [type, ucode] : batch) {
+    const uint64_t hash = XXH3_64bits(ucode.data(), ucode.size() * sizeof(uint32_t));
+    if (shaders_.count(hash)) {
+      continue;
+    }
+    VulkanShader* shader = LoadShader(type, ucode.data(), uint32_t(ucode.size()), hash);
+    ++new_shaders;
+    waiting_pipelines_changed_ = true;
+    // Into the shader storage too, so the next start loads it from the file.
+    if (shader_storage_file_ && shader->ucode_storage_index() != shader_storage_index_) {
+      shader->set_ucode_storage_index(shader_storage_index_);
+      shader_storage_file_flush_needed_ = true;
+      {
+        std::lock_guard<std::mutex> lock(storage_write_request_lock_);
+        storage_write_shader_queue_.push_back(shader);
+      }
+      storage_write_request_cond_.notify_all();
+    }
+  }
+  prepared_shader_count_ += new_shaders;
+  if (!waiting_pipelines_changed_) {
+    return;
+  }
+
+  auto translate = [this](VulkanShader* shader, uint64_t modification) {
+    if (!shader->is_ucode_analyzed()) {
+      shader->AnalyzeUcode(ucode_disasm_buffer_);
+    }
+    bool is_new = false;
+    auto* translation = static_cast<VulkanShader::VulkanTranslation*>(
+        shader->GetOrCreateTranslation(modification, &is_new));
+    if (!translation->is_translated() &&
+        !TranslateAnalyzedShader(*shader_translator_, *translation)) {
+      if (is_new) {
+        shader->DestroyTranslation(modification);
+      }
+      return false;
+    }
+    return translation->is_valid();
+  };
+  // Translation runs here, on the processor thread: up to 3 ms per submission, plus one
+  // pipeline's shaders (a translation takes 1-5 ms).
+  constexpr double kBudgetMs = 3.0;
+  // In file order: a storage file lists pipelines in the order a run first drew them, so the ones
+  // needed first are built first.
+  size_t queued = 0;
+  bool out_of_time = false;
+  size_t kept = 0;
+  for (size_t i = 0; i < waiting_pipelines_.size(); ++i) {
+    const PipelineStoredDescription stored = waiting_pipelines_[i];
+    const PipelineDescription& d = stored.description;
+    auto vs_it = shaders_.find(d.vertex_shader_hash);
+    auto ps_it = d.pixel_shader_hash ? shaders_.find(d.pixel_shader_hash) : shaders_.end();
+    if (out_of_time || vs_it == shaders_.end() ||
+        (d.pixel_shader_hash && ps_it == shaders_.end())) {
+      waiting_pipelines_[kept++] = stored;
+      continue;
+    }
+    if (elapsed_ms() > kBudgetMs) {
+      out_of_time = true;
+      waiting_pipelines_[kept++] = stored;
+      continue;
+    }
+    if (pipelines_.count(d)) {
+      continue;
+    }
+    if (!translate(vs_it->second, d.vertex_shader_modification) ||
+        (d.pixel_shader_hash && !translate(ps_it->second, d.pixel_shader_modification))) {
+      continue;
+    }
+    auto& pipeline = *pipelines_.emplace(d, Pipeline()).first;
+    PipelineCreationArguments creation_arguments;
+    if (!TryGetPipelineCreationArgumentsForDescription(d, &pipeline, creation_arguments)) {
+      pipelines_.erase(d);
+      continue;
+    }
+    uint32_t bound_rts = 0;
+    for (uint32_t rt = 0; rt < xenos::kMaxColorRenderTargets; ++rt) {
+      if (d.render_targets[rt].color_write_mask) {
+        bound_rts |= uint32_t(1) << rt;
+      }
+    }
+    creation_arguments.priority = pipeline_util::CalculatePipelinePriority(
+        bound_rts,
+        creation_arguments.pixel_shader
+            ? creation_arguments.pixel_shader->shader().writes_color_targets()
+            : 0,
+        creation_arguments.pixel_shader ? creation_arguments.pixel_shader->shader().writes_depth()
+                                        : d.depth_write_enable != 0);
+    pipeline.second.early_building.store(true, std::memory_order_release);
+    if (creation_threads_.size() < 2) {
+      EnsurePipelineCreated(creation_arguments);
+      pipeline.second.early_building.store(false, std::memory_order_release);
+    } else {
+      std::lock_guard<std::mutex> lock(creation_request_lock_);
+      early_creation_queue_.push_back(creation_arguments);
+    }
+    ++queued;
+  }
+  waiting_pipelines_.resize(kept);
+  if (!out_of_time) {
+    waiting_pipelines_changed_ = false;
+  }
+  if (queued) {
+    creation_request_cond_.notify_all();
+    prepared_pipeline_count_ += queued;
+  }
+  if (new_shaders || queued) {
+    REXGPU_INFO("[shader prep] {} shaders in ({} so far), {} pipelines queued ({} so far), {} "
+                "waiting, {:.1f} ms on the GPU thread",
+                new_shaders, prepared_shader_count_, queued, prepared_pipeline_count_,
+                waiting_pipelines_.size(), elapsed_ms());
+  }
+}
+
+void VulkanPipelineCache::FinishEarlyPipeline(
+    std::pair<const PipelineDescription, Pipeline>& pipeline) {
+  const auto start = std::chrono::steady_clock::now();
+  PipelineCreationArguments creation_arguments;
+  bool take_over = false;
+  {
+    std::lock_guard<std::mutex> lock(creation_request_lock_);
+    for (auto it = early_creation_queue_.begin(); it != early_creation_queue_.end(); ++it) {
+      if (it->pipeline == &pipeline) {
+        creation_arguments = *it;
+        early_creation_queue_.erase(it);
+        take_over = true;
+        break;
+      }
+    }
+  }
+  if (take_over) {
+    EnsurePipelineCreated(creation_arguments);
+    pipeline.second.early_building.store(false, std::memory_order_release);
+  } else {
+    while (pipeline.second.early_building.load(std::memory_order_acquire)) {
+      std::this_thread::yield();
+    }
+  }
+  const double ms =
+      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+  if (ms >= 1.0) {
+    REXGPU_INFO("[first use] early pipeline not ready at its first draw: {} {:.1f} ms",
+                take_over ? "built on the GPU thread in" : "waited", ms);
   }
 }
 

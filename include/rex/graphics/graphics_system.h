@@ -86,6 +86,7 @@ class GraphicsSystem : public system::IGraphicsSystem {
 
   void InitializeShaderStorage(const std::filesystem::path& cache_root, uint32_t title_id,
                                bool blocking) override;
+  void PrepareGuestShader(uint32_t type, const uint32_t* ucode, uint32_t dword_count) override;
 
   bool is_paused() const { return paused_; }
   void Pause();
