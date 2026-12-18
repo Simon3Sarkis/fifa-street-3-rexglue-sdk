@@ -194,6 +194,9 @@ class VulkanDevice {
 
     // VK_EXT_shader_object (#483): reported only (not enabled, not used yet).
     bool shaderObjectSupported = false;
+
+    // VK_EXT_device_fault (#342): what the driver can say about a device loss.
+    bool deviceFault = false;
   };
 
   // Properties of the core API and enabled extensions, and enabled features.
@@ -229,6 +232,7 @@ class VulkanDevice {
     bool ext_KHR_pipeline_library = false;             // #291
     bool ext_EXT_graphics_pipeline_library = false;    // #321
     bool ext_EXT_extended_dynamic_state3 = false;      // #456
+    bool ext_EXT_device_fault = false;                 // #342
   };
 
   const Extensions& extensions() const { return extensions_; }
@@ -256,11 +260,17 @@ class VulkanDevice {
 #include <rex/ui/vulkan/functions/device_1_3_ext_extended_dynamic_state.inc>
     // VK_EXT_extended_dynamic_state3 (#456)
 #include <rex/ui/vulkan/functions/device_ext_extended_dynamic_state3.inc>
+    // VK_EXT_device_fault (#342)
+#include <rex/ui/vulkan/functions/device_ext_device_fault.inc>
 #undef XE_UI_VULKAN_FUNCTION_PROMOTED
 #undef XE_UI_VULKAN_FUNCTION
   };
 
   const Functions& functions() const { return functions_; }
+
+  // After VK_ERROR_DEVICE_LOST: logs what VK_EXT_device_fault reports (fault type, address, vendor
+  // codes), once per device. Nothing without the extension. Any thread.
+  void LogDeviceFault() const;
 
   template <typename Object>
   void SetObjectName(const VkObjectType object_type, const Object object_handle,
