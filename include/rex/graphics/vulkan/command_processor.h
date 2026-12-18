@@ -540,7 +540,7 @@ class VulkanCommandProcessor : public CommandProcessor {
   void DestroySwapFxaaSourceImage();
 
   void UpdateDynamicState(const draw_util::ViewportInfo& viewport_info, bool primitive_polygonal,
-                          reg::RB_DEPTHCONTROL normalized_depth_control);
+                          reg::RB_DEPTHCONTROL normalized_depth_control, float squeeze_x = 1.0f);
   void UpdateOfflineDynamicState();
   void UpdateSystemConstantValues(
       bool primitive_polygonal,
