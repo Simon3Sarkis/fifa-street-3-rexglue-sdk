@@ -1015,6 +1015,34 @@ void VulkanPipelineCache::OfflineBackgroundThread() {
 
 void VulkanPipelineCache::WaitForOfflineShaderPreparedSlow(VulkanShader& shader) {
   const auto start = std::chrono::steady_clock::now();
+  // Still queued (the background threads haven't reached it): take it and make its libraries
+  // here, instead of waiting for every shader queued before it. A game that makes hundreds of
+  // shaders at once on a cold driver cache (GRAW 2's front end compiles ~770 at boot, ~3 s each)
+  // otherwise holds its first draws for many minutes.
+  bool taken = false;
+  {
+    std::lock_guard<std::mutex> lock(offline_background_mutex_);
+    auto it = std::find(offline_background_queue_.begin(), offline_background_queue_.end(),
+                        &shader);
+    if (it != offline_background_queue_.end()) {
+      offline_background_queue_.erase(it);
+      taken = true;
+    }
+  }
+  if (taken) {
+    const uint32_t libraries =
+        PrepareOfflineShader(shader, *shader_translator_, ucode_disasm_buffer_, false);
+    {
+      std::lock_guard<std::mutex> lock(offline_background_mutex_);
+      shader.offline_preparing().store(false, std::memory_order_release);
+    }
+    offline_background_cond_.notify_all();
+    ++offline_stats_.background_waits;
+    REXGPU_INFO("[offline] A draw needed shader {:016X} before the background reached it: {} "
+                "pipeline libraries in {:.1f} ms on the GPU thread",
+                shader.ucode_data_hash(), libraries, ElapsedUs(start) / 1000.0);
+    return;
+  }
   {
     std::unique_lock<std::mutex> lock(offline_background_mutex_);
     offline_background_cond_.wait(

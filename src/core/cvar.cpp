@@ -433,6 +433,15 @@ bool SetFlagByName(std::string_view name, std::string_view value) {
 }
 
 bool SetFlagFromCommandLine(std::string_view name, std::string_view value) {
+  {
+    // Not registered yet (a cvar of a module loaded later, such as the GPU plugin): kept for it,
+    // as a --name=value on the command line is.
+    std::lock_guard lock(GetRegistryMutex());
+    if (!GetRegistryIndex().count(std::string(name))) {
+      GetPendingValuesStorage()[std::string(name)].cmdline = std::string(value);
+      return true;
+    }
+  }
   return SetFlagFromSource(name, value, Source::kCommandLine) != ApplyResult::kRejected;
 }
 
