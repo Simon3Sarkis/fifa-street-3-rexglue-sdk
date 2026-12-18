@@ -3915,6 +3915,12 @@ VkShaderModule VulkanRenderTargetCache::GetTransferShader(TransferShaderKey key)
                                         builder.makeUintConstant(8), builder.makeUintConstant(24));
         }
       }
+    } else if (mode.output == TransferOutput::kStencilBit && source_stencil[0] != spv::NoResult) {
+      // Depth -> stencil bit: only the stencil texture is bound for this mode (no depth texture), so
+      // the depth branch above is never taken. Without this the shader never kills and every
+      // stencil bit ends up set (255) - on devices without VK_EXT_shader_stencil_export (NVIDIA),
+      // e.g. Forza Motorsport 3's cockpit view, where the windscreen stays masked off.
+      packed = source_stencil[0];
     }
     switch (mode.output) {
       case TransferOutput::kColor: {
