@@ -114,6 +114,14 @@ REXCVAR_DEFINE_INT32(vulkan_debug_log_team_profile_background_bindings_remaining
     .lifecycle(rex::cvar::Lifecycle::kHotReload)
     .debug_only();
 
+REXCVAR_DEFINE_BOOL(texture_reload_written_during_upload, true, "GPU",
+                    "Load a texture again at its next draw when the game wrote its memory while "
+                    "it was being uploaded (otherwise it keeps the old data for good)");
+
+REXCVAR_DEFINE_INT32(debug_log_texture_bindings_remaining, 0, "GPU",
+                     "Testing: log the textures of this many textured draws (address, size, "
+                     "format, whether its data was loaded for the draw). 0 = off");
+
 REXCVAR_DEFINE_BOOL(pre_mask_resolve_l2_block, true, "GPU",
                     "Pre-mask scaled resolve L2 blocks to the write range before iterating");
 
@@ -536,6 +544,19 @@ void TextureCache::RequestTextures(uint32_t used_texture_mask) {
 
   uint32_t textures_remaining = used_texture_mask & ~texture_bindings_in_sync_;
   if (!textures_remaining) {
+    if (int32_t remaining = REXCVAR_GET(debug_log_texture_bindings_remaining);
+        remaining > 0 && used_texture_mask) {
+      REXCVAR_SET(debug_log_texture_bindings_remaining, remaining - 1);
+      std::string line;
+      for (uint32_t mask = used_texture_mask, i = 0; rex::bit_scan_forward(mask, &i);) {
+        mask &= ~(UINT32_C(1) << i);
+        const TextureBinding& b = texture_bindings_[i];
+        line += fmt::format(" [{}] {:08X} {}x{} fmt {}", i, uint32_t(b.key.base_page) << 12,
+                            b.key.width_minus_1 + 1, b.key.height_minus_1 + 1,
+                            uint32_t(b.key.format));
+      }
+      REXGPU_INFO("[textures] in sync:{}", line);
+    }
     DebugLogScaledTextureBindings(used_texture_mask);
     return;
   }
@@ -693,6 +714,25 @@ void TextureCache::RequestTextures(uint32_t used_texture_mask) {
         LoadTextureData(*pending_load.texture);
       }
     }
+  }
+  if (int32_t remaining = REXCVAR_GET(debug_log_texture_bindings_remaining);
+      remaining > 0 && used_texture_mask) {
+    REXCVAR_SET(debug_log_texture_bindings_remaining, remaining - 1);
+    std::string line;
+    for (uint32_t mask = used_texture_mask, i = 0; rex::bit_scan_forward(mask, &i);) {
+      mask &= ~(UINT32_C(1) << i);
+      const TextureBinding& b = texture_bindings_[i];
+      bool loaded = false;
+      for (size_t j = 0; j < pending_texture_load_count; ++j) {
+        loaded |= b.texture && pending_texture_loads[j].texture == b.texture;
+      }
+      line += fmt::format(" [{}] {:08X} {}x{} fmt {} pitch {} tiled {}{}{}", i,
+                          uint32_t(b.key.base_page) << 12, b.key.width_minus_1 + 1,
+                          b.key.height_minus_1 + 1, uint32_t(b.key.format),
+                          uint32_t(b.key.pitch), uint32_t(b.key.tiled),
+                          b.key.scaled_resolve ? " scaled" : "", loaded ? " LOADED" : "");
+    }
+    REXGPU_INFO("[textures]{}", line);
   }
   if (bindings_changed) {
 #ifdef REXGLUE_ENABLE_PERF_COUNTERS
@@ -1227,14 +1267,37 @@ TextureCache::Texture::~Texture() {
 void TextureCache::Texture::MakeUpToDateAndWatch(
     const std::unique_lock<std::recursive_mutex>& global_lock) {
   SharedMemory& shared_memory = texture_cache().shared_memory();
-  if (base_outdated_) {
+  // A CPU write between the upload and here has already fired the watches (this texture had
+  // none) and unprotected the page, so no later write would be seen either: the texture would
+  // keep the old picture for good (Top Spin 3's movies: one of Bink's two frame sets kept the
+  // legal screen, flashing on every other frame). Such a range stays outdated and is loaded
+  // again at its next draw.
+  auto written_during_upload = [&](uint32_t start, uint32_t size) {
+    if (!REXCVAR_GET(texture_reload_written_during_upload) ||
+        shared_memory.IsRangeValid(start, size)) {
+      return false;
+    }
+    static uint32_t logged = 0;
+    if (logged < 20) {
+      ++logged;
+      REXGPU_INFO("[textures] {:08X} ({} bytes) was written while it was uploaded: loaded again "
+                  "at its next draw",
+                  start, size);
+    }
+    return true;
+  };
+  if (base_outdated_ && written_during_upload(key().base_page << 12, GetGuestBaseSize())) {
+    // Stays outdated.
+  } else if (base_outdated_) {
     assert_not_zero(GetGuestBaseSize());
     base_outdated_ = false;
     base_watch_handle_ = shared_memory.WatchMemoryRange(
         key().base_page << 12, GetGuestBaseSize(), TextureCache::WatchCallback, this, nullptr, 0);
     outdated_mask_.fetch_and(~kOutdatedBitBase, std::memory_order_release);
   }
-  if (mips_outdated_) {
+  if (mips_outdated_ && written_during_upload(key().mip_page << 12, GetGuestMipsSize())) {
+    // Stays outdated.
+  } else if (mips_outdated_) {
     assert_not_zero(GetGuestMipsSize());
     mips_outdated_ = false;
     mips_watch_handle_ = shared_memory.WatchMemoryRange(

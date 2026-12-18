@@ -34,6 +34,14 @@
 // TODO(benvanik): move xbox.h out
 #include <rex/system/xtypes.h>
 
+REXCVAR_DEFINE_BOOL(invalidate_gpu_caches_on_alloc, true, "Memory",
+                    "Tell the GPU caches that newly allocated physical memory holds new data. "
+                    "Without it, a range the GPU read while it was freed (no write watch is set "
+                    "on freed pages) is taken as unchanged after it is allocated again and "
+                    "rewritten (Top Spin 3: movie frames flashing the previous movie)");
+REXCVAR_DEFINE_STRING(debug_watch_physical, "", "Memory",
+                      "Testing: physical range start:length (hex) whose write-watch protection "
+                      "and write faults are logged");
 REXCVAR_DEFINE_BOOL(protect_zero, false, "Memory", "Protect the zero page from reads and writes")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
@@ -1943,6 +1951,11 @@ bool PhysicalHeap::Alloc(uint32_t size, uint32_t alignment, uint32_t allocation_
     return false;
   }
   *out_address = address;
+  if (DebugWatchRange(GetPhysicalAddress(address), size)) {
+    REXSYS_INFO("[watch] heap {:08X}: alloc {:08X}+{:X} protect {:X} type {:X}", heap_base_, address,
+                size, protect, allocation_type);
+  }
+  InvalidateNewAllocation(address, size);
   return true;
 }
 
@@ -1975,7 +1988,11 @@ bool PhysicalHeap::AllocFixed(uint32_t base_address, uint32_t size, uint32_t ali
     // TODO(benvanik): don't leak parent memory.
     return false;
   }
-
+  if (DebugWatchRange(GetPhysicalAddress(address), size)) {
+    REXSYS_INFO("[watch] heap {:08X}: alloc fixed {:08X}+{:X} protect {:X} type {:X}", heap_base_,
+                address, size, protect, allocation_type);
+  }
+  InvalidateNewAllocation(address, size);
   return true;
 }
 
@@ -2014,6 +2031,11 @@ bool PhysicalHeap::AllocRange(uint32_t low_address, uint32_t high_address, uint3
     return false;
   }
   *out_address = address;
+  if (DebugWatchRange(GetPhysicalAddress(address), size)) {
+    REXSYS_INFO("[watch] heap {:08X}: alloc range {:08X}+{:X} protect {:X} type {:X}", heap_base_,
+                address, size, protect, allocation_type);
+  }
+  InvalidateNewAllocation(address, size);
   return true;
 }
 
@@ -2024,6 +2046,9 @@ bool PhysicalHeap::AllocSystemHeap(uint32_t size, uint32_t alignment, uint32_t a
 
 bool PhysicalHeap::Decommit(uint32_t address, uint32_t size) {
   auto global_lock = global_critical_region_.Acquire();
+  if (DebugWatchRange(GetPhysicalAddress(address), size)) {
+    REXSYS_INFO("[watch] heap {:08X}: decommit {:08X}+{:X}", heap_base_, address, size);
+  }
 
   uint32_t parent_address = GetPhysicalAddress(address);
   if (!parent_heap_->Decommit(parent_address, size)) {
@@ -2039,6 +2064,9 @@ bool PhysicalHeap::Decommit(uint32_t address, uint32_t size) {
 
 bool PhysicalHeap::Release(uint32_t base_address, uint32_t* out_region_size) {
   auto global_lock = global_critical_region_.Acquire();
+  if (DebugWatchRange(GetPhysicalAddress(base_address), 1)) {
+    REXSYS_INFO("[watch] heap {:08X}: release {:08X}", heap_base_, base_address);
+  }
 
   uint32_t parent_base_address = GetPhysicalAddress(base_address);
   if (!parent_heap_->Release(parent_base_address, out_region_size)) {
@@ -2065,6 +2093,10 @@ bool PhysicalHeap::Release(uint32_t base_address, uint32_t* out_region_size) {
 bool PhysicalHeap::Protect(uint32_t address, uint32_t size, uint32_t protect,
                            uint32_t* old_protect) {
   auto global_lock = global_critical_region_.Acquire();
+  if (DebugWatchRange(GetPhysicalAddress(address), size)) {
+    REXSYS_INFO("[watch] heap {:08X}: protect {:08X}+{:X} -> {:X}", heap_base_, address, size,
+                protect);
+  }
 
   // Only invalidate if making writable again, for simplicity - not when simply
   // marking some range as immutable, for instance.
@@ -2078,6 +2110,33 @@ bool PhysicalHeap::Protect(uint32_t address, uint32_t size, uint32_t protect,
   }
 
   return BaseHeap::Protect(address, size, protect);
+}
+
+void PhysicalHeap::InvalidateNewAllocation(uint32_t address, uint32_t size) {
+  // Called with the global critical region locked. Freed pages get no write watch, so data the
+  // GPU caches read from them while they were free is not invalidated by the writes that follow
+  // this allocation: drop it now.
+  if (!REXCVAR_GET(invalidate_gpu_caches_on_alloc) || !size) {
+    return;
+  }
+  const uint32_t physical_address = GetPhysicalAddress(address);
+  for (auto invalidation_callback : memory_->physical_memory_invalidation_callbacks_) {
+    invalidation_callback->first(invalidation_callback->second, physical_address, size, true);
+  }
+}
+
+bool PhysicalHeap::DebugWatchRange(uint32_t physical_address, uint32_t length) {
+  static uint32_t start = UINT32_MAX, size = 0;
+  static bool parsed = false;
+  if (!parsed) {
+    parsed = true;
+    const std::string v = REXCVAR_GET(debug_watch_physical);
+    if (const size_t colon = v.find(':'); colon != std::string::npos) {
+      start = uint32_t(std::stoul(v.substr(0, colon), nullptr, 16));
+      size = uint32_t(std::stoul(v.substr(colon + 1), nullptr, 16));
+    }
+  }
+  return size && physical_address < start + size && physical_address + length > start;
 }
 
 void PhysicalHeap::EnableAccessCallbacks(uint32_t physical_address, uint32_t length,
@@ -2111,6 +2170,8 @@ void PhysicalHeap::EnableAccessCallbacks(uint32_t physical_address, uint32_t len
   system_page_last = std::min(system_page_last, system_page_count_ - 1);
   assert_true(system_page_first <= system_page_last);
 
+  const bool debug_range = DebugWatchRange(physical_address, length);
+  uint32_t debug_protected = 0, debug_skipped_access = 0, debug_already = 0;
   // Update callback flags for system pages and make their protection stricter
   // if needed.
   rex::memory::PageAccess protect_access = enable_data_providers
@@ -2171,6 +2232,16 @@ void PhysicalHeap::EnableAccessCallbacks(uint32_t physical_address, uint32_t len
         }
       }
     }
+    if (debug_range) {
+      if (protect_system_page) {
+        ++debug_protected;
+      } else if (current_page_access == rex::memory::PageAccess::kNoAccess ||
+                 current_page_access == rex::memory::PageAccess::kReadOnly) {
+        ++debug_skipped_access;
+      } else {
+        ++debug_already;
+      }
+    }
     if (protect_system_page) {
       if (protect_system_page_first == UINT32_MAX) {
         protect_system_page_first = i;
@@ -2187,6 +2258,12 @@ void PhysicalHeap::EnableAccessCallbacks(uint32_t physical_address, uint32_t len
     rex::memory::Protect(protect_base + protect_system_page_first * system_page_size_,
                          (system_page_last + 1 - protect_system_page_first) * system_page_size_,
                          protect_access);
+  }
+  if (debug_range) {
+    REXSYS_INFO("[watch] heap {:08X}: watch {:08X}+{:X}: protected {} pages, already watched {}, "
+                "not accessible in this heap {}",
+                heap_base_, physical_address, length, debug_protected, debug_already,
+                debug_skipped_access);
   }
 }
 
@@ -2223,6 +2300,11 @@ bool PhysicalHeap::TriggerCallbacks(std::unique_lock<std::recursive_mutex> globa
   uint32_t block_index_first = system_page_first >> 6;
   uint32_t block_index_last = system_page_last >> 6;
 
+  if (DebugWatchRange(GetPhysicalAddress(virtual_address), length)) {
+    REXSYS_INFO("[watch] heap {:08X}: write {:08X}+{:X} ({}) on thread {:X}", heap_base_,
+                virtual_address, length, unprotect ? "fault or protect" : "callback only",
+                rex::thread::current_thread_id());
+  }
   // Check if watching any page, whether need to call the callback at all.
   bool any_watched = false;
   for (uint32_t i = block_index_first; i <= block_index_last; ++i) {

@@ -62,6 +62,23 @@
 #include <rex/ui/vulkan/presenter.h>
 #include <rex/ui/vulkan/util.h>
 
+namespace {
+// Physical memory the guest can also reach through the 0x7F000000 window (GPU writeback, XPS).
+constexpr uint32_t kXpsWindowSize = 0x01000000;
+}  // namespace
+
+REXCVAR_DEFINE_BOOL(gpu_reupload_xps_window, true, "GPU/Vulkan",
+                    "Upload vertex and index data in the first 16 MB of physical memory again at "
+                    "every draw. Games write that memory through the 0x7F000000 window (XPS, "
+                    "KeLockL2), which the GPU caches' write watch does not cover, so it would "
+                    "otherwise keep stale data (Top Spin 3: huge triangles from the skid marks). "
+                    "Off is the stock behaviour.");
+REXCVAR_DEFINE_BOOL(vulkan_vertex_buffer_skip_same_range, false, "GPU/Vulkan",
+                    "Skip the shared memory request for a vertex buffer whose fetch constant names "
+                    "the same address and size as the last request. The request is what uploads "
+                    "pages the CPU wrote, so on (the stock behaviour) a vertex buffer rewritten in "
+                    "place keeps its old data on the GPU.");
+
 // Legacy backend compatibility aliases for shared readback controls.
 REXCVAR_DEFINE_BOOL(vulkan_readback_resolve, false, "GPU/Vulkan",
                     "Read render-to-texture results on the CPU")
@@ -4492,6 +4509,16 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
     // Process primitives.
     {
       rex::perf::ScopedCounterTimer stage_timer(rex::perf::CounterId::kDrawStagePrimitiveUs);
+      if (i == 0 && REXCVAR_GET(gpu_reupload_xps_window) && index_buffer_info &&
+          index_buffer_info->guest_base && index_buffer_info->guest_base < kXpsWindowSize &&
+          index_buffer_info->length) {
+        // Written through the 0x7F000000 window, which is not watched: take it as written.
+        shared_memory_->MemoryInvalidationCallback(
+            index_buffer_info->guest_base,
+            uint32_t(std::min(size_t(kXpsWindowSize - index_buffer_info->guest_base),
+                              index_buffer_info->length)),
+            true);
+      }
       if (!primitive_processor_->Process(primitive_processing_result)) {
         return draw_fail("primitive_processing");
       }
@@ -4715,6 +4742,91 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
           f(XE_GPU_REG_SHADER_CONSTANT_000_X + 11), f(XE_GPU_REG_SHADER_CONSTANT_000_X + 12),
           f(XE_GPU_REG_SHADER_CONSTANT_000_X + 13), f(XE_GPU_REG_SHADER_CONSTANT_000_X + 14),
           f(XE_GPU_REG_SHADER_CONSTANT_000_X + 15));
+      {
+        auto c = [&](uint32_t index) {
+          return fmt::format("c{} {:.4g} {:.4g} {:.4g} {:.4g}", index,
+                             f(XE_GPU_REG_SHADER_CONSTANT_000_X + index * 4 + 0),
+                             f(XE_GPU_REG_SHADER_CONSTANT_000_X + index * 4 + 1),
+                             f(XE_GPU_REG_SHADER_CONSTANT_000_X + index * 4 + 2),
+                             f(XE_GPU_REG_SHADER_CONSTANT_000_X + index * 4 + 3));
+        };
+        REXGPU_INFO("[draw clip] PA_CL_CLIP_CNTL={:08X} PA_SU_SC_MODE_CNTL={:08X} "
+                    "PA_CL_VTE_CNTL={:08X} DEPTH_VIEW zmin {:.4g} zmax {:.4g}",
+                    r[XE_GPU_REG_PA_CL_CLIP_CNTL], r[XE_GPU_REG_PA_SU_SC_MODE_CNTL],
+                    r[XE_GPU_REG_PA_CL_VTE_CNTL], f(XE_GPU_REG_PA_CL_VPORT_ZOFFSET),
+                    f(XE_GPU_REG_PA_CL_VPORT_ZSCALE));
+        REXGPU_INFO("[draw consts] bools {:08X} {:08X} {:08X} {:08X} | {} | {} | {} | {} | {} | {} "
+                    "| {} | {} | {} | {} | {}",
+                    r[XE_GPU_REG_SHADER_CONSTANT_BOOL_000_031],
+                    r[XE_GPU_REG_SHADER_CONSTANT_BOOL_000_031 + 1],
+                    r[XE_GPU_REG_SHADER_CONSTANT_BOOL_000_031 + 4],
+                    r[XE_GPU_REG_SHADER_CONSTANT_BOOL_000_031 + 5], c(255), c(201), c(202), c(203),
+                    c(204), c(205), c(206), c(181), c(182), c(183), c(184));
+        REXGPU_INFO("[draw consts] {} | {} | {} | {}", c(177), c(178), c(179), c(180));
+      }
+      if (index_buffer_info && index_buffer_info->guest_base) {
+        const bool is32 = index_buffer_info->format == xenos::IndexFormat::kInt32;
+        std::string list;
+        for (uint32_t i = 0; i < std::min(index_buffer_info->count, uint32_t(200)); ++i) {
+          uint32_t value;
+          if (is32) {
+            value = memory_->TranslatePhysical<const uint32_t*>(index_buffer_info->guest_base)[i];
+            value = index_buffer_info->endianness == xenos::Endian::k8in32 ? rex::byte_swap(value)
+                                                                            : value;
+          } else {
+            value = memory_->TranslatePhysical<const uint16_t*>(index_buffer_info->guest_base)[i];
+            value = index_buffer_info->endianness == xenos::Endian::k8in16 ? rex::byte_swap(uint16_t(value))
+                                                                            : value;
+          }
+          list += fmt::format(" {}", value);
+        }
+        REXGPU_INFO("[draw ib] base {:08X} count {} fmt32 {} endian {} VGT_INDX_OFFSET {} "
+                    "VGT_MIN {} VGT_MAX {}:{}",
+                    index_buffer_info->guest_base, index_buffer_info->count, is32,
+                    uint32_t(index_buffer_info->endianness), r[XE_GPU_REG_VGT_INDX_OFFSET],
+                    r[XE_GPU_REG_VGT_MIN_VTX_INDX], r[XE_GPU_REG_VGT_MAX_VTX_INDX], list);
+      } else {
+        REXGPU_INFO("[draw ib] not indexed, count {} VGT_INDX_OFFSET {}", index_count,
+                    r[XE_GPU_REG_VGT_INDX_OFFSET]);
+      }
+      // The microcode of both shaders, disassembled, next to the exe.
+      try {
+        if (vertex_shader->is_ucode_analyzed()) {
+          vertex_shader->DumpUcode("shaderdump");
+        }
+        if (pixel_shader && pixel_shader->is_ucode_analyzed()) {
+          pixel_shader->DumpUcode("shaderdump");
+        }
+      } catch (...) {
+      }
+      // The vertex data of each binding (as floats), to see wrong positions in memory.
+      for (const auto& vb : vertex_shader->vertex_bindings()) {
+        const xenos::xe_gpu_vertex_fetch_t vf = register_file_->GetVertexFetch(vb.fetch_constant);
+        std::string formats;
+        for (const auto& at : vb.attributes) {
+          formats += fmt::format(" {}@{}", uint32_t(at.fetch_instr.attributes.data_format),
+                                 at.fetch_instr.attributes.offset);
+        }
+        REXGPU_INFO("[draw vb] fetch {} address {:08X} words {} stride {} endian {} formats{}",
+                    vb.fetch_constant, uint32_t(vf.address) << 2, uint32_t(vf.size),
+                    vb.stride_words, uint32_t(vf.endian), formats);
+        const uint32_t* words = memory_->TranslatePhysical<const uint32_t*>(vf.address << 2);
+        const uint32_t stride = std::max(vb.stride_words, uint32_t(1));
+        const uint32_t vertices = std::min(uint32_t(vf.size) / stride, uint32_t(160));
+        for (uint32_t v = 0; v < vertices; v += 4) {
+          std::string line;
+          for (uint32_t k = v; k < std::min(v + 4, vertices); ++k) {
+            line += " |";
+            for (uint32_t w = 0; w < std::min(stride, uint32_t(6)); ++w) {
+              uint32_t bits = rex::byte_swap(words[k * stride + w]);
+              float value;
+              std::memcpy(&value, &bits, 4);
+              line += fmt::format(" {:.3g}", value);
+            }
+          }
+          REXGPU_INFO("[draw vb] v{}:{}", v, line);
+        }
+      }
     }
     if (HashInList(REXCVAR_GET(debug_skip_draws_ps), debug_ps_hash)) {
       return true;
@@ -5011,9 +5123,50 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
             return false;
         }
         VertexBufferState& state = vertex_buffer_states_[vfetch_index];
-        if (state.address == vfetch_constant.address && state.size == vfetch_constant.size) {
-          vertex_buffers_in_sync_[vfetch_index >> 6] |= vfetch_bit;
+        const uint32_t vfetch_start = vfetch_constant.address << 2;
+        uint32_t vfetch_length = vfetch_constant.size << 2;
+        if (REXCVAR_GET(gpu_reupload_xps_window) && vfetch_start < kXpsWindowSize) {
+          // Written through the 0x7F000000 window (XPS), which is not watched: take the part
+          // this draw reads as written, upload it now, and keep it out of the in-sync state.
+          if (!index_buffer_info || !index_buffer_info->guest_base) {
+            for (const auto& binding : vertex_shader->vertex_bindings()) {
+              if (binding.fetch_constant == vfetch_index && binding.stride_words) {
+                const uint64_t used_bytes =
+                    (uint64_t(regs[XE_GPU_REG_VGT_INDX_OFFSET]) + index_count) *
+                    binding.stride_words * 4;
+                vfetch_length = uint32_t(std::min(uint64_t(vfetch_length), used_bytes));
+                break;
+              }
+            }
+          }
+          vfetch_length = std::min(vfetch_length, kXpsWindowSize - vfetch_start);
+          if (vfetch_length) {
+            shared_memory_->MemoryInvalidationCallback(vfetch_start, vfetch_length, true);
+            if (!shared_memory_->RequestRange(vfetch_start, vfetch_length)) {
+              REXGPU_ERROR("Failed to request XPS vertex data at 0x{:08X} (size {})",
+                           vfetch_start, vfetch_length);
+              return false;
+            }
+          }
+          state.address = UINT32_MAX;
+          state.size = UINT32_MAX;
           continue;
+        }
+        if (state.address == vfetch_constant.address && state.size == vfetch_constant.size) {
+          if (REXCVAR_GET(vulkan_vertex_buffer_skip_same_range)) {
+            vertex_buffers_in_sync_[vfetch_index >> 6] |= vfetch_bit;
+            continue;
+          }
+          if (!shared_memory_->IsRangeValid(vfetch_start, vfetch_length)) {
+            // Counts the draws the stock skip would have drawn with stale vertex data.
+            static uint64_t stale_requests = 0;
+            ++stale_requests;
+            if ((stale_requests & (stale_requests - 1)) == 0) {
+              REXGPU_INFO("[vertex buffers] {} draws read a vertex buffer the CPU rewrote in "
+                          "place (last 0x{:08X} size {}); the stock skip would keep old data",
+                          stale_requests, vfetch_start, vfetch_length);
+            }
+          }
         }
         if (!shared_memory_->RequestRange(vfetch_constant.address << 2, vfetch_constant.size << 2)) {
           REXGPU_ERROR(
