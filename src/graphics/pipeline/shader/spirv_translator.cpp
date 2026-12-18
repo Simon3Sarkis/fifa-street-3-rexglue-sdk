@@ -274,6 +274,12 @@ void SpirvShaderTranslator::StartTranslation() {
   spv::Id type_uint4_array_4 =
       builder_->makeArrayType(type_uint4_, builder_->makeUintConstant(4), sizeof(uint32_t) * 4);
   builder_->addDecoration(type_uint4_array_4, spv::DecorationArrayStride, sizeof(uint32_t) * 4);
+  spv::Id type_uint4_array_vertex_fetch_slots = builder_->makeArrayType(
+      type_uint4_, builder_->makeUintConstant(kMaxRuntimeVertexFetchSlots), sizeof(uint32_t) * 4);
+  builder_->addDecoration(type_uint4_array_vertex_fetch_slots, spv::DecorationArrayStride,
+                          sizeof(uint32_t) * 4);
+  static_assert(offsetof(SystemConstants, vertex_fetch_slots) % (sizeof(uint32_t) * 4) == 0,
+                "std140 arrays of uvec4 are 16-byte aligned");
   const SystemConstant system_constants[] = {
       {"flags", offsetof(SystemConstants, flags), type_uint_},
       {"vertex_index_load_address", offsetof(SystemConstants, vertex_index_load_address),
@@ -326,14 +332,24 @@ void SpirvShaderTranslator::StartTranslation() {
       {"edram_rt_keep_mask", offsetof(SystemConstants, edram_rt_keep_mask), type_uint4_array_2},
       {"edram_rt_clamp", offsetof(SystemConstants, edram_rt_clamp), type_float4_array_4},
       {"edram_blend_constant", offsetof(SystemConstants, edram_blend_constant), type_float4_},
+      {"vs_interpolator_count", offsetof(SystemConstants, vs_interpolator_count), type_uint_},
+      {"ps_param_gen", offsetof(SystemConstants, ps_param_gen), type_uint_},
+      {"vertex_fetch_slots", offsetof(SystemConstants, vertex_fetch_slots),
+       type_uint4_array_vertex_fetch_slots},
   };
+  // vulkan_offline_vertex_fetch: the vertex fetch slots (the last member) are only declared where
+  // they're read, so the other shaders' constant block is as without them.
+  size_t system_constant_count = rex::countof(system_constants);
+  if (!(is_vertex_shader() && GetSpirvShaderModification().vertex.runtime_vertex_fetch)) {
+    --system_constant_count;
+  }
   id_vector_temp_.clear();
-  id_vector_temp_.reserve(rex::countof(system_constants));
-  for (size_t i = 0; i < rex::countof(system_constants); ++i) {
+  id_vector_temp_.reserve(system_constant_count);
+  for (size_t i = 0; i < system_constant_count; ++i) {
     id_vector_temp_.push_back(system_constants[i].type);
   }
   spv::Id type_system_constants = builder_->makeStructType(id_vector_temp_, "XeSystemConstants");
-  for (size_t i = 0; i < rex::countof(system_constants); ++i) {
+  for (size_t i = 0; i < system_constant_count; ++i) {
     const SystemConstant& system_constant = system_constants[i];
     builder_->addMemberName(type_system_constants, static_cast<unsigned int>(i),
                             system_constant.name);
@@ -516,6 +532,12 @@ void SpirvShaderTranslator::StartTranslation() {
     var_main_vfetch_address_ =
         builder_->createVariable(spv::NoPrecision, spv::StorageClassFunction, type_int_,
                                  "xe_var_vfetch_address", const_int_0_);
+    var_main_vfetch_constant_ = spv::NoResult;
+    if (is_vertex_shader() && GetSpirvShaderModification().vertex.runtime_vertex_fetch) {
+      var_main_vfetch_constant_ =
+          builder_->createVariable(spv::NoPrecision, spv::StorageClassFunction, type_uint_,
+                                   "xe_var_vfetch_constant", const_uint_0_);
+    }
     var_main_tfetch_lod_ =
         builder_->createVariable(spv::NoPrecision, spv::StorageClassFunction, type_float_,
                                  "xe_var_tfetch_lod", const_float_0_);
@@ -1708,6 +1730,12 @@ void SpirvShaderTranslator::StartVertexOrTessEvalShaderBeforeMain() {
   }
 
   Modification shader_modification = GetSpirvShaderModification();
+  if (shader_modification.vertex.offline) {
+    // vulkan_offline_pipelines: interpolator N at location N (the mask is 0...N-1), the point
+    // parameters after the largest possible interpolator count, so the geometry and pixel shaders
+    // find them without knowing this shader.
+    output_location = xenos::kMaxInterpolators;
+  }
 
   if (shader_modification.vertex.output_point_parameters) {
     if (shader_modification.vertex.host_vertex_shader_type ==
@@ -2866,8 +2894,11 @@ void SpirvShaderTranslator::StartFragmentShaderBeforeMain() {
     }
   }
 
-  bool param_gen_needed =
-      !is_depth_only_fragment_shader_ && GetPsParamGenInterpolator() != UINT32_MAX;
+  // vulkan_offline_pipelines: the pixel parameters are chosen per draw (system constants).
+  const bool param_gen_dynamic =
+      !is_depth_only_fragment_shader_ && shader_modification.pixel.offline;
+  bool param_gen_needed = param_gen_dynamic || (!is_depth_only_fragment_shader_ &&
+                                                GetPsParamGenInterpolator() != UINT32_MAX);
 
   if (!is_depth_only_fragment_shader_) {
     uint32_t input_location = 0;
@@ -2882,7 +2913,9 @@ void SpirvShaderTranslator::StartFragmentShaderBeforeMain() {
             spv::NoPrecision, spv::StorageClassInput, type_float4_,
             fmt::format("xe_in_interpolator_{}", interpolator_index).c_str());
         input_output_interpolators_[interpolator_index] = interpolator;
-        builder_->addDecoration(interpolator, spv::DecorationLocation, int(input_location));
+        builder_->addDecoration(interpolator, spv::DecorationLocation,
+                                shader_modification.pixel.offline ? int(interpolator_index)
+                                                                  : int(input_location));
         if (shader_modification.pixel.interpolators_centroid &
             (UINT32_C(1) << interpolator_index)) {
           builder_->addDecoration(interpolator, spv::DecorationCentroid);
@@ -2892,8 +2925,12 @@ void SpirvShaderTranslator::StartFragmentShaderBeforeMain() {
       }
     }
 
+    if (shader_modification.pixel.offline) {
+      // See the vertex shader outputs.
+      input_location = xenos::kMaxInterpolators;
+    }
     // Point coordinate input.
-    if (shader_modification.pixel.param_gen_point) {
+    if (shader_modification.pixel.param_gen_point || param_gen_dynamic) {
       if (param_gen_needed) {
         input_point_coordinates_ = builder_->createVariable(
             spv::NoPrecision, spv::StorageClassInput, type_float2_, "xe_in_point_coordinates");
@@ -2928,7 +2965,7 @@ void SpirvShaderTranslator::StartFragmentShaderBeforeMain() {
   }
 
   // Is front facing.
-  if (edram_fragment_shader_interlock_ ||
+  if (edram_fragment_shader_interlock_ || param_gen_dynamic ||
       (param_gen_needed && !GetSpirvShaderModification().pixel.param_gen_point)) {
     input_front_facing_ = builder_->createVariable(spv::NoPrecision, spv::StorageClassInput,
                                                    type_bool_, "gl_FrontFacing");
@@ -3198,18 +3235,137 @@ void SpirvShaderTranslator::StartFragmentShaderInMain() {
   // references them after only initializing them conditionally, and copy
   // interpolants to GPRs.
   uint32_t interpolator_mask = GetModificationInterpolatorMask();
+  // vulkan_offline_pipelines: the vertex shader of the draw is not known at translation time, the
+  // inputs it doesn't write read as 0, as with the stock vertex/pixel mask intersection.
+  spv::Id offline_vs_interpolator_count = spv::NoResult;
+  if (GetSpirvShaderModification().pixel.offline && interpolator_mask) {
+    id_vector_temp_.clear();
+    id_vector_temp_.push_back(builder_->makeIntConstant(kSystemConstantVsInterpolatorCount));
+    offline_vs_interpolator_count = builder_->createLoad(
+        builder_->createAccessChain(spv::StorageClassUniform, uniform_system_constants_,
+                                    id_vector_temp_),
+        spv::NoPrecision);
+  }
+  // vulkan_offline_pipelines: the pixel parameters, if this draw has them, replace one input.
+  spv::Id offline_param_gen = spv::NoResult;
+  spv::Id offline_param_gen_enabled = spv::NoResult;
+  spv::Id offline_param_gen_interpolator = spv::NoResult;
+  if (GetSpirvShaderModification().pixel.offline && input_fragment_coordinates_ != spv::NoResult &&
+      input_front_facing_ != spv::NoResult && input_point_coordinates_ != spv::NoResult) {
+    id_vector_temp_.clear();
+    id_vector_temp_.push_back(builder_->makeIntConstant(kSystemConstantPsParamGen));
+    spv::Id param_gen_word = builder_->createLoad(
+        builder_->createAccessChain(spv::StorageClassUniform, uniform_system_constants_,
+                                    id_vector_temp_),
+        spv::NoPrecision);
+    auto param_gen_bit = [&](uint32_t bit) {
+      return builder_->createBinOp(
+          spv::OpINotEqual, type_bool_,
+          builder_->createBinOp(spv::OpBitwiseAnd, type_uint_, param_gen_word,
+                                builder_->makeUintConstant(bit)),
+          const_uint_0_);
+    };
+    offline_param_gen_enabled = param_gen_bit(kPsParamGenEnable);
+    spv::Id is_point = param_gen_bit(kPsParamGenPoint);
+    offline_param_gen_interpolator =
+        builder_->createBinOp(spv::OpBitwiseAnd, type_uint_, param_gen_word,
+                              builder_->makeUintConstant(kPsParamGenInterpolatorMask));
+    spv::Id const_sign_bit = builder_->makeUintConstant(UINT32_C(1) << 31);
+    auto flip_sign = [&](spv::Id value) {
+      return builder_->createUnaryOp(
+          spv::OpBitcast, type_float_,
+          builder_->createBinOp(spv::OpBitwiseXor, type_uint_,
+                                builder_->createUnaryOp(spv::OpBitcast, type_uint_, value),
+                                const_sign_bit));
+    };
+    spv::Id components[4];
+    for (uint32_t i = 0; i < 2; ++i) {
+      id_vector_temp_.clear();
+      id_vector_temp_.push_back(builder_->makeIntConstant(int(i)));
+      spv::Id coordinate = builder_->createUnaryBuiltinCall(
+          type_float_, ext_inst_glsl_std_450_, GLSLstd450Floor,
+          builder_->createLoad(
+              builder_->createAccessChain(spv::StorageClassInput, input_fragment_coordinates_,
+                                          id_vector_temp_),
+              spv::NoPrecision));
+      uint32_t resolution_scale = i ? draw_resolution_scale_y_ : draw_resolution_scale_x_;
+      if (resolution_scale > 1) {
+        coordinate = builder_->createNoContractionBinOp(
+            spv::OpFMul, type_float_, coordinate,
+            builder_->makeFloatConstant(1.0f / float(resolution_scale)));
+      }
+      components[i] = builder_->createUnaryBuiltinCall(type_float_, ext_inst_glsl_std_450_,
+                                                       GLSLstd450FAbs, coordinate);
+    }
+    // X: is back-facing in the sign bit (not for points), Y: is point in the sign bit.
+    spv::Id is_front_or_not_polygonal = builder_->createBinOp(
+        spv::OpLogicalOr, type_bool_,
+        builder_->createBinOp(
+            spv::OpIEqual, type_bool_,
+            builder_->createBinOp(spv::OpBitwiseAnd, type_uint_, main_system_constant_flags_,
+                                  builder_->makeUintConstant(kSysFlag_PrimitivePolygonal)),
+            const_uint_0_),
+        builder_->createLoad(input_front_facing_, spv::NoPrecision));
+    components[0] = builder_->createTriOp(
+        spv::OpSelect, type_float_,
+        builder_->createBinOp(spv::OpLogicalOr, type_bool_, is_point, is_front_or_not_polygonal),
+        components[0], flip_sign(components[0]));
+    components[1] = builder_->createTriOp(spv::OpSelect, type_float_, is_point,
+                                          flip_sign(components[1]), components[1]);
+    // Z, W: point S and T, or is line in the sign bit of Z.
+    spv::Id point_coordinates = builder_->createTriBuiltinCall(
+        type_float2_, ext_inst_glsl_std_450_, GLSLstd450NClamp,
+        builder_->createLoad(input_point_coordinates_, spv::NoPrecision), const_float2_0_,
+        const_float2_1_);
+    spv::Id line_z = builder_->createUnaryOp(
+        spv::OpBitcast, type_float_,
+        builder_->createTriOp(
+            spv::OpSelect, type_uint_,
+            builder_->createBinOp(
+                spv::OpINotEqual, type_bool_,
+                builder_->createBinOp(spv::OpBitwiseAnd, type_uint_, main_system_constant_flags_,
+                                      builder_->makeUintConstant(kSysFlag_PrimitiveLine)),
+                const_uint_0_),
+            const_sign_bit, const_uint_0_));
+    components[2] = builder_->createTriOp(
+        spv::OpSelect, type_float_, is_point,
+        builder_->createCompositeExtract(point_coordinates, type_float_, 0), line_z);
+    components[3] = builder_->createTriOp(
+        spv::OpSelect, type_float_, is_point,
+        builder_->createCompositeExtract(point_coordinates, type_float_, 1), const_float_0_);
+    id_vector_temp_.clear();
+    id_vector_temp_.insert(id_vector_temp_.cend(), components, components + 4);
+    offline_param_gen = builder_->createCompositeConstruct(type_float4_, id_vector_temp_);
+  }
   for (uint32_t i = 0; i < register_count(); ++i) {
     if (i == param_gen_interpolator) {
       continue;
     }
     id_vector_temp_.clear();
     id_vector_temp_.push_back(builder_->makeIntConstant(int(i)));
-    builder_->createStore(
-        (i < xenos::kMaxInterpolators && (interpolator_mask & (UINT32_C(1) << i)))
-            ? builder_->createLoad(input_output_interpolators_[i], spv::NoPrecision)
-            : const_float4_0_,
-        builder_->createAccessChain(spv::StorageClassFunction, var_main_registers_,
-                                    id_vector_temp_));
+    spv::Id register_value = const_float4_0_;
+    if (i < xenos::kMaxInterpolators && (interpolator_mask & (UINT32_C(1) << i))) {
+      register_value = builder_->createLoad(input_output_interpolators_[i], spv::NoPrecision);
+      if (offline_vs_interpolator_count != spv::NoResult) {
+        register_value = builder_->createTriOp(
+            spv::OpSelect, type_float4_,
+            builder_->createBinOp(spv::OpULessThan, type_bool_, builder_->makeUintConstant(i),
+                                  offline_vs_interpolator_count),
+            register_value, const_float4_0_);
+      }
+    }
+    if (offline_param_gen != spv::NoResult && i < xenos::kMaxInterpolators) {
+      register_value = builder_->createTriOp(
+          spv::OpSelect, type_float4_,
+          builder_->createBinOp(spv::OpLogicalAnd, type_bool_, offline_param_gen_enabled,
+                                builder_->createBinOp(spv::OpIEqual, type_bool_,
+                                                      offline_param_gen_interpolator,
+                                                      builder_->makeUintConstant(i))),
+          offline_param_gen, register_value);
+    }
+    builder_->createStore(register_value,
+                          builder_->createAccessChain(spv::StorageClassFunction,
+                                                      var_main_registers_, id_vector_temp_));
   }
 
   // Pixel parameters.

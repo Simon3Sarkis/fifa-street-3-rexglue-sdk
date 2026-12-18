@@ -68,6 +68,11 @@ int16_t AxisValue(float v) {
 
 }  // namespace
 
+REXCVAR_DEFINE_BOOL(input_script_clock_from_first_poll, false, "Input",
+                    "Test input scripts: script time starts at the game's first input poll instead "
+                    "of when the script is loaded (so a long start, e.g. shader preparation, doesn't "
+                    "fire the first events at once)");
+
 int64_t InputScript::NowMs() const {
   using namespace std::chrono;
   return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count() - epoch_ms_;
@@ -274,6 +279,17 @@ uint32_t InputScript::Apply(uint32_t user_index, X_INPUT_GAMEPAD& pad) {
 uint32_t InputScript::ApplyLocked(uint32_t user_index, X_INPUT_GAMEPAD& pad,
                                   std::vector<std::string>& snaps, int& probe_event) {
   std::lock_guard<std::mutex> lock(mutex_);
+  if (!first_tick_done_) {
+    first_tick_done_ = true;
+    if (REXCVAR_GET(input_script_clock_from_first_poll)) {
+      // Script time starts now, not when the script was loaded (start-up work such as shader
+      // preparation doesn't eat the first events).
+      const int64_t waited = NowMs();
+      epoch_ms_ += waited;
+      REXSYS_INFO("input_script: clock starts at the first input poll, {} ms after loading",
+                  waited);
+    }
+  }
   const int64_t real = NowMs();
   int64_t now = real - offset_ms_;
   uint16_t buttons = 0;

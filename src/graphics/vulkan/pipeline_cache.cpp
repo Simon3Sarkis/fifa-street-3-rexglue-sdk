@@ -79,6 +79,10 @@ REXCVAR_DEFINE_STRING(shader_build_progress_file, "", "GPU/Vulkan",
                       "to this file")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
+REXCVAR_DECLARE(bool, vulkan_offline_pipelines);
+REXCVAR_DECLARE(bool, vulkan_dynamic_rendering);
+REXCVAR_DECLARE(bool, vulkan_offline_vertex_fetch);
+
 REXCVAR_DEFINE_BOOL(vulkan_tessellation_wireframe, false, "GPU/Vulkan",
                     "Render tessellation as wireframe")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
@@ -382,6 +386,45 @@ bool VulkanPipelineCache::Initialize() {
         "async placeholder hot-swap will be unavailable");
   }
 
+  offline_ = false;
+  if (REXCVAR_GET(vulkan_offline_pipelines)) {
+    const ui::vulkan::VulkanDevice::Properties& properties = vulkan_device->properties();
+    const bool dynamic_rendering =
+        REXCVAR_GET(vulkan_dynamic_rendering) && properties.dynamicRendering;
+    if (!properties.extendedDynamicState || !properties.graphicsPipelineLibrary ||
+        !dynamic_rendering) {
+      REXGPU_WARN(
+          "[offline] vulkan_offline_pipelines needs Vulkan 1.3, dynamic rendering and "
+          "VK_EXT_graphics_pipeline_library (have: 1.3 dynamic state {}, dynamic rendering {}, "
+          "pipeline libraries {}): using stock pipelines",
+          properties.extendedDynamicState, dynamic_rendering, properties.graphicsPipelineLibrary);
+    } else if (render_target_cache_.GetPath() == RenderTargetCache::Path::kHostRenderTargets &&
+               render_target_cache_.depth_float24_convert_in_pixel_shader()) {
+      REXGPU_WARN(
+          "[offline] vulkan_offline_pipelines doesn't support "
+          "depth_float24_convert_in_pixel_shader: using stock pipelines");
+    } else {
+      offline_ = true;
+      offline_dynamic_polygon_mode_ = properties.extendedDynamicState3PolygonMode;
+      offline_dynamic_depth_clamp_ = properties.extendedDynamicState3DepthClampEnable;
+      offline_dynamic_samples_ = properties.extendedDynamicState3RasterizationSamples;
+      offline_dynamic_sample_mask_ = properties.extendedDynamicState3SampleMask;
+      offline_dynamic_blend_ = properties.extendedDynamicState3ColorBlendEnable &&
+                               properties.extendedDynamicState3ColorBlendEquation &&
+                               properties.extendedDynamicState3ColorWriteMask;
+      offline_amd_lto_ = properties.driverID == VK_DRIVER_ID_AMD_PROPRIETARY;
+      offline_vertex_fetch_ = REXCVAR_GET(vulkan_offline_vertex_fetch);
+      REXGPU_INFO(
+          "[offline] Pipelines from shader libraries: fast linking {}, dynamic polygon mode {}, "
+          "depth clamp {}, samples {}, sample mask {}, blending {}, AMD depth-only LTO {}, "
+          "shader objects supported {} (not used), vertex fetch from system constants {}",
+          properties.graphicsPipelineLibraryFastLinking, offline_dynamic_polygon_mode_,
+          offline_dynamic_depth_clamp_, offline_dynamic_samples_, offline_dynamic_sample_mask_,
+          offline_dynamic_blend_, offline_amd_lto_, properties.shaderObjectSupported,
+          offline_vertex_fetch_);
+    }
+  }
+
   uint32_t logical_processor_count = rex::thread::logical_processor_count();
   if (!logical_processor_count) {
     logical_processor_count = 6;
@@ -419,6 +462,8 @@ void VulkanPipelineCache::InitializeShaderStorage(const std::filesystem::path& c
     std::lock_guard<std::mutex> lock(creation_request_lock_);
     startup_loading_ = false;
   }
+  waiting_pipelines_.clear();
+  waiting_pipelines_changed_ = false;
 
   auto shader_storage_root = cache_root / "shaders";
   auto shader_storage_shareable_root = shader_storage_root / "shareable";
@@ -588,8 +633,12 @@ void VulkanPipelineCache::InitializeShaderStorage(const std::filesystem::path& c
            shader_storage_file_);
   }
 
-  // Translate shader modifications needed for stored pipelines.
+  // Translate shader modifications needed for stored pipelines (vulkan_offline_pipelines makes
+  // libraries for every stored shader instead, after the driver cache is loaded).
   for (const std::pair<uint64_t, uint64_t>& translation_needed : shader_translations_needed) {
+    if (offline_) {
+      break;
+    }
     auto shader_it = shaders_.find(translation_needed.first);
     if (shader_it == shaders_.end()) {
       continue;
@@ -613,12 +662,29 @@ void VulkanPipelineCache::InitializeShaderStorage(const std::filesystem::path& c
       shader_storage_root /
       fmt::format("{:08X}.{}.vkpc", title_id, edram_fragment_shader_interlock ? "fsi" : "fbo"));
 
+  if (offline_) {
+    PrepareOfflineLibraries();
+    SaveDriverPipelineCache();
+  }
+
   // Create the pipelines.
   std::vector<PipelineCreationArguments> pipeline_creations;
   pipeline_creations.reserve(pipeline_stored_descriptions.size());
   for (const PipelineStoredDescription& pipeline_stored_description :
        pipeline_stored_descriptions) {
+    if (offline_) {
+      break;
+    }
     const PipelineDescription& pipeline_description = pipeline_stored_description.description;
+
+    // A shader the game hasn't given yet (a title that compiles its shaders at run time, with
+    // pipeline descriptions prepared ahead): built as soon as PrepareGuestShader brings it.
+    if (!shaders_.count(pipeline_description.vertex_shader_hash) ||
+        (pipeline_description.pixel_shader_hash &&
+         !shaders_.count(pipeline_description.pixel_shader_hash))) {
+      waiting_pipelines_.push_back(pipeline_stored_description);
+      continue;
+    }
 
     auto find_it = pipelines_.find(pipeline_description);
     if (find_it != pipelines_.end()) {
@@ -745,6 +811,12 @@ void VulkanPipelineCache::InitializeShaderStorage(const std::filesystem::path& c
       std::lock_guard<std::mutex> lock(creation_request_lock_);
       startup_loading_ = false;
     }
+  }
+  if (!waiting_pipelines_.empty()) {
+    REXGPU_INFO("[shader prep] {} stored pipelines wait for shaders the game hasn't created yet",
+                waiting_pipelines_.size());
+    waiting_pipelines_changed_ = true;
+    ProcessPreparedShaders();  // shaders given before the storage was loaded
   }
 
   // If any pipeline descriptions were corrupted (or the whole file has excess
@@ -900,6 +972,7 @@ void VulkanPipelineCache::ShutdownShaderStorage() {
 }
 
 void VulkanPipelineCache::EndSubmission() {
+  ProcessPreparedShaders();
   if (shader_storage_file_flush_needed_ || pipeline_storage_file_flush_needed_) {
     {
       std::lock_guard<std::mutex> lock(storage_write_request_lock_);
@@ -948,6 +1021,7 @@ void VulkanPipelineCache::EndSubmission() {
 }
 
 void VulkanPipelineCache::Shutdown() {
+  ShutdownOfflineBackground();
   // Shut down creation threads before destroying any pipelines they may touch.
   if (!creation_threads_.empty()) {
     {
@@ -965,6 +1039,7 @@ void VulkanPipelineCache::Shutdown() {
     while (!creation_queue_.empty()) {
       creation_queue_.pop();
     }
+    early_creation_queue_.clear();
     creation_threads_busy_ = 0;
     startup_loading_ = false;
     creation_completion_set_event_ = false;
@@ -994,6 +1069,28 @@ void VulkanPipelineCache::Shutdown() {
     }
   }
   pipelines_.clear();
+  // vulkan_offline_pipelines libraries (after the pipelines linked from them).
+  if (offline_) {
+    const OfflineStats& stats = offline_stats_;
+    REXGPU_INFO(
+        "[offline] Session: {} libraries prepared, {} made while playing ({:.1f} ms), {} fast "
+        "links ({:.1f} ms, longest {:.2f} ms), {} optimized links ({:.1f} ms), {} shaders "
+        "translated while playing, {} waits for background libraries, {} vertex fetch templates",
+        stats.prepared_libraries.load(), stats.runtime_libraries.load(),
+        stats.runtime_library_us.load() / 1000.0, stats.links.load(), stats.link_us.load() / 1000.0,
+        stats.link_max_us.load() / 1000.0, stats.optimized_links.load(),
+        stats.optimized_link_us.load() / 1000.0, stats.runtime_translations.load(),
+        stats.background_waits.load(), offline_vertex_fetch_template_count_);
+  }
+  for (auto& library_map : offline_libraries_) {
+    for (const auto& library_pair : library_map) {
+      if (library_pair.second->pipeline != VK_NULL_HANDLE) {
+        dfn.vkDestroyPipeline(device, library_pair.second->pipeline, nullptr);
+      }
+    }
+    library_map.clear();
+  }
+  offline_library_layouts_.clear();
 
   // Destroy all internal shaders.
   ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyShaderModule, device,
@@ -1258,6 +1355,17 @@ bool VulkanPipelineCache::ConfigurePipeline(
     storage_write_request_cond_.notify_all();
   }
 
+  if (offline_) {
+    if (vs_new || ps_new) {
+      offline_stats_.runtime_translations.fetch_add(uint64_t(vs_new) + uint64_t(ps_new),
+                                                    std::memory_order_relaxed);
+    }
+    return ConfigureOfflinePipeline(vertex_shader, pixel_shader, primitive_processing_result,
+                                    normalized_depth_control, normalized_color_mask,
+                                    render_pass_key, pipeline_out, pipeline_layout_out,
+                                    pipeline_handle_out);
+  }
+
   PipelineDescription description;
   if (!GetCurrentStateDescription(vertex_shader, pixel_shader, primitive_processing_result,
                                   normalized_depth_control, normalized_color_mask, render_pass_key,
@@ -1303,6 +1411,9 @@ bool VulkanPipelineCache::ConfigurePipeline(
 
   auto it = pipelines_.find(description);
   if (it != pipelines_.end()) {
+    if (it->second.early_building.load(std::memory_order_acquire)) {
+      FinishEarlyPipeline(*it);
+    }
     // vulkan_async_in_background: still being built (checked first: the builder stores the
     // pipeline before it clears the flag).
     if (REXCVAR_GET(vulkan_async_in_background) && pipeline_handle_out &&
@@ -1475,7 +1586,9 @@ bool VulkanPipelineCache::TranslateAnalyzedShader(SpirvShaderTranslator& transla
   // TODO(Triang3l): Log that the shader has been successfully translated in
   // common code.
 
-  // Set up the texture binding layout.
+  // Set up the texture binding layout. Locked: vulkan_offline_pipelines translates on several
+  // threads at start.
+  std::lock_guard<std::mutex> binding_layouts_lock(layouts_mutex_);
   if (shader.EnterBindingLayoutUserUIDSetup()) {
     // Obtain the unique IDs of the binding layout if there are any texture
     // bindings, for invalidation in the command processor.
@@ -2248,6 +2361,10 @@ VkShaderModule VulkanPipelineCache::GetGeometryShader(GeometryShaderKey key) {
     main_interface.push_back(out_interpolator);
     ++output_location;
   }
+  if (key.offline) {
+    // vulkan_offline_pipelines: the point parameters after the largest interpolator count.
+    output_location = xenos::kMaxInterpolators;
+  }
 
   // Point coordinate output.
   spv::Id out_point_coordinates = spv::NoResult;
@@ -2273,6 +2390,9 @@ VkShaderModule VulkanPipelineCache::GetGeometryShader(GeometryShaderKey key) {
     builder.addDecoration(in_interpolator, spv::DecorationLocation, int(input_location));
     main_interface.push_back(in_interpolator);
     ++input_location;
+  }
+  if (key.offline) {
+    input_location = xenos::kMaxInterpolators;
   }
 
   // Point size input.
@@ -3181,6 +3301,12 @@ bool VulkanPipelineCache::TryGetPipelineCreationArgumentsForDescription(
   GeometryShaderKey geometry_shader_key;
   if (GetGeometryShaderKey(description.geometry_shader, vertex_shader_modification,
                            pixel_shader_modification, geometry_shader_key)) {
+    if (offline_) {
+      // Point parameters at a fixed location, point coordinates always passed on.
+      geometry_shader_key.offline = 1;
+      geometry_shader_key.has_point_coordinates =
+          uint32_t(description.geometry_shader == PipelineGeometryShader::kPointList);
+    }
     geometry_shader = GetGeometryShader(geometry_shader_key);
     if (geometry_shader == VK_NULL_HANDLE) {
       return fail("geometry_shader_unavailable");
@@ -3232,40 +3358,39 @@ bool VulkanPipelineCache::TryGetPipelineCreationArgumentsForDescription(
   return true;
 }
 
-bool VulkanPipelineCache::EnsurePipelineCreated(const PipelineCreationArguments& creation_arguments,
-                                                VkShaderModule fragment_shader_override) {
-  VkPipeline existing_pipeline =
-      creation_arguments.pipeline->second.pipeline.load(std::memory_order_acquire);
-  bool is_placeholder =
-      creation_arguments.pipeline->second.is_placeholder.load(std::memory_order_acquire);
-  bool creating_placeholder = fragment_shader_override != VK_NULL_HANDLE;
-  if (existing_pipeline != VK_NULL_HANDLE) {
-    if (!is_placeholder || creating_placeholder) {
-      return true;
-    }
-  }
-
-  // This function preferably should validate the description to prevent
-  // unsupported behavior that may be dangerous/crashing because pipelines can
-  // be created from the disk storage.
-
-  if (creation_arguments.pixel_shader) {
-    REXGPU_DEBUG("Creating graphics pipeline state with VS {:016X}, PS {:016X}",
-                 creation_arguments.vertex_shader->shader().ucode_data_hash(),
-                 creation_arguments.pixel_shader->shader().ucode_data_hash());
-  } else {
-    REXGPU_DEBUG("Creating graphics pipeline state with VS {:016X}",
-                 creation_arguments.vertex_shader->shader().ucode_data_hash());
-  }
-
-  const PipelineDescription& description = creation_arguments.pipeline->first;
-  if (!ArePipelineRequirementsMet(description)) {
-    assert_always(
-        "When creating a new pipeline, the description must not require "
-        "unsupported features, and when loading the pipeline storage, "
-        "pipelines with unsupported features must be filtered out");
-    return false;
-  }
+bool VulkanPipelineCache::BuildPipelineCreateState(
+    const PipelineDescription& description, const PipelineCreationArguments& creation_arguments,
+    VkShaderModule fragment_shader_override, PipelineCreateState& st) {
+  // The state structures live in `st` so the pointers between them stay valid for the caller
+  // (whole pipelines, and the vulkan_offline_pipelines libraries, which take parts of it).
+  auto& shader_stages = st.shader_stages;
+  uint32_t& shader_stage_count = st.shader_stage_count;
+  shader_stage_count = 0;
+  auto& vertex_input_state = st.vertex_input_state;
+  vertex_input_state = {};
+  auto& input_assembly_state = st.input_assembly_state;
+  auto& viewport_state = st.viewport_state;
+  auto& rasterization_state = st.rasterization_state;
+  rasterization_state = {};
+  auto& sample_mask = st.sample_mask;
+  sample_mask = UINT32_MAX;
+  auto& multisample_state = st.multisample_state;
+  multisample_state = {};
+  auto& depth_stencil_state = st.depth_stencil_state;
+  depth_stencil_state = {};
+  auto& color_blend_state = st.color_blend_state;
+  color_blend_state = {};
+  auto& color_blend_attachments = st.color_blend_attachments;
+  std::memset(color_blend_attachments, 0, sizeof(color_blend_attachments));
+  auto& dynamic_states = st.dynamic_states;
+  auto& dynamic_state = st.dynamic_state;
+  auto& tessellation_state = st.tessellation_state;
+  tessellation_state = {};
+  auto& pipeline_rendering_create_info = st.pipeline_rendering_create_info;
+  pipeline_rendering_create_info = {};
+  auto& color_attachment_formats = st.color_attachment_formats;
+  std::memset(color_attachment_formats, 0, sizeof(color_attachment_formats));
+  auto& pipeline_create_info = st.pipeline_create_info;
 
   const ui::vulkan::VulkanDevice* const vulkan_device = command_processor_.GetVulkanDevice();
 
@@ -3274,15 +3399,16 @@ bool VulkanPipelineCache::EnsurePipelineCreated(const PipelineCreationArguments&
 
   bool tessellated = description.primitive_topology == PipelinePrimitiveTopology::kPatchList;
 
-  std::array<VkPipelineShaderStageCreateInfo, 5> shader_stages;
-  uint32_t shader_stage_count = 0;
 
   // Vertex or tessellation evaluation shader (plus helper stages for tessellation).
-  assert_true(creation_arguments.vertex_shader->is_translated());
-  if (!creation_arguments.vertex_shader->is_valid()) {
+  // vulkan_offline_pipelines: libraries without the vertex stage are made without one.
+  if (!creation_arguments.vertex_shader) {
+    if (!offline_) {
+      return false;
+    }
+  } else if (!creation_arguments.vertex_shader->is_valid()) {
     return false;
-  }
-  if (tessellated) {
+  } else if (tessellated) {
     if (creation_arguments.tessellation_vertex_shader == VK_NULL_HANDLE ||
         creation_arguments.tessellation_control_shader == VK_NULL_HANDLE ||
         !creation_arguments.tessellation_patch_control_points) {
@@ -3381,10 +3507,8 @@ bool VulkanPipelineCache::EnsurePipelineCreated(const PipelineCreationArguments&
     --shader_stage_count;
   }
 
-  VkPipelineVertexInputStateCreateInfo vertex_input_state = {};
   vertex_input_state.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
 
-  VkPipelineInputAssemblyStateCreateInfo input_assembly_state;
   input_assembly_state.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
   input_assembly_state.pNext = nullptr;
   input_assembly_state.flags = 0;
@@ -3448,7 +3572,6 @@ bool VulkanPipelineCache::EnsurePipelineCreated(const PipelineCreationArguments&
   input_assembly_state.primitiveRestartEnable = description.primitive_restart ? VK_TRUE : VK_FALSE;
 #endif
 
-  VkPipelineViewportStateCreateInfo viewport_state;
   viewport_state.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
   viewport_state.pNext = nullptr;
   viewport_state.flags = 0;
@@ -3457,7 +3580,6 @@ bool VulkanPipelineCache::EnsurePipelineCreated(const PipelineCreationArguments&
   viewport_state.scissorCount = 1;
   viewport_state.pScissors = nullptr;
 
-  VkPipelineRasterizationStateCreateInfo rasterization_state = {};
   rasterization_state.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
   rasterization_state.rasterizerDiscardEnable = description.rasterizer_discard ? VK_TRUE : VK_FALSE;
   rasterization_state.depthClampEnable = description.depth_clamp_enable ? VK_TRUE : VK_FALSE;
@@ -3498,8 +3620,6 @@ bool VulkanPipelineCache::EnsurePipelineCreated(const PipelineCreationArguments&
 
   bool subpass_has_attachments =
       !edram_fragment_shader_interlock && description.render_pass_key.depth_and_color_used != 0;
-  VkSampleMask sample_mask = UINT32_MAX;
-  VkPipelineMultisampleStateCreateInfo multisample_state = {};
   multisample_state.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
   if (description.rasterizer_discard) {
     // Keep rasterizer-discard pipelines independent from guest MSAA state, as
@@ -3530,7 +3650,6 @@ bool VulkanPipelineCache::EnsurePipelineCreated(const PipelineCreationArguments&
     multisample_state.minSampleShading = 1.0f;
   }
 
-  VkPipelineDepthStencilStateCreateInfo depth_stencil_state = {};
   depth_stencil_state.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
   depth_stencil_state.pNext = nullptr;
   if (!edram_fragment_shader_interlock) {
@@ -3562,9 +3681,7 @@ bool VulkanPipelineCache::EnsurePipelineCreated(const PipelineCreationArguments&
     }
   }
 
-  VkPipelineColorBlendStateCreateInfo color_blend_state = {};
   color_blend_state.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
-  VkPipelineColorBlendAttachmentState color_blend_attachments[xenos::kMaxColorRenderTargets] = {};
   if (!edram_fragment_shader_interlock) {
     uint32_t color_rts_used = description.render_pass_key.depth_and_color_used >> 1;
     {
@@ -3627,8 +3744,6 @@ bool VulkanPipelineCache::EnsurePipelineCreated(const PipelineCreationArguments&
     color_blend_state.pAttachments = color_blend_attachments;
   }
 
-  std::array<VkDynamicState, 7> dynamic_states;
-  VkPipelineDynamicStateCreateInfo dynamic_state;
   dynamic_state.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
   dynamic_state.pNext = nullptr;
   dynamic_state.flags = 0;
@@ -3647,15 +3762,15 @@ bool VulkanPipelineCache::EnsurePipelineCreated(const PipelineCreationArguments&
     dynamic_states[dynamic_state.dynamicStateCount++] = VK_DYNAMIC_STATE_STENCIL_WRITE_MASK;
     dynamic_states[dynamic_state.dynamicStateCount++] = VK_DYNAMIC_STATE_STENCIL_REFERENCE;
   }
+  if (offline_) {
+    AppendOfflineDynamicStates(dynamic_states.data(), dynamic_state.dynamicStateCount);
+  }
 
-  VkPipelineTessellationStateCreateInfo tessellation_state = {};
   if (tessellated) {
     tessellation_state.sType = VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO;
     tessellation_state.patchControlPoints = creation_arguments.tessellation_patch_control_points;
   }
 
-  VkPipelineRenderingCreateInfo pipeline_rendering_create_info = {};
-  VkFormat color_attachment_formats[xenos::kMaxColorRenderTargets] = {};
   bool use_dynamic_rendering =
       REXCVAR_GET(vulkan_dynamic_rendering) && vulkan_device->properties().dynamicRendering;
   if (use_dynamic_rendering) {
@@ -3685,7 +3800,6 @@ bool VulkanPipelineCache::EnsurePipelineCreated(const PipelineCreationArguments&
     }
   }
 
-  VkGraphicsPipelineCreateInfo pipeline_create_info;
   pipeline_create_info.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
   pipeline_create_info.pNext = use_dynamic_rendering ? &pipeline_rendering_create_info : nullptr;
   pipeline_create_info.flags = 0;
@@ -3700,15 +3814,64 @@ bool VulkanPipelineCache::EnsurePipelineCreated(const PipelineCreationArguments&
   pipeline_create_info.pDepthStencilState = &depth_stencil_state;
   pipeline_create_info.pColorBlendState = &color_blend_state;
   pipeline_create_info.pDynamicState = &dynamic_state;
-  if (creation_arguments.pipeline_layout == nullptr) {
+  if (creation_arguments.pipeline_layout == nullptr && !offline_) {
     return false;
   }
-  pipeline_create_info.layout = creation_arguments.pipeline_layout->GetPipelineLayout();
+  // vulkan_offline_pipelines libraries set their own layouts.
+  pipeline_create_info.layout = creation_arguments.pipeline_layout
+                                    ? creation_arguments.pipeline_layout->GetPipelineLayout()
+                                    : VK_NULL_HANDLE;
   pipeline_create_info.renderPass =
       use_dynamic_rendering ? VK_NULL_HANDLE : creation_arguments.render_pass;
   pipeline_create_info.subpass = 0;
   pipeline_create_info.basePipelineHandle = VK_NULL_HANDLE;
   pipeline_create_info.basePipelineIndex = -1;
+  st.use_dynamic_rendering = use_dynamic_rendering;
+  return true;
+}
+
+bool VulkanPipelineCache::EnsurePipelineCreated(const PipelineCreationArguments& creation_arguments,
+                                                VkShaderModule fragment_shader_override) {
+  VkPipeline existing_pipeline =
+      creation_arguments.pipeline->second.pipeline.load(std::memory_order_acquire);
+  bool is_placeholder =
+      creation_arguments.pipeline->second.is_placeholder.load(std::memory_order_acquire);
+  bool creating_placeholder = fragment_shader_override != VK_NULL_HANDLE;
+  if (existing_pipeline != VK_NULL_HANDLE) {
+    if (!is_placeholder || creating_placeholder) {
+      return true;
+    }
+  }
+
+  // This function preferably should validate the description to prevent
+  // unsupported behavior that may be dangerous/crashing because pipelines can
+  // be created from the disk storage.
+
+  if (creation_arguments.pixel_shader) {
+    REXGPU_DEBUG("Creating graphics pipeline state with VS {:016X}, PS {:016X}",
+                 creation_arguments.vertex_shader->shader().ucode_data_hash(),
+                 creation_arguments.pixel_shader->shader().ucode_data_hash());
+  } else {
+    REXGPU_DEBUG("Creating graphics pipeline state with VS {:016X}",
+                 creation_arguments.vertex_shader->shader().ucode_data_hash());
+  }
+
+  const PipelineDescription& description = creation_arguments.pipeline->first;
+  if (!ArePipelineRequirementsMet(description)) {
+    assert_always(
+        "When creating a new pipeline, the description must not require "
+        "unsupported features, and when loading the pipeline storage, "
+        "pipelines with unsupported features must be filtered out");
+    return false;
+  }
+
+  const ui::vulkan::VulkanDevice* const vulkan_device = command_processor_.GetVulkanDevice();
+  PipelineCreateState st;
+  if (!BuildPipelineCreateState(description, creation_arguments, fragment_shader_override, st)) {
+    return false;
+  }
+  VkGraphicsPipelineCreateInfo& pipeline_create_info = st.pipeline_create_info;
+  bool use_dynamic_rendering = st.use_dynamic_rendering;
 
   const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
   const VkDevice device = vulkan_device->device();
@@ -3754,6 +3917,7 @@ bool VulkanPipelineCache::EnsurePipelineCreated(const PipelineCreationArguments&
 void VulkanPipelineCache::CreationThread(size_t thread_index) {
   while (true) {
     PipelineCreationArguments creation_arguments;
+    bool early = false;
     {
       std::unique_lock<std::mutex> lock(creation_request_lock_);
       if (thread_index >= creation_threads_shutdown_from_ || creation_queue_.empty()) {
@@ -3764,12 +3928,19 @@ void VulkanPipelineCache::CreationThread(size_t thread_index) {
         if (thread_index >= creation_threads_shutdown_from_) {
           return;
         }
-        creation_request_cond_.wait(lock);
-        continue;
+        // Thread 0 stays free for pipelines a draw is waiting for.
+        if (thread_index == 0 || early_creation_queue_.empty()) {
+          creation_request_cond_.wait(lock);
+          continue;
+        }
+        creation_arguments = early_creation_queue_.front();
+        early_creation_queue_.pop_front();
+        early = true;
+      } else {
+        creation_arguments = creation_queue_.top();
+        creation_queue_.pop();
+        ++creation_threads_busy_;
       }
-      creation_arguments = creation_queue_.top();
-      creation_queue_.pop();
-      ++creation_threads_busy_;
     }
 
     const auto create_start = std::chrono::steady_clock::now();
@@ -3777,6 +3948,14 @@ void VulkanPipelineCache::CreationThread(size_t thread_index) {
     const double create_ms = std::chrono::duration<double, std::milli>(
                                  std::chrono::steady_clock::now() - create_start)
                                  .count();
+    if (early) {
+      if (!created) {
+        creation_arguments.pipeline->second.pipeline.store(VK_NULL_HANDLE,
+                                                           std::memory_order_release);
+      }
+      creation_arguments.pipeline->second.early_building.store(false, std::memory_order_release);
+      continue;
+    }
     // Every pipeline built here was missing from the prepared set: name it so a recipe can add it.
     {
       const PipelineDescription& d = creation_arguments.pipeline->first;
@@ -3801,6 +3980,188 @@ void VulkanPipelineCache::CreationThread(size_t thread_index) {
       std::lock_guard<std::mutex> lock(creation_request_lock_);
       --creation_threads_busy_;
     }
+  }
+}
+
+void VulkanPipelineCache::PrepareGuestShader(xenos::ShaderType type, const uint32_t* ucode,
+                                             uint32_t dword_count) {
+  if (!ucode || !dword_count) {
+    return;
+  }
+  std::lock_guard<std::mutex> lock(prepare_lock_);
+  prepare_queue_.emplace_back(type, std::vector<uint32_t>(ucode, ucode + dword_count));
+  prepare_pending_.store(true, std::memory_order_release);
+}
+
+void VulkanPipelineCache::ProcessPreparedShaders() {
+  if (!prepare_pending_.load(std::memory_order_acquire) && !waiting_pipelines_changed_) {
+    return;
+  }
+  const auto start = std::chrono::steady_clock::now();
+  auto elapsed_ms = [&start]() {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start)
+        .count();
+  };
+  std::vector<std::pair<xenos::ShaderType, std::vector<uint32_t>>> batch;
+  {
+    std::lock_guard<std::mutex> lock(prepare_lock_);
+    batch.swap(prepare_queue_);
+    prepare_pending_.store(false, std::memory_order_release);
+  }
+  size_t new_shaders = 0;
+  for (auto& [type, ucode] : batch) {
+    const uint64_t hash = XXH3_64bits(ucode.data(), ucode.size() * sizeof(uint32_t));
+    if (shaders_.count(hash)) {
+      continue;
+    }
+    VulkanShader* shader = LoadShader(type, ucode.data(), uint32_t(ucode.size()), hash);
+    ++new_shaders;
+    waiting_pipelines_changed_ = true;
+    if (offline_) {
+      // Its pipeline libraries before a draw needs them (on the background thread).
+      PrepareOfflineShaderInBackground(*shader);
+    }
+    // Into the shader storage too, so the next start loads it from the file.
+    if (shader_storage_file_ && shader->ucode_storage_index() != shader_storage_index_) {
+      shader->set_ucode_storage_index(shader_storage_index_);
+      shader_storage_file_flush_needed_ = true;
+      {
+        std::lock_guard<std::mutex> lock(storage_write_request_lock_);
+        storage_write_shader_queue_.push_back(shader);
+      }
+      storage_write_request_cond_.notify_all();
+    }
+  }
+  prepared_shader_count_ += new_shaders;
+  if (offline_) {
+    // No stored pipelines wait in the offline mode.
+    waiting_pipelines_changed_ = false;
+    return;
+  }
+  if (!waiting_pipelines_changed_) {
+    return;
+  }
+
+  auto translate = [this](VulkanShader* shader, uint64_t modification) {
+    if (!shader->is_ucode_analyzed()) {
+      shader->AnalyzeUcode(ucode_disasm_buffer_);
+    }
+    bool is_new = false;
+    auto* translation = static_cast<VulkanShader::VulkanTranslation*>(
+        shader->GetOrCreateTranslation(modification, &is_new));
+    if (!translation->is_translated() &&
+        !TranslateAnalyzedShader(*shader_translator_, *translation)) {
+      if (is_new) {
+        shader->DestroyTranslation(modification);
+      }
+      return false;
+    }
+    return translation->is_valid();
+  };
+  // Translation runs here, on the processor thread: up to 3 ms per submission, plus one
+  // pipeline's shaders (a translation takes 1-5 ms).
+  constexpr double kBudgetMs = 3.0;
+  // In file order: a storage file lists pipelines in the order a run first drew them, so the ones
+  // needed first are built first.
+  size_t queued = 0;
+  bool out_of_time = false;
+  size_t kept = 0;
+  for (size_t i = 0; i < waiting_pipelines_.size(); ++i) {
+    const PipelineStoredDescription stored = waiting_pipelines_[i];
+    const PipelineDescription& d = stored.description;
+    auto vs_it = shaders_.find(d.vertex_shader_hash);
+    auto ps_it = d.pixel_shader_hash ? shaders_.find(d.pixel_shader_hash) : shaders_.end();
+    if (out_of_time || vs_it == shaders_.end() ||
+        (d.pixel_shader_hash && ps_it == shaders_.end())) {
+      waiting_pipelines_[kept++] = stored;
+      continue;
+    }
+    if (elapsed_ms() > kBudgetMs) {
+      out_of_time = true;
+      waiting_pipelines_[kept++] = stored;
+      continue;
+    }
+    if (pipelines_.count(d)) {
+      continue;
+    }
+    if (!translate(vs_it->second, d.vertex_shader_modification) ||
+        (d.pixel_shader_hash && !translate(ps_it->second, d.pixel_shader_modification))) {
+      continue;
+    }
+    auto& pipeline = *pipelines_.emplace(d, Pipeline()).first;
+    PipelineCreationArguments creation_arguments;
+    if (!TryGetPipelineCreationArgumentsForDescription(d, &pipeline, creation_arguments)) {
+      pipelines_.erase(d);
+      continue;
+    }
+    uint32_t bound_rts = 0;
+    for (uint32_t rt = 0; rt < xenos::kMaxColorRenderTargets; ++rt) {
+      if (d.render_targets[rt].color_write_mask) {
+        bound_rts |= uint32_t(1) << rt;
+      }
+    }
+    creation_arguments.priority = pipeline_util::CalculatePipelinePriority(
+        bound_rts,
+        creation_arguments.pixel_shader
+            ? creation_arguments.pixel_shader->shader().writes_color_targets()
+            : 0,
+        creation_arguments.pixel_shader ? creation_arguments.pixel_shader->shader().writes_depth()
+                                        : d.depth_write_enable != 0);
+    pipeline.second.early_building.store(true, std::memory_order_release);
+    if (creation_threads_.size() < 2) {
+      EnsurePipelineCreated(creation_arguments);
+      pipeline.second.early_building.store(false, std::memory_order_release);
+    } else {
+      std::lock_guard<std::mutex> lock(creation_request_lock_);
+      early_creation_queue_.push_back(creation_arguments);
+    }
+    ++queued;
+  }
+  waiting_pipelines_.resize(kept);
+  if (!out_of_time) {
+    waiting_pipelines_changed_ = false;
+  }
+  if (queued) {
+    creation_request_cond_.notify_all();
+    prepared_pipeline_count_ += queued;
+  }
+  if (new_shaders || queued) {
+    REXGPU_INFO("[shader prep] {} shaders in ({} so far), {} pipelines queued ({} so far), {} "
+                "waiting, {:.1f} ms on the GPU thread",
+                new_shaders, prepared_shader_count_, queued, prepared_pipeline_count_,
+                waiting_pipelines_.size(), elapsed_ms());
+  }
+}
+
+void VulkanPipelineCache::FinishEarlyPipeline(
+    std::pair<const PipelineDescription, Pipeline>& pipeline) {
+  const auto start = std::chrono::steady_clock::now();
+  PipelineCreationArguments creation_arguments;
+  bool take_over = false;
+  {
+    std::lock_guard<std::mutex> lock(creation_request_lock_);
+    for (auto it = early_creation_queue_.begin(); it != early_creation_queue_.end(); ++it) {
+      if (it->pipeline == &pipeline) {
+        creation_arguments = *it;
+        early_creation_queue_.erase(it);
+        take_over = true;
+        break;
+      }
+    }
+  }
+  if (take_over) {
+    EnsurePipelineCreated(creation_arguments);
+    pipeline.second.early_building.store(false, std::memory_order_release);
+  } else {
+    while (pipeline.second.early_building.load(std::memory_order_acquire)) {
+      std::this_thread::yield();
+    }
+  }
+  const double ms =
+      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+  if (ms >= 1.0) {
+    REXGPU_INFO("[first use] early pipeline not ready at its first draw: {} {:.1f} ms",
+                take_over ? "built on the GPU thread in" : "waited", ms);
   }
 }
 

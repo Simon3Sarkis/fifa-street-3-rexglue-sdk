@@ -172,6 +172,28 @@ class VulkanDevice {
     // VK_EXT_robustness2
 
     bool nullDescriptor = false;
+
+    // VK_EXT_extended_dynamic_state and VK_EXT_extended_dynamic_state2 (promoted to 1.3; true only
+    // on Vulkan 1.3 devices, where the base features are core).
+    bool extendedDynamicState = false;
+
+    // VK_EXT_extended_dynamic_state3 (#456), the parts vulkan_offline_pipelines uses.
+    bool extendedDynamicState3PolygonMode = false;
+    bool extendedDynamicState3DepthClampEnable = false;
+    bool extendedDynamicState3RasterizationSamples = false;
+    bool extendedDynamicState3SampleMask = false;
+    bool extendedDynamicState3AlphaToCoverageEnable = false;
+    bool extendedDynamicState3ColorBlendEnable = false;
+    bool extendedDynamicState3ColorBlendEquation = false;
+    bool extendedDynamicState3ColorWriteMask = false;
+
+    // VK_EXT_graphics_pipeline_library (#321)
+    bool graphicsPipelineLibrary = false;
+    bool graphicsPipelineLibraryFastLinking = false;
+    bool graphicsPipelineLibraryIndependentInterpolationDecoration = false;
+
+    // VK_EXT_shader_object (#483): reported only (not enabled, not used yet).
+    bool shaderObjectSupported = false;
   };
 
   // Properties of the core API and enabled extensions, and enabled features.
@@ -204,6 +226,9 @@ class VulkanDevice {
     bool ext_1_3_KHR_maintenance4 = false;  // #414
     // Has optional features not implied by this being true.
     bool ext_1_3_KHR_dynamic_rendering = false;  // #55
+    bool ext_KHR_pipeline_library = false;             // #291
+    bool ext_EXT_graphics_pipeline_library = false;    // #321
+    bool ext_EXT_extended_dynamic_state3 = false;      // #456
   };
 
   const Extensions& extensions() const { return extensions_; }
@@ -227,6 +252,10 @@ class VulkanDevice {
 #include <rex/ui/vulkan/functions/device_1_3_khr_maintenance4.inc>
     // VK_KHR_dynamic_rendering (#55, promoted to 1.3)
 #include <rex/ui/vulkan/functions/device_1_3_khr_dynamic_rendering.inc>
+    // VK_EXT_extended_dynamic_state(2) (promoted to 1.3; loaded only on 1.3 devices)
+#include <rex/ui/vulkan/functions/device_1_3_ext_extended_dynamic_state.inc>
+    // VK_EXT_extended_dynamic_state3 (#456)
+#include <rex/ui/vulkan/functions/device_ext_extended_dynamic_state3.inc>
 #undef XE_UI_VULKAN_FUNCTION_PROMOTED
 #undef XE_UI_VULKAN_FUNCTION
   };

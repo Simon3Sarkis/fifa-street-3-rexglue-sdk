@@ -146,6 +146,13 @@ class CommandProcessor {
   // awaited.
   virtual void InitializeShaderStorage(const std::filesystem::path& cache_root, uint32_t title_id,
                                        bool blocking);
+  // See IGraphicsSystem::PrepareGuestShader. Any thread.
+  virtual void PrepareGuestShader(xenos::ShaderType type, const uint32_t* ucode,
+                                  uint32_t dword_count) {
+    (void)type;
+    (void)ucode;
+    (void)dword_count;
+  }
 
   // Any thread: rebuild the host GPU state (ShutdownContext + SetupContext, shader storage reloaded)
   // after the frame in progress, so settings read only at set-up (draw_resolution_scale_x / _y) take
