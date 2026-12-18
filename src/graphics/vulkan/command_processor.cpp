@@ -10,6 +10,7 @@
  */
 
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <optional>
 #include <array>
@@ -123,6 +124,19 @@ REXCVAR_DEFINE_STRING(debug_skip_draws_ps, "", "GPU/Debug",
 REXCVAR_DEFINE_BOOL(present_frontbuffer_aspect, false, "GPU",
                     "Present the guest frame at its own width:height instead of the video mode's "
                     "display aspect (set by games that render wide or tall frames themselves)");
+REXCVAR_DEFINE_DOUBLE(present_display_aspect, 0.0, "GPU",
+                      "Set by the game's code, not a setting: the width:height the guest frame is "
+                      "shown at (0 = the video mode's), for games drawn anamorphic on wide screens")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_STRING(ui_squeeze_vs, "", "GPU",
+                      "Set by the game's code, not a setting: comma-separated vertex shader ucode "
+                      "hashes (hex) of the game's 2D layer, drawn narrower by ui_squeeze_x")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_DOUBLE(ui_squeeze_x, 1.0, "GPU",
+                      "Set by the game's code, not a setting: width factor for the draws of "
+                      "ui_squeeze_vs around their viewport's centre (1 = as the game draws them; a "
+                      "wide picture keeps the 2D layer at its own shape)")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_STRING(debug_log_draws_ps, "", "GPU/Debug",
                       "Comma-separated pixel shader ucode hashes (hex, or * for all) whose draws log "
                       "their render-backend state (targets, formats, depth/stencil, blend)");
@@ -3026,6 +3040,11 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontb
     display_height = guest_output_height;
   }
 
+  if (const double aspect = REXCVAR_GET(present_display_aspect); aspect > 0.1 && aspect < 10.0) {
+    display_height = 1000;
+    display_width = uint32_t(std::lround(aspect * 1000.0));
+  }
+
   presenter->RefreshGuestOutput(
       guest_output_width, guest_output_height, display_width, display_height,
       [this, guest_output_width, guest_output_height, display_width, display_height,
@@ -4376,6 +4395,30 @@ Shader* VulkanCommandProcessor::LoadShader(xenos::ShaderType shader_type, uint32
 
 
 namespace {
+// The ui_squeeze_vs hashes, parsed again only when the setting changes.
+bool InSqueezeList(uint64_t hash) {
+  static std::string parsed_from;
+  static std::vector<uint64_t> hashes;
+  const std::string& list = REXCVAR_GET(ui_squeeze_vs);
+  if (list != parsed_from) {
+    parsed_from = list;
+    hashes.clear();
+    size_t start = 0;
+    while (start < list.size()) {
+      size_t end = list.find(',', start);
+      if (end == std::string::npos) {
+        end = list.size();
+      }
+      const std::string item = list.substr(start, end - start);
+      if (item.find_first_not_of(" ") != std::string::npos) {
+        hashes.push_back(std::strtoull(item.c_str(), nullptr, 16));
+      }
+      start = end + 1;
+    }
+  }
+  return std::find(hashes.begin(), hashes.end(), hash) != hashes.end();
+}
+
 // Parses a comma-separated list of hex hashes (cached per distinct setting string).
 bool HashInList(const std::string& list, uint64_t hash) {
   if (list.empty()) {
@@ -5092,8 +5135,18 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
         host_render_targets_used && render_target_cache_->depth_float24_convert_in_pixel_shader(),
         host_render_targets_used, pixel_shader && pixel_shader->writes_depth(), viewport_info);
 
-    // Update dynamic graphics pipeline state.
-    UpdateDynamicState(viewport_info, primitive_polygonal, normalized_depth_control);
+    // Update dynamic graphics pipeline state. The game's 2D layer may be drawn narrower (wide pictures).
+    float squeeze_x = 1.0f;
+    if (const double ui_squeeze = REXCVAR_GET(ui_squeeze_x);
+        ui_squeeze > 0.0 && ui_squeeze < 1.0 && InSqueezeList(vertex_shader->ucode_data_hash())) {
+      squeeze_x = float(ui_squeeze);
+      static bool logged = false;
+      if (!logged) {
+        logged = true;
+        REXGPU_INFO("2D layer drawn at {:.3f} of its width (ui_squeeze_x)", ui_squeeze);
+      }
+    }
+    UpdateDynamicState(viewport_info, primitive_polygonal, normalized_depth_control, squeeze_x);
   }
 
   if (debug_team_profile_bg_draw) {
@@ -8145,7 +8198,8 @@ void VulkanCommandProcessor::DestroySwapFxaaSourceImage() {
 
 void VulkanCommandProcessor::UpdateDynamicState(const draw_util::ViewportInfo& viewport_info,
                                                 bool primitive_polygonal,
-                                                reg::RB_DEPTHCONTROL normalized_depth_control) {
+                                                reg::RB_DEPTHCONTROL normalized_depth_control,
+                                                float squeeze_x) {
 #if XE_GPU_FINE_GRAINED_DRAW_SCOPES
   SCOPE_profile_cpu_f("gpu");
 #endif  // XE_GPU_FINE_GRAINED_DRAW_SCOPES
@@ -8178,7 +8232,6 @@ void VulkanCommandProcessor::UpdateDynamicState(const draw_util::ViewportInfo& v
   }
   viewport.minDepth = viewport_info.z_min;
   viewport.maxDepth = viewport_info.z_max;
-  SetViewport(viewport);
 
   // Scissor.
   draw_util::Scissor scissor;
@@ -8192,6 +8245,18 @@ void VulkanCommandProcessor::UpdateDynamicState(const draw_util::ViewportInfo& v
   scissor_rect.offset.y = int32_t(scissor.offset[1]);
   scissor_rect.extent.width = scissor.extent[0];
   scissor_rect.extent.height = scissor.extent[1];
+  if (squeeze_x < 1.0f && viewport.width > 1.0f) {
+    // Narrower around the viewport's centre, the scissor with it (clip rectangles of the 2D layer).
+    const float center = viewport.x + viewport.width * 0.5f;
+    viewport.width *= squeeze_x;
+    viewport.x = center - viewport.width * 0.5f;
+    const float left = center + (float(scissor_rect.offset.x) - center) * squeeze_x;
+    const float right =
+        center + (float(scissor_rect.offset.x) + float(scissor_rect.extent.width) - center) * squeeze_x;
+    scissor_rect.offset.x = std::max(int32_t(0), int32_t(std::floor(left)));
+    scissor_rect.extent.width = uint32_t(std::max(0.0f, std::ceil(right) - float(scissor_rect.offset.x)));
+  }
+  SetViewport(viewport);
   SetScissor(scissor_rect);
 
   if (render_target_cache_->GetPath() == RenderTargetCache::Path::kHostRenderTargets) {
