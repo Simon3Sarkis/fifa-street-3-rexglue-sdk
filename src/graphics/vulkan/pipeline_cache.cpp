@@ -4001,6 +4001,16 @@ void VulkanPipelineCache::ProcessPreparedShaders() {
     VulkanShader* shader = LoadShader(type, ucode.data(), uint32_t(ucode.size()), hash);
     ++new_shaders;
     waiting_pipelines_changed_ = true;
+    if (offline_) {
+      // Its pipeline libraries now, before a draw needs them.
+      const auto offline_start = std::chrono::steady_clock::now();
+      uint32_t libraries = PrepareOfflineShaderNow(*shader);
+      REXGPU_INFO("[offline] Game-made {} shader {:016X}: {} pipeline libraries in {:.1f} ms",
+                  type == xenos::ShaderType::kVertex ? "vertex" : "pixel", hash, libraries,
+                  std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
+                                                            offline_start)
+                      .count());
+    }
     // Into the shader storage too, so the next start loads it from the file.
     if (shader_storage_file_ && shader->ucode_storage_index() != shader_storage_index_) {
       shader->set_ucode_storage_index(shader_storage_index_);
@@ -4013,6 +4023,11 @@ void VulkanPipelineCache::ProcessPreparedShaders() {
     }
   }
   prepared_shader_count_ += new_shaders;
+  if (offline_) {
+    // No stored pipelines wait in the offline mode.
+    waiting_pipelines_changed_ = false;
+    return;
+  }
   if (!waiting_pipelines_changed_) {
     return;
   }
