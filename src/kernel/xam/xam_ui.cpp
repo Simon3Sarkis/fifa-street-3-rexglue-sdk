@@ -449,7 +449,9 @@ u32 XamShowKeyboardUI_entry(u32 user_index, u32 flags, mapped_wstring default_te
       if (!default_text) {
         std::memset(buffer, 0, buffer_size);
       } else {
-        rex::string::copy_and_swap_truncating(buffer, default_text.value(), buffer_length);
+        // default_text is guest memory, already big-endian: copy it as is (swapping it gave the
+        // game a byte-swapped name, e.g. GRAW campaign "New game" failed).
+        rex::string::copy_truncating(buffer, default_text.value(), buffer_length);
       }
       return X_ERROR_SUCCESS;
     };
@@ -499,7 +501,9 @@ u32 XamShowKeyboardUI_entry(u32 user_index, u32 flags, mapped_wstring default_te
         if (!default_text) {
           std::memset(buffer, 0, buffer_size);
         } else {
-          rex::string::copy_and_swap_truncating(buffer, default_text.value(), buffer_length);
+          // default_text is guest memory, already big-endian: copy it as is (swapping it gave the
+        // game a byte-swapped name, e.g. GRAW campaign "New game" failed).
+        rex::string::copy_truncating(buffer, default_text.value(), buffer_length);
         }
         return X_ERROR_SUCCESS;
       };
