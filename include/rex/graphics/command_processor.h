@@ -100,6 +100,8 @@ class CommandProcessor {
   }
   static inline uint64_t wait_stat_us_[uint32_t(WaitStat::kCount)] = {};
   static inline uint64_t wait_stat_n_[uint32_t(WaitStat::kCount)] = {};
+  // wait_stat_us_ at the last guest swap (log_hitch_ms: one frame's share).
+  static inline uint64_t hitch_wait_snapshot_[uint32_t(WaitStat::kCount)] = {};
   // WAIT_REG_MEM spin-then-sleep state (CP thread only).
   bool wait_reg_mem_waiting_ = false;
   std::chrono::steady_clock::time_point wait_reg_mem_start_;

@@ -1199,12 +1199,23 @@ bool CommandProcessor::ExecutePacketType3_XE_SWAP(memory::RingBuffer* reader, ui
       }
       // Each frame (swap to swap) longer than log_hitch_ms, with its length: a game that runs some
       // scenes at 30 FPS has 33.4 ms frames there, so ">33ms" alone can't tell hitches apart.
+      // Where the GPU thread's time went in that frame: waiting for the guest (wait_reg_mem: a
+      // guest-set condition such as vblank; no commands: the game hadn't submitted), or host
+      // GPU work (fence, submit).
       if (const int32_t hitch_ms = REXCVAR_GET(log_hitch_ms);
           hitch_ms > 0 && dt_us > uint64_t(hitch_ms) * 1000) {
-        REXGPU_INFO("[hitch] {:.1f} ms frame", dt_us / 1000.0);
+        auto delta = [](uint32_t i) {
+          return (wait_stat_us_[i] - hitch_wait_snapshot_[i]) / 1000.0;
+        };
+        REXGPU_INFO("[hitch] {:.1f} ms frame: wait_reg_mem {:.1f}, no commands {:.1f}, gpu fence "
+                    "{:.1f}, swap {:.1f}, submit {:.1f} ms [replay {:.1f}, queue lock {:.1f}, "
+                    "vkQueueSubmit {:.1f}]",
+                    dt_us / 1000.0, delta(0), delta(1), delta(2), delta(3), delta(4), delta(5),
+                    delta(6), delta(7));
       }
     }
     last_tick = now;
+    std::memcpy(hitch_wait_snapshot_, wait_stat_us_, sizeof(hitch_wait_snapshot_));
     if (!window_start) {
       window_start = now;
     }
@@ -1237,6 +1248,7 @@ bool CommandProcessor::ExecutePacketType3_XE_SWAP(memory::RingBuffer* reader, ui
       }
       for (uint32_t i = 0; i < uint32_t(WaitStat::kCount); ++i) {
         wait_stat_us_[i] = 0;
+        hitch_wait_snapshot_[i] = 0;
         wait_stat_n_[i] = 0;
       }
       window_start = now;
