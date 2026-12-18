@@ -14,6 +14,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <span>
@@ -42,6 +43,8 @@
 #include <shobjidl.h>
 #include <wincodec.h>
 #include <wrl/client.h>
+#define VK_NO_PROTOTYPES
+#include <vulkan/vulkan_core.h>
 #endif
 
 REXCVAR_DEFINE_STRING(setup_shortcut_folder, "", "Setup",
@@ -487,6 +490,10 @@ bool WriteIcon(const std::vector<uint8_t>& rgba, int width, int height, const fs
 
 #if !REX_PLATFORM_WIN32
 
+std::string GpuFingerprint() {
+  return {};
+}
+
 Outcome Run(const Options&, Choices*) {
   return Outcome::kUnavailable;
 }
@@ -660,6 +667,69 @@ std::string RunProgram(const fs::path& exe, const std::vector<std::string>& args
   CloseHandle(pi.hThread);
   CloseHandle(pi.hProcess);
   return error;
+}
+
+std::string GpuFingerprint() {
+  HMODULE loader = LoadLibraryW(L"vulkan-1.dll");
+  if (!loader) {
+    return {};
+  }
+  std::string line;
+  auto gipa = reinterpret_cast<PFN_vkGetInstanceProcAddr>(GetProcAddress(loader, "vkGetInstanceProcAddr"));
+  auto create = gipa ? reinterpret_cast<PFN_vkCreateInstance>(gipa(nullptr, "vkCreateInstance")) : nullptr;
+  VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
+  app.apiVersion = VK_API_VERSION_1_1;
+  VkInstanceCreateInfo info{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
+  info.pApplicationInfo = &app;
+  VkInstance instance = VK_NULL_HANDLE;
+  if (create && create(&info, nullptr, &instance) == VK_SUCCESS) {
+    auto enumerate = reinterpret_cast<PFN_vkEnumeratePhysicalDevices>(gipa(instance, "vkEnumeratePhysicalDevices"));
+    auto props = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(gipa(instance, "vkGetPhysicalDeviceProperties"));
+    auto destroy = reinterpret_cast<PFN_vkDestroyInstance>(gipa(instance, "vkDestroyInstance"));
+    uint32_t count = 0;
+    std::vector<VkPhysicalDevice> devices;
+    if (enumerate && props && enumerate(instance, &count, nullptr) == VK_SUCCESS && count) {
+      devices.resize(count);
+      enumerate(instance, &count, devices.data());
+      devices.resize(count);
+    }
+    // As VulkanProvider: the vulkan_device index when set, else discrete before integrated before the
+    // rest, in enumeration order (the feature bits it also weighs are on every GPU this port runs on).
+    int chosen = -1;
+    const std::string forced = rex::cvar::GetFlagByName("vulkan_device");
+    const int index = forced.empty() ? -1 : std::atoi(forced.c_str());
+    if (index >= 0 && size_t(index) < devices.size()) {
+      chosen = index;
+    } else {
+      int best = -1;
+      for (size_t i = 0; i < devices.size(); ++i) {
+        VkPhysicalDeviceProperties p;
+        props(devices[i], &p);
+        const int score = p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU     ? 2
+                          : p.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ? 1
+                                                                                   : 0;
+        if (score > best) {
+          best = score;
+          chosen = int(i);
+        }
+      }
+    }
+    if (chosen >= 0) {
+      VkPhysicalDeviceProperties p;
+      props(devices[size_t(chosen)], &p);
+      std::string uuid;
+      for (uint8_t b : p.pipelineCacheUUID) {
+        uuid += fmt::format("{:02x}", b);
+      }
+      line = fmt::format("vendor {:04x} device {:04x} driver {:08x} cache {} {}", p.vendorID, p.deviceID,
+                         p.driverVersion, uuid, p.deviceName);
+    }
+    if (destroy) {
+      destroy(instance, nullptr);
+    }
+  }
+  FreeLibrary(loader);
+  return line;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1018,7 +1088,7 @@ float SetupWindow::Draw(ID2D1RenderTarget* rt, bool measure) {
   y += Text(rt, measure, options_.game_name, f_title_.Get(), kMargin, y, kWidth - 2 * kMargin, theme_.text);
   y += 2.0f;
   std::string intro = options_.intro;
-  if (page_ == Page::kInstalling) {
+  if (page_ == Page::kInstalling && !options_.run_at_once) {
     intro = "Installing. This takes a few minutes.";
   }
   if (!intro.empty()) {
@@ -1683,6 +1753,10 @@ LRESULT SetupWindow::Handle(UINT msg, WPARAM wp, LPARAM lp) {
       {
         std::lock_guard<std::mutex> lock(mutex_);
         error = error_;
+      }
+      if (error.empty() && options_.play_when_done) {
+        Close(Outcome::kPlay);  // straight on, no Done page
+        return 0;
       }
       SetPage(error.empty() ? Page::kDone : Page::kFailed);
       if (test_) {
