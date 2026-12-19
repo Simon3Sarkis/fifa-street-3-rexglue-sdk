@@ -15,6 +15,10 @@
 #include <rex/system/flags.h>
 #include <rex/system/kernel_state.h>
 
+#include <cstdlib>
+#include <string>
+#include <string_view>
+
 #include <imgui.h>
 
 REXCVAR_DEFINE_BOOL(headless, false, "Kernel",
@@ -22,6 +26,11 @@ REXCVAR_DEFINE_BOOL(headless, false, "Kernel",
 REXCVAR_DEFINE_BOOL(xam_message_box_gamepad, true, "Kernel",
                     "System message boxes (XamShowMessageBoxUI) answer to the controller as on the "
                     "console: left/right move, A picks, B cancels. The mouse works either way.");
+REXCVAR_DEFINE_STRING(xam_message_box_auto_answer, "", "Kernel",
+                      "System message boxes answered without showing them, for boxes that only "
+                      "speak of console services a PC doesn't have: 'text=button;text=button', each "
+                      "text a part of the box's text (spaces and line breaks compared as one space), "
+                      "button the index to answer (0 = first). Empty = every box shows (console).");
 REXCVAR_DEFINE_BOOL(xam_ui_hides_input_from_title, true, "Kernel",
                     "While a system dialog is open the title reads no pad input (buttons, triggers "
                     "and sticks at rest), as on the console, so answering the dialog doesn't also "
@@ -372,8 +381,51 @@ u32 XamShowMessageBoxUI_entry(u32 user_index, mapped_wstring title_ptr, mapped_w
   REXKRNL_DEBUG("XamShowMessageBoxUI: title '{}', text '{}', {} buttons, focus {}", title, text_str,
                 buttons.size(), uint32_t(active_button));
 
+  // xam_message_box_auto_answer: a box whose text holds one of the configured parts is answered
+  // with that rule's button at once, as headless mode does.
+  int32_t auto_answer = -1;
+  if (const std::string& rules = REXCVAR_GET(xam_message_box_auto_answer); !rules.empty()) {
+    auto squash = [](std::string_view in) {
+      std::string out;
+      for (char c : in) {
+        const bool space = c == ' ' || c == '\n' || c == '\r' || c == '\t';
+        if (space) {
+          if (!out.empty() && out.back() != ' ') out.push_back(' ');
+        } else {
+          out.push_back(c);
+        }
+      }
+      return out;
+    };
+    const std::string text_flat = squash(text_str);
+    size_t start = 0;
+    while (start < rules.size() && auto_answer < 0) {
+      size_t end = rules.find(';', start);
+      if (end == std::string::npos) end = rules.size();
+      const std::string_view rule(rules.data() + start, end - start);
+      const size_t eq = rule.rfind('=');
+      if (eq != std::string_view::npos && eq > 0) {
+        const std::string part = squash(rule.substr(0, eq));
+        const int button = std::atoi(std::string(rule.substr(eq + 1)).c_str());
+        if (!part.empty() && button >= 0 && uint32_t(button) < button_count &&
+            text_flat.find(part) != std::string::npos) {
+          auto_answer = button;
+        }
+      }
+      start = end + 1;
+    }
+  }
+
   X_RESULT result;
-  if (REXCVAR_GET(headless)) {
+  if (auto_answer >= 0) {
+    REXKRNL_INFO("XamShowMessageBoxUI: answered '{}' without showing (xam_message_box_auto_answer)",
+                 auto_answer < int32_t(buttons.size()) ? buttons[auto_answer] : std::string());
+    auto run = [result_ptr, auto_answer]() -> X_RESULT {
+      *result_ptr = static_cast<uint32_t>(auto_answer);
+      return X_ERROR_SUCCESS;
+    };
+    result = xeXamDispatchHeadless(run, overlapped.guest_address());
+  } else if (REXCVAR_GET(headless)) {
     // Auto-pick the focused button.
     auto run = [result_ptr, active_button]() -> X_RESULT {
       *result_ptr = static_cast<uint32_t>(active_button);
