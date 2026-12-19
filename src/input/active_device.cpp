@@ -139,4 +139,29 @@ std::string KeyLabel(std::string_view bind) {
   return out;
 }
 
+namespace {
+std::mutex g_capture_mutex;
+std::function<void(std::string)> g_capture;
+std::atomic<bool> g_capturing{false};
+}  // namespace
+
+void CaptureNextKey(std::function<void(std::string)> done) {
+  std::lock_guard lock(g_capture_mutex);
+  g_capture = std::move(done);
+  g_capturing.store(static_cast<bool>(g_capture), std::memory_order_relaxed);
+}
+
+bool IsCapturingKey() { return g_capturing.load(std::memory_order_relaxed); }
+
+void CancelKeyCapture() { CaptureNextKey(nullptr); }
+
+std::function<void(std::string)> TakeKeyCapture() {
+  if (!g_capturing.load(std::memory_order_relaxed)) {
+    return nullptr;
+  }
+  std::lock_guard lock(g_capture_mutex);
+  g_capturing.store(false, std::memory_order_relaxed);
+  return std::exchange(g_capture, nullptr);
+}
+
 }  // namespace rex::input
