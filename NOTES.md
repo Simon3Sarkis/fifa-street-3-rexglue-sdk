@@ -310,3 +310,8 @@ Main color passes only (us/frame, `gpu_buckets.py`: gpu_phases split by pass), i
   start 976 libraries / 154 shaders in 11.6 s; first match load's longest frame 365 ms (17.5 s with all masks,
   9.1 s with "1" before 05aba247); the last library is made at the loading screen; nothing made in play, worst
   frame about 31 ms. GRAW now defaults to "1" (GRAW main 4d2313c, its NOTES 48).
+- Repeat (13:18, piB2 off / piA2 on, one hold on both slots, same build, idle GPU before both): title 1,173 /
+  1,156 (-1.5%, as in the first pair), menu 771 / 778 (the first pair's -4.6% was noise), movie 819 / 814,
+  cutscene 812 / 808. So: a small, repeatable gain on the title only. Next (queued after a build): this switch
+  together with `vulkan_offline_param_gen_variants` (brought back in 5d437948, off), so that draws without pixel
+  parameters also lose the FragCoord / FrontFacing / point coordinate inputs.
