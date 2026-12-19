@@ -841,11 +841,35 @@ struct TextFont {
   ImFont* plain = nullptr;
   float size = 16.0f;
 
+  // The degree sign is drawn as a ring sized from the digits (game fonts often have none, or a
+  // small one with a wide advance): its top at the digits' top, its diameter a third of their
+  // height, close to the digit before it and the "C" after it.
+  struct Degree {
+    float top, diameter, stroke, advance;
+  };
+  Degree DegreeMetrics() const {
+    float top = size * 0.2f, height = size * 0.7f;
+    if (set) {
+      if (auto it = set->glyphs.find('0'); it != set->glyphs.end() && it->second.height > 0) {
+        const float k = size / set->pixel_size;
+        top = it->second.offset_y * k;
+        height = it->second.height * k;
+      }
+    }
+    const float diameter = std::max(3.0f, height * 0.34f);
+    const float stroke = std::max(1.0f, diameter * 0.22f);
+    return {top, diameter, stroke, diameter + std::max(1.0f, size * 0.06f)};
+  }
+
   float Width(std::string_view text) const {
     float w = 0.0f;
     for (size_t i = 0; i < text.size();) {
       const size_t start = i;
       const uint32_t cp = NextCodepoint(text, i);
+      if (cp == 0xB0) {
+        w += DegreeMetrics().advance;
+        continue;
+      }
       if (set) {
         if (auto it = set->glyphs.find(cp); it != set->glyphs.end()) {
           w += it->second.advance * size / set->pixel_size;
@@ -863,6 +887,14 @@ struct TextFont {
     for (size_t i = 0; i < text.size();) {
       const size_t start = i;
       const uint32_t cp = NextCodepoint(text, i);
+      if (cp == 0xB0) {
+        const Degree d = DegreeMetrics();
+        const float r = d.diameter * 0.5f;
+        list->AddCircle(ImVec2(x + r, y + d.top + r), r - d.stroke * 0.5f, color, 0,
+                        d.stroke);
+        x += d.advance;
+        continue;
+      }
       if (set) {
         if (auto it = set->glyphs.find(cp); it != set->glyphs.end()) {
           const Font::Glyph& g = it->second;
