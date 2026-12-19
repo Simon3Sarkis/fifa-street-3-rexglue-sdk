@@ -260,3 +260,29 @@ Main color passes only (us/frame, `gpu_buckets.py`: gpu_phases split by pass), i
   get its recipe's patterns. Not yet measured in a game run: for the ports' cold pairs.
 - The offline path still writes no pipeline descriptions of its own to the storage, so a game without a recipe
   only learns these from stock runs.
+
+### Trimmed vertex interpolators: no gain; dump_shaders fixed (2026-12-19, RTX 4090 at 3x, KC test copy)
+
+- `vulkan_offline_trim_interpolators` (8281fdac, default off): a draw's offline vertex shader keeps only the
+  interpolators 0...k-1, k = the pixel shader's last input + 1 (0 without a pixel shader); a vertex library per
+  such count is made when first drawn. Measured in one hold on both slots, same build, `overlay_cost`, input clock
+  from the first poll: trB1 (off) / trA1 (on), main color passes us/frame: title 1,171 / 1,194, menu 751 / 754,
+  movie 819 / 819, cutscene 813 / 813; depth-only and no-pixel-shader passes equal. No gain.
+- Why: trA1 made only 3 new vertex libraries while playing, all for draws without a pixel shader (mask 0). In KC
+  every pixel shader reads up to the vertex shader's last interpolator, so the offline vertex shader passes on no
+  more than stock does (at most the holes of the stock VS∩PS mask). The extra-interpolators candidate is out
+  for KC. The switch stays (off) for games where it may differ.
+- Ruled out so far for the main-pass cost (+8-9%): extra interpolators (this), the param gen / input count
+  branches (2dfc248c), LTO, EDS3, rectangle lists, depth_stencil_mode. Measured: the draw-time vertex fetch is
+  3-5 points of it. Left: the pixel shader reads every input it uses, even those the vertex shader doesn't write
+  (stock: VS∩PS only), and always declares FragCoord / FrontFacing / point coordinates (the variants test removed
+  those only for draws that need neither, no gain); the libraries' pipeline layouts (independent sets, one per
+  texture count). Next: compare the SPIR-V of the same pixel shader in both paths (dumps work again, below).
+- `--dump_shaders` ended the game at start (0xC0000409). Cause: Shader::DumpUcode / Translation::Dump used the
+  throwing std::filesystem::absolute / create_directories, and the path given was "F:\Xbox" (Start-Process cut
+  the unquoted path at its space), where a file of that name exists, so the first shader analyzed threw.
+  d92906f5: the error-code forms; a folder that can't be made just means no dump files. The test scripts now
+  quote arguments with spaces.
+- Top Spin 3's A8D1E41B (still built while playing in offc2): built 30 ms after boot, at the game's first draw,
+  with its vertex shader 00A0FE42 (1.8 + 4.2 ms). They are shaders the game makes at start, so a cold run can't
+  have them ahead; the stock recipe path waits for the same pipeline (4.5 ms, stockc2). At parity: nothing to fix.
