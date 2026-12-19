@@ -71,6 +71,11 @@ class IGraphicsSystem {
     (void)block_size_log2;
   }
 
+  // Rebuilds the guest GPU's host state (caches, render targets, pipelines) after the frame in
+  // progress, so settings read only when it is set up (draw_resolution_scale_x / _y) apply without
+  // a restart. Any thread. False when the backend can't (then they apply at the next start).
+  virtual bool RequestContextReset() { return false; }
+
   // Persistent shader/pipeline storage under the cache root. Default: none.
   virtual void InitializeShaderStorage(const std::filesystem::path& cache_root, uint32_t title_id,
                                        bool blocking) {
