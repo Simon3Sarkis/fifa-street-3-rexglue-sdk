@@ -3215,12 +3215,52 @@ void SpirvShaderTranslator::StartFragmentShaderInMain() {
                                     id_vector_temp_),
         spv::NoPrecision);
   }
+  for (uint32_t i = 0; i < register_count(); ++i) {
+    if (i == param_gen_interpolator) {
+      continue;
+    }
+    id_vector_temp_.clear();
+    id_vector_temp_.push_back(builder_->makeIntConstant(int(i)));
+    spv::Id register_value = const_float4_0_;
+    if (i < xenos::kMaxInterpolators && (interpolator_mask & (UINT32_C(1) << i))) {
+      register_value = builder_->createLoad(input_output_interpolators_[i], spv::NoPrecision);
+    }
+    builder_->createStore(register_value,
+                          builder_->createAccessChain(spv::StorageClassFunction,
+                                                      var_main_registers_, id_vector_temp_));
+  }
+  // vulkan_offline_pipelines: inputs past the vertex shader's are zero (only if it writes fewer).
+  if (offline_vs_interpolator_count != spv::NoResult) {
+    uint32_t input_count = 32 - rex::lzcnt(interpolator_mask);
+    SpirvBuilder::IfBuilder fewer_if(
+        builder_->createBinOp(spv::OpULessThan, type_bool_, offline_vs_interpolator_count,
+                              builder_->makeUintConstant(input_count)),
+        spv::SelectionControlDontFlattenMask, *builder_);
+    for (uint32_t i = 0; i < input_count; ++i) {
+      if (i == param_gen_interpolator || !(interpolator_mask & (UINT32_C(1) << i))) {
+        continue;
+      }
+      id_vector_temp_.clear();
+      id_vector_temp_.push_back(builder_->makeIntConstant(int(i)));
+      spv::Id register_pointer = builder_->createAccessChain(
+          spv::StorageClassFunction, var_main_registers_, id_vector_temp_);
+      builder_->createStore(
+          builder_->createTriOp(
+              spv::OpSelect, type_float4_,
+              builder_->createBinOp(spv::OpULessThan, type_bool_, builder_->makeUintConstant(i),
+                                    offline_vs_interpolator_count),
+              builder_->createLoad(register_pointer, spv::NoPrecision), const_float4_0_),
+          register_pointer);
+    }
+    fewer_if.makeEndIf();
+  }
   // vulkan_offline_pipelines: the pixel parameters, if this draw has them, replace one input.
-  spv::Id offline_param_gen = spv::NoResult;
-  spv::Id offline_param_gen_enabled = spv::NoResult;
-  spv::Id offline_param_gen_interpolator = spv::NoResult;
+  // Uniform branches (the same for the whole draw), after the inputs are copied: most draws have
+  // no pixel parameters, and the vertex shader writes every input the pixel shader reads.
   if (GetSpirvShaderModification().pixel.offline && input_fragment_coordinates_ != spv::NoResult &&
       input_front_facing_ != spv::NoResult && input_point_coordinates_ != spv::NoResult) {
+    spv::Id offline_param_gen_enabled = spv::NoResult;
+    spv::Id offline_param_gen_interpolator = spv::NoResult;
     id_vector_temp_.clear();
     id_vector_temp_.push_back(builder_->makeIntConstant(kSystemConstantPsParamGen));
     spv::Id param_gen_word = builder_->createLoad(
@@ -3235,6 +3275,8 @@ void SpirvShaderTranslator::StartFragmentShaderInMain() {
           const_uint_0_);
     };
     offline_param_gen_enabled = param_gen_bit(kPsParamGenEnable);
+    SpirvBuilder::IfBuilder param_gen_if(offline_param_gen_enabled,
+                                         spv::SelectionControlDontFlattenMask, *builder_);
     spv::Id is_point = param_gen_bit(kPsParamGenPoint);
     offline_param_gen_interpolator =
         builder_->createBinOp(spv::OpBitwiseAnd, type_uint_, param_gen_word,
@@ -3304,39 +3346,34 @@ void SpirvShaderTranslator::StartFragmentShaderInMain() {
         builder_->createCompositeExtract(point_coordinates, type_float_, 1), const_float_0_);
     id_vector_temp_.clear();
     id_vector_temp_.insert(id_vector_temp_.cend(), components, components + 4);
-    offline_param_gen = builder_->createCompositeConstruct(type_float4_, id_vector_temp_);
+    spv::Id offline_param_gen = builder_->createCompositeConstruct(type_float4_, id_vector_temp_);
+    // Into the register of the draw's parameter interpolator.
+    uint32_t param_gen_register_count = std::min(register_count(), xenos::kMaxInterpolators);
+    std::vector<int> case_values;
+    std::vector<int> case_segments;
+    for (uint32_t i = 0; i < param_gen_register_count; ++i) {
+      case_values.push_back(int(i));
+      case_segments.push_back(int(i));
+    }
+    std::vector<spv::Block*> segment_blocks;
+    builder_->makeSwitch(
+        builder_->createUnaryOp(spv::OpBitcast, type_int_, offline_param_gen_interpolator),
+        spv::SelectionControlDontFlattenMask, int(param_gen_register_count) + 1, case_values,
+        case_segments, int(param_gen_register_count), segment_blocks);
+    for (uint32_t i = 0; i < param_gen_register_count; ++i) {
+      builder_->nextSwitchSegment(segment_blocks, int(i));
+      id_vector_temp_.clear();
+      id_vector_temp_.push_back(builder_->makeIntConstant(int(i)));
+      builder_->createStore(offline_param_gen,
+                            builder_->createAccessChain(spv::StorageClassFunction,
+                                                        var_main_registers_, id_vector_temp_));
+      builder_->addSwitchBreak();
+    }
+    builder_->nextSwitchSegment(segment_blocks, int(param_gen_register_count));
+    builder_->addSwitchBreak();
+    builder_->endSwitch(segment_blocks);
+    param_gen_if.makeEndIf();
   }
-  for (uint32_t i = 0; i < register_count(); ++i) {
-    if (i == param_gen_interpolator) {
-      continue;
-    }
-    id_vector_temp_.clear();
-    id_vector_temp_.push_back(builder_->makeIntConstant(int(i)));
-    spv::Id register_value = const_float4_0_;
-    if (i < xenos::kMaxInterpolators && (interpolator_mask & (UINT32_C(1) << i))) {
-      register_value = builder_->createLoad(input_output_interpolators_[i], spv::NoPrecision);
-      if (offline_vs_interpolator_count != spv::NoResult) {
-        register_value = builder_->createTriOp(
-            spv::OpSelect, type_float4_,
-            builder_->createBinOp(spv::OpULessThan, type_bool_, builder_->makeUintConstant(i),
-                                  offline_vs_interpolator_count),
-            register_value, const_float4_0_);
-      }
-    }
-    if (offline_param_gen != spv::NoResult && i < xenos::kMaxInterpolators) {
-      register_value = builder_->createTriOp(
-          spv::OpSelect, type_float4_,
-          builder_->createBinOp(spv::OpLogicalAnd, type_bool_, offline_param_gen_enabled,
-                                builder_->createBinOp(spv::OpIEqual, type_bool_,
-                                                      offline_param_gen_interpolator,
-                                                      builder_->makeUintConstant(i))),
-          offline_param_gen, register_value);
-    }
-    builder_->createStore(register_value,
-                          builder_->createAccessChain(spv::StorageClassFunction,
-                                                      var_main_registers_, id_vector_temp_));
-  }
-
   // Pixel parameters.
   if (param_gen_interpolator != UINT32_MAX) {
     Modification modification = GetSpirvShaderModification();

@@ -165,6 +165,9 @@ class VulkanPipelineCache {
     std::atomic<uint64_t> optimized_link_us{0};
     std::atomic<uint64_t> runtime_translations{0};
     std::atomic<uint64_t> background_waits{0};
+    // vulkan_offline_lto_background: optimised links made on a background thread.
+    std::atomic<uint64_t> background_optimized_links{0};
+    std::atomic<uint64_t> background_optimized_link_us{0};
   };
   const OfflineStats& offline_stats() const { return offline_stats_; }
   // Offline mode: make the libraries of a shader the game hands over while running (see
@@ -530,7 +533,31 @@ class VulkanPipelineCache {
   std::condition_variable offline_background_cond_;
   std::deque<VulkanShader*> offline_background_queue_;
   bool offline_background_shutdown_ = false;
+  // vulkan_offline_lto_background: optimised links waiting for a background thread, and the ones
+  // made, for the GPU thread to swap in (the fast link they replace is destroyed after its last
+  // submission).
+  struct OfflineOptimizedLink {
+    Pipeline* pipeline;
+    VkPipeline libraries[size_t(OfflineLibraryType::kCount)];
+    VkPipelineLayout layout;
+    uint64_t vertex_shader_hash;
+    uint64_t pixel_shader_hash;
+    uint32_t render_pass_key;
+    VkPipeline linked;
+  };
+  std::deque<OfflineOptimizedLink> offline_optimized_link_queue_;
+  std::vector<OfflineOptimizedLink> offline_optimized_links_done_;
+  std::atomic<bool> offline_optimized_links_done_pending_{false};
+  bool offline_lto_background_ = false;
+  // With offline_background_mutex_ held.
+  void StartOfflineBackgroundThreadsLocked();
+  void MakeOfflineOptimizedLink(OfflineOptimizedLink& link);
+  // GPU thread.
+  void SwapInOfflineOptimizedLinks();
   uint64_t offline_vertex_fetch_template_count_ = 0;
+  // Vertex shaders with vertex fetches that keep a translation per vertex layout (more than
+  // kMaxRuntimeVertexFetchSlots fetches, or a relative destination register).
+  uint64_t offline_vertex_fetch_fallback_count_ = 0;
   bool offline_dynamic_polygon_mode_ = false;
   bool offline_dynamic_depth_clamp_ = false;
   bool offline_dynamic_samples_ = false;

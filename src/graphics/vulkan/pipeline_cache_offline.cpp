@@ -22,7 +22,9 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
+#include <string>
 #include <memory>
 #include <mutex>
 #include <unordered_set>
@@ -73,11 +75,35 @@ REXCVAR_DEFINE_BOOL(vulkan_offline_centroid_variants, true, "GPU/Vulkan",
                     "with all inputs sampled at the centroid (multisampled draws)")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
+REXCVAR_DEFINE_STRING(vulkan_offline_centroid_patterns, "", "GPU/Vulkan",
+                      "vulkan_offline_pipelines: per-interpolator centroid patterns a game sets "
+                      "(SQ_INTERPOLATOR_CNTL sampling_pattern, \"centers and centroids\"), as a "
+                      "comma list of hex masks of the interpolators sampled at the CENTER (e.g. "
+                      "\"F,3F,7F\": interpolators 0-3, 0-5, 0-6 at the center, the rest at the "
+                      "centroid). At start every pixel shader also gets a library for each. Empty = "
+                      "only none / all at the centroid")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+
 REXCVAR_DEFINE_BOOL(vulkan_offline_vertex_fetch, true, "GPU/Vulkan",
                     "vulkan_offline_pipelines: translate vertex shaders with their vertex fetch "
                     "fields cleared and read the real fields per draw (format, stride, offset, "
                     "destination...), so one translation serves every vertex layout a game "
                     "rewrites its vertex shaders for; off = a translation per rewritten shader")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+
+REXCVAR_DEFINE_INT32(vulkan_offline_dynamic_state3, -1, "GPU/Vulkan",
+                     "vulkan_offline_pipelines: extended dynamic state 3 groups used where the "
+                     "device has them (bits: 1 polygon mode, 2 depth clamp, 4 samples, 8 sample "
+                     "mask, 16 blending); a group left out is part of the pipeline libraries' "
+                     "keys (more libraries, prepared at start). -1 = all")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+
+REXCVAR_DEFINE_BOOL(vulkan_offline_lto_background, false, "GPU/Vulkan",
+                    "vulkan_offline_pipelines: a pipeline that needs link-time optimisation "
+                    "(vulkan_offline_lto) is fast-linked at the draw and optimised on a background "
+                    "thread, then swapped in (no 100-250 ms compile at the draw; until the swap a "
+                    "driver that needs the optimisation may draw it wrong, e.g. AMD's missing "
+                    "discard). Off = the optimised link at the draw")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
 REXCVAR_DEFINE_BOOL(vulkan_offline_background, true, "GPU/Vulkan",
@@ -565,6 +591,13 @@ bool VulkanPipelineCache::LinkOfflinePipeline(
     lto = pixel_shader.kills_pixels() || pixel_shader.writes_color_target(0);
   }
 
+  // vulkan_offline_lto_background: the fast link now, the optimised one on a background thread.
+  bool lto_later = false;
+  if (lto && offline_lto_background_) {
+    lto = false;
+    lto_later = true;
+  }
+
   VkPipelineLibraryCreateInfoKHR library_info = {VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR};
   library_info.libraryCount = uint32_t(size_t(OfflineLibraryType::kCount));
   library_info.pLibraries = libraries;
@@ -603,7 +636,71 @@ bool VulkanPipelineCache::LinkOfflinePipeline(
   pipeline.second.pipeline_layout.store(creation_arguments.pipeline_layout,
                                         std::memory_order_release);
   pipeline.second.is_placeholder.store(false, std::memory_order_release);
+  if (lto_later) {
+    OfflineOptimizedLink link;
+    link.pipeline = &pipeline.second;
+    std::memcpy(link.libraries, libraries, sizeof(libraries));
+    link.layout = ci.layout;
+    link.vertex_shader_hash = full_description.vertex_shader_hash;
+    link.pixel_shader_hash = full_description.pixel_shader_hash;
+    link.render_pass_key = full_description.render_pass_key.key;
+    link.linked = VK_NULL_HANDLE;
+    {
+      std::lock_guard<std::mutex> lock(offline_background_mutex_);
+      offline_optimized_link_queue_.push_back(link);
+      StartOfflineBackgroundThreadsLocked();
+    }
+    offline_background_cond_.notify_all();
+  }
   return true;
+}
+
+void VulkanPipelineCache::MakeOfflineOptimizedLink(OfflineOptimizedLink& link) {
+  VkPipelineLibraryCreateInfoKHR library_info = {VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR};
+  library_info.libraryCount = uint32_t(size_t(OfflineLibraryType::kCount));
+  library_info.pLibraries = link.libraries;
+  VkGraphicsPipelineCreateInfo ci = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+  ci.pNext = &library_info;
+  ci.flags = VK_PIPELINE_CREATE_LINK_TIME_OPTIMIZATION_BIT_EXT;
+  ci.layout = link.layout;
+  ci.basePipelineIndex = -1;
+  const ui::vulkan::VulkanDevice* const vulkan_device = command_processor_.GetVulkanDevice();
+  const auto start = std::chrono::steady_clock::now();
+  VkResult result = vulkan_device->functions().vkCreateGraphicsPipelines(
+      vulkan_device->device(), driver_pipeline_cache_, 1, &ci, nullptr, &link.linked);
+  uint64_t us = ElapsedUs(start);
+  if (result != VK_SUCCESS) {
+    // The fast link stays.
+    link.linked = VK_NULL_HANDLE;
+    REXGPU_ERROR("[offline] Background optimized link failed: {} (vs {:016X}, ps {:016X})",
+                 int32_t(result), link.vertex_shader_hash, link.pixel_shader_hash);
+    return;
+  }
+  offline_stats_.background_optimized_links.fetch_add(1, std::memory_order_relaxed);
+  offline_stats_.background_optimized_link_us.fetch_add(us, std::memory_order_relaxed);
+  REXGPU_INFO("[offline] optimized link {:.3f} ms (background; vs {:016X}, ps {:016X}, rpk {:08X})",
+              us / 1000.0, link.vertex_shader_hash, link.pixel_shader_hash, link.render_pass_key);
+}
+
+void VulkanPipelineCache::SwapInOfflineOptimizedLinks() {
+  if (!offline_optimized_links_done_pending_.load(std::memory_order_acquire)) {
+    return;
+  }
+  std::vector<OfflineOptimizedLink> done;
+  {
+    std::lock_guard<std::mutex> lock(offline_background_mutex_);
+    done.swap(offline_optimized_links_done_);
+    offline_optimized_links_done_pending_.store(false, std::memory_order_relaxed);
+  }
+  const uint64_t submission = command_processor_.GetCurrentSubmission();
+  std::lock_guard<std::mutex> lock(deferred_destroy_lock_);
+  for (const OfflineOptimizedLink& link : done) {
+    VkPipeline fast = link.pipeline->pipeline.exchange(link.linked, std::memory_order_acq_rel);
+    if (fast != VK_NULL_HANDLE) {
+      // Possibly bound in the submission being recorded.
+      deferred_destroy_pipelines_.emplace_back(submission, fast);
+    }
+  }
 }
 
 bool VulkanPipelineCache::ConfigureOfflinePipeline(
@@ -612,6 +709,7 @@ bool VulkanPipelineCache::ConfigureOfflinePipeline(
     reg::RB_DEPTHCONTROL normalized_depth_control, uint32_t normalized_color_mask,
     VulkanRenderTargetCache::RenderPassKey render_pass_key, VkPipeline& pipeline_out,
     const PipelineLayoutProvider*& pipeline_layout_out, void** pipeline_handle_out) {
+  SwapInOfflineOptimizedLinks();
   PipelineDescription full_description;
   if (!GetCurrentStateDescription(vertex_shader, pixel_shader, primitive_processing_result,
                                   normalized_depth_control, normalized_color_mask, render_pass_key,
@@ -678,6 +776,9 @@ VulkanShader* VulkanPipelineCache::GetOfflineVertexFetchTemplate(VulkanShader& v
   const std::vector<uint32_t>& ucode = vertex_shader.ucode_data();
   bool eligible = !offsets.empty() &&
                   offsets.size() <= SpirvShaderTranslator::kMaxRuntimeVertexFetchSlots;
+  const char* fallback_reason = offsets.size() > SpirvShaderTranslator::kMaxRuntimeVertexFetchSlots
+                                    ? "too many vertex fetches"
+                                    : nullptr;
   std::vector<uint32_t> normalized;
   if (eligible) {
     normalized = ucode;
@@ -686,6 +787,8 @@ VulkanShader* VulkanPipelineCache::GetOfflineVertexFetchTemplate(VulkanShader& v
       if (size_t(offset) * 3 + 3 > normalized.size() || (words[0] & (UINT32_C(1) << 18))) {
         // Out of the microcode, or a relative destination register.
         eligible = false;
+        fallback_reason = (words[0] & (UINT32_C(1) << 18)) ? "a relative destination register"
+                                                           : "a fetch outside the microcode";
         break;
       }
       // Kept: the opcode, the index source register (relative or not) and swizzle, the
@@ -717,6 +820,13 @@ VulkanShader* VulkanPipelineCache::GetOfflineVertexFetchTemplate(VulkanShader& v
     if (analyze_template && !template_shader->is_ucode_analyzed()) {
       template_shader->AnalyzeUcode(ucode_disasm_buffer_);
     }
+  }
+  if (fallback_reason) {
+    // It still works, as stock: a translation (and its libraries) per vertex layout the game makes.
+    ++offline_vertex_fetch_fallback_count_;
+    REXGPU_INFO("[offline] Vertex shader {:016X} ({} vertex fetches) keeps a translation per vertex "
+                "layout: {}",
+                vertex_shader.ucode_data_hash(), offsets.size(), fallback_reason);
   }
   vertex_shader.SetOfflineVertexFetchTemplate(template_shader);
   return template_shader;
@@ -767,9 +877,32 @@ void VulkanPipelineCache::GetOfflinePredictedModifications(
     const bool early_hint_variant =
         render_target_cache_.GetPath() == RenderTargetCache::Path::kHostRenderTargets &&
         shader.implicit_early_z_write_allowed();
+    // Centroid masks: none, all, and each per-interpolator pattern (vulkan_offline_centroid_patterns)
+    // that gives a mask of its own for this shader's inputs.
+    std::vector<uint32_t> centroid_masks;
+    const uint32_t input_mask = modification.pixel.interpolator_mask;
     for (uint32_t centroid = 0; centroid < centroid_variants; ++centroid) {
-      modification.pixel.interpolators_centroid =
-          centroid ? modification.pixel.interpolator_mask : 0;
+      centroid_masks.push_back(centroid ? input_mask : 0);
+    }
+    if (centroid_variants > 1) {
+      const std::string patterns = REXCVAR_GET(vulkan_offline_centroid_patterns);
+      size_t start = 0;
+      while (start < patterns.size()) {
+        size_t end = patterns.find(',', start);
+        if (end == std::string::npos) end = patterns.size();
+        const std::string item = patterns.substr(start, end - start);
+        start = end + 1;
+        char* parse_end = nullptr;
+        const unsigned long center = std::strtoul(item.c_str(), &parse_end, 16);
+        if (parse_end == item.c_str()) continue;
+        const uint32_t mask = input_mask & ~uint32_t(center);
+        if (std::find(centroid_masks.begin(), centroid_masks.end(), mask) == centroid_masks.end()) {
+          centroid_masks.push_back(mask);
+        }
+      }
+    }
+    for (uint32_t centroid_mask : centroid_masks) {
+      modification.pixel.interpolators_centroid = centroid_mask;
       modification.pixel.depth_stencil_mode =
           SpirvShaderTranslator::Modification::DepthStencilMode::kNoModifiers;
       modifications_out.push_back(modification.value);
@@ -926,20 +1059,25 @@ void VulkanPipelineCache::PrepareOfflineShaderInBackground(VulkanShader& shader)
   {
     std::lock_guard<std::mutex> lock(offline_background_mutex_);
     offline_background_queue_.push_back(&prepared);
-    if (offline_background_threads_.empty()) {
-      offline_background_shutdown_ = false;
-      // A few threads: a game makes its shaders in bursts, and some drivers take 100+ ms each.
-      uint32_t thread_count = std::clamp(rex::thread::logical_processor_count() / 4, 1u, 4u);
-      for (uint32_t i = 0; i < thread_count; ++i) {
-        std::unique_ptr<rex::thread::Thread> thread =
-            rex::thread::Thread::Create({}, [this]() { OfflineBackgroundThread(); });
-        assert_not_null(thread);
-        thread->set_name("Vulkan Offline Game Shaders");
-        offline_background_threads_.push_back(std::move(thread));
-      }
-    }
+    StartOfflineBackgroundThreadsLocked();
   }
   offline_background_cond_.notify_all();
+}
+
+void VulkanPipelineCache::StartOfflineBackgroundThreadsLocked() {
+  if (!offline_background_threads_.empty()) {
+    return;
+  }
+  offline_background_shutdown_ = false;
+  // A few threads: a game makes its shaders in bursts, and some drivers take 100+ ms each.
+  uint32_t thread_count = std::clamp(rex::thread::logical_processor_count() / 4, 1u, 4u);
+  for (uint32_t i = 0; i < thread_count; ++i) {
+    std::unique_ptr<rex::thread::Thread> thread =
+        rex::thread::Thread::Create({}, [this]() { OfflineBackgroundThread(); });
+    assert_not_null(thread);
+    thread->set_name("Vulkan Offline Game Shaders");
+    offline_background_threads_.push_back(std::move(thread));
+  }
 }
 
 void VulkanPipelineCache::OfflineBackgroundThread() {
@@ -953,17 +1091,37 @@ void VulkanPipelineCache::OfflineBackgroundThread() {
       render_target_cache_.draw_resolution_scale_y());
   string::StringBuffer disasm_buffer;
   while (true) {
-    VulkanShader* shader;
+    VulkanShader* shader = nullptr;
+    OfflineOptimizedLink link;
+    bool have_link = false;
     {
       std::unique_lock<std::mutex> lock(offline_background_mutex_);
       offline_background_cond_.wait(lock, [this]() {
-        return offline_background_shutdown_ || !offline_background_queue_.empty();
+        return offline_background_shutdown_ || !offline_background_queue_.empty() ||
+               !offline_optimized_link_queue_.empty();
       });
-      if (offline_background_queue_.empty()) {
+      if (offline_background_shutdown_) {
         return;
       }
-      shader = offline_background_queue_.front();
-      offline_background_queue_.pop_front();
+      // Shaders first: a draw may be waiting for one; an optimised link only replaces a pipeline
+      // that already works.
+      if (!offline_background_queue_.empty()) {
+        shader = offline_background_queue_.front();
+        offline_background_queue_.pop_front();
+      } else {
+        link = offline_optimized_link_queue_.front();
+        offline_optimized_link_queue_.pop_front();
+        have_link = true;
+      }
+    }
+    if (have_link) {
+      MakeOfflineOptimizedLink(link);
+      if (link.linked != VK_NULL_HANDLE) {
+        std::lock_guard<std::mutex> lock(offline_background_mutex_);
+        offline_optimized_links_done_.push_back(link);
+        offline_optimized_links_done_pending_.store(true, std::memory_order_release);
+      }
+      continue;
     }
     const auto start = std::chrono::steady_clock::now();
     uint32_t libraries = PrepareOfflineShader(*shader, translator, disasm_buffer, false);
@@ -981,6 +1139,34 @@ void VulkanPipelineCache::OfflineBackgroundThread() {
 
 void VulkanPipelineCache::WaitForOfflineShaderPreparedSlow(VulkanShader& shader) {
   const auto start = std::chrono::steady_clock::now();
+  // Still queued (the background threads haven't reached it): take it and make its libraries
+  // here, instead of waiting for every shader queued before it. A game that makes hundreds of
+  // shaders at once on a cold driver cache (GRAW 2's front end compiles ~770 at boot, ~3 s each)
+  // otherwise holds its first draws for many minutes.
+  bool taken = false;
+  {
+    std::lock_guard<std::mutex> lock(offline_background_mutex_);
+    auto it = std::find(offline_background_queue_.begin(), offline_background_queue_.end(),
+                        &shader);
+    if (it != offline_background_queue_.end()) {
+      offline_background_queue_.erase(it);
+      taken = true;
+    }
+  }
+  if (taken) {
+    const uint32_t libraries =
+        PrepareOfflineShader(shader, *shader_translator_, ucode_disasm_buffer_, false);
+    {
+      std::lock_guard<std::mutex> lock(offline_background_mutex_);
+      shader.offline_preparing().store(false, std::memory_order_release);
+    }
+    offline_background_cond_.notify_all();
+    ++offline_stats_.background_waits;
+    REXGPU_INFO("[offline] A draw needed shader {:016X} before the background reached it: {} "
+                "pipeline libraries in {:.1f} ms on the GPU thread",
+                shader.ucode_data_hash(), libraries, ElapsedUs(start) / 1000.0);
+    return;
+  }
   {
     std::unique_lock<std::mutex> lock(offline_background_mutex_);
     offline_background_cond_.wait(
@@ -999,12 +1185,20 @@ void VulkanPipelineCache::ShutdownOfflineBackground() {
     std::lock_guard<std::mutex> lock(offline_background_mutex_);
     offline_background_shutdown_ = true;
     offline_background_queue_.clear();
+    offline_optimized_link_queue_.clear();
   }
   offline_background_cond_.notify_all();
   for (const auto& thread : offline_background_threads_) {
     rex::thread::Wait(thread.get(), false);
   }
   offline_background_threads_.clear();
+  // Optimised links made but never swapped in.
+  const ui::vulkan::VulkanDevice* const vulkan_device = command_processor_.GetVulkanDevice();
+  for (const OfflineOptimizedLink& link : offline_optimized_links_done_) {
+    vulkan_device->functions().vkDestroyPipeline(vulkan_device->device(), link.linked, nullptr);
+  }
+  offline_optimized_links_done_.clear();
+  offline_optimized_links_done_pending_.store(false, std::memory_order_relaxed);
 }
 
 void VulkanPipelineCache::PrepareOfflineLibraries() {
@@ -1028,8 +1222,9 @@ void VulkanPipelineCache::PrepareOfflineLibraries() {
       }
     }
     REXGPU_INFO("[offline] Vertex fetch from the system constants: {} stored shaders, {} to prepare, "
-                "{} vertex shader templates",
-                stored_shaders.size(), shaders.size(), offline_vertex_fetch_template_count_);
+                "{} vertex shader templates, {} vertex shaders with a translation per layout",
+                stored_shaders.size(), shaders.size(), offline_vertex_fetch_template_count_,
+                offline_vertex_fetch_fallback_count_);
   }
   // Vertex input libraries: one per topology class.
   {

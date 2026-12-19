@@ -13,7 +13,9 @@ pipeline while playing.
 | `vulkan_offline_background` | true | Libraries of shaders the game makes while running are made on background threads. Off = on the GPU thread. |
 | `vulkan_offline_centroid_variants` | true | Pixel shaders also prepared with centroid sampling (MSAA "centroids only"). |
 | `vulkan_offline_geometry_variants` | true | Vertex shaders also prepared with the SDK's rectangle/point/quad geometry shaders. |
+| `vulkan_offline_centroid_patterns` | "" | Extra pixel shader libraries for per-interpolator centroid masks (GRAW 2: `F,3F,7F,3,7`). From GRAW 2's 18d83cbc. |
 | `vulkan_offline_lto` | -1 | Link-time optimised linking: -1 = only where AMD's proprietary driver needs it (depth-only pass, pixel shader can discard), 0 = never, 1 = always. |
+| `vulkan_offline_lto_background` | false | Those optimised links are made on the background threads: the draw gets the fast link at once, the optimised one is swapped in when ready. Off = the optimised link at the draw (100-250 ms on the 780M). |
 | `vulkan_offline_log` | false | Log every link. |
 | `guest_shader_setup_jobs` | true | Run the port's setup jobs (the game's own HLSL compiler at setup). |
 
@@ -35,11 +37,13 @@ pipeline while playing.
   instructions of a vertex shader for each mesh's vertex layout (format, stride, offset, destination,
   swizzle...). Each vertex shader is now translated in a "cleared" form: every field a game rewrites is
   zero, the real instruction words of the draw's shader are put in the system constants
-  (`vertex_fetch_slots[32]`, 3 words each) and decoded in the shader (fetch constant, mini fetch,
+  (`vertex_fetch_slots[64]`, 3 words each; only the draw's shader's slots are uploaded) and decoded in the shader (fetch constant, mini fetch,
   index rounding, stride, offset, endianness, the 15 formats, signed / normalized / integer,
   exponent bias, destination swizzle and register). All rewritten versions of a shader share one
-  translation and one set of libraries. Shaders with more than 32 vertex fetches or a relative
-  destination are translated as they are.
+  translation and one set of libraries. Shaders with more than 64 vertex fetches or a relative
+  destination are translated as they are (logged with the reason, counted at start). In the four
+  ports' 2,080 stored vertex shaders the most fetches is 16 and none has a relative destination.
+  The fetch base address takes 29 bits, as the console's GPU (Top Spin 3's `gpu_vfetch_physical_address`).
 - **At start** every stored shader (the `.xsh` file) gets its libraries, on all cores. Stored pipelines
   (`.xpso`) are ignored. Predicted variants: geometry shaders (above), pixel shader with/without
   centroid, with/without the early-depth hint.
@@ -51,8 +55,13 @@ pipeline while playing.
   hands each shader to PrepareGuestShader. For the shaders GRAW (about 100), Knights Contract (13) and
   GRAW 2 (7) compile from HLSL.
 - **AMD.** Fast-linked depth-only pipelines whose pixel shader can discard are linked with link-time
-  optimisation instead (the driver dropped the discard: Super Odyssey's black squares). That link is a
-  compile and is counted as a pipeline built.
+  optimisation instead (the driver dropped the discard: Super Odyssey's black squares, Radeon 780M,
+  2026-11-27). That link is a compile and is counted as a pipeline built. With
+  `vulkan_offline_lto_background` it is made on a background thread and swapped in (the fast link is
+  used meanwhile, so the discard may be missing for those frames; Super Odyssey instead skips such draws
+  until the optimised pipeline is ready, ff16ec6). Knights Contract on the 780M with the optimised link
+  off entirely showed no missing discards in its first stage (driver 2.0.353); Super Odyssey's own case
+  was not rerun (another project).
 - VK_EXT_shader_object was evaluated (both test GPUs have it) and not used: it would need every piece of
   state dynamic including vertex input and all of EDS3 (RADV on the Deck lacks some), and GPL already
   gives libraries per shader with the same independence. Kept as an option for later.
@@ -100,3 +109,104 @@ All on this PC (RTX 4090 driver 610.88, Radeon 780M driver 2.0.353), Knights Con
   cold test with the driver cache redirected; Steam Deck (RADV) check with the owner's OK and deck.lock.
 - All code commits are pushed (`offline-shaders`, last 244ffd64). KC's session has the results and its switches
   (KC 381b6f2).
+
+## Plan for the next turn (owner's request, 2026-12-18)
+
+The owner asked for these two to be on the plan:
+
+1. **Cover vertex shaders that fall back to the old per-layout path.**
+   - Raise `kMaxRuntimeVertexFetchSlots` from 32 (64 or more). Only changed slot words are uploaded per draw,
+     so the cost is small when they're unused. Measure the upload size and GPU time before and after.
+   - Handle a fetch whose destination register is relative (picked at run time), as the format is now.
+   - Behind its own switch; count, per game, how many shaders still fall back (log line at start).
+2. **Remove the AMD optimised-link stalls (130-230 ms in depth-only pipelines whose pixel shader discards).**
+   - a. Check whether the current AMD driver still drops the discard: rerun Super Odyssey's original case
+     (black squares) with `vulkan_offline_lto=0` on the 780M. If it's fixed, apply the workaround only to
+     older driver versions.
+   - b. If the bug is still there: fast link at the draw, optimised link on a background thread, swapped in
+     when ready (old pipeline destroyed after its last submission). Switch, default off.
+   - Steam Deck (RADV) is a different driver: test it separately (owner's OK and `deck.lock`).
+
+Then the four frame-time runs above, and the next port (Top Spin 3 first: it already has the shader-creation
+hook).
+
+## 2026-12-19 night (resumed by the owner: "Look like it's your turn now")
+
+### Owner's rule found late: no testing on the Radeon 780M
+
+RECOMP_BRIEF.md got "No testing on the integrated GPU (Radeon 780M), from 2026-12-19 on" at 03:45. This
+session ran KC on the 780M from 01:26 to 03:46 (amdB7, amdS7, amdN7, amdS8, amdB8, amdB9, amdB11, amdL11)
+before reading it; the last (amdL11) was stopped at 03:46:26 by someone else (exit code -1). From then on: RTX 4090
+only (`run_locked.ps1` refuses a device choice and writes the GPU the log names). AMD questions go to the
+owner / the Steam Deck.
+
+### Vertex fetch limit (owner's item 1)
+
+- Counted in every stored shader file of the four ports (`.xsh`, read only): 2,080 distinct vertex shaders, most
+  fetches in one 16 (KC; GRAW 2 and Top Spin 3 14, GRAW 8), none with a relative destination. So no shader of
+  the four games fell back; the limit is now 64 anyway (432b1fac), with a log line and a count for any that does.
+- The system constants upload stops after the draw's shader's slots (was 512 bytes of slots for every draw).
+
+### AMD optimised links (owner's item 2), measured on the 780M before the rule
+
+- `vulkan_offline_lto_background=true`: 0 pipelines built in 14,203 and 14,399 frames (amdB7, amdB8, no other game);
+  the optimised links (6 a run, 19-269 ms each) ran on the background threads. The cutscene that had four
+  128-226 ms stalls (amdoff1) had none.
+- Super Odyssey's own case not rerun (another project, and the 780M rule). Its fix (ff16ec6) skips the draws
+  until the optimised pipeline exists; here the fast link draws meanwhile.
+
+### GPU cost, Knights Contract, `gpu_play` (this folder: fps_phases to the tutorial popup, START, 2 min of
+### tour_play's seeded play), stock = `--vulkan_offline_pipelines=false --kc_prepare_all_shaders=false
+### --kc_prepare_created_shaders=false`, new = offline + all file shaders + created shaders. No other game.
+
+Draw passes (Main+Depth+NoPS, us/frame, average of 120-frame samples). Repeatable phases repeat within ~1-2%;
+"play" goes a different way each run (the enemies) and is left out.
+
+| phase | 780M stock (S7, S8) | 780M new (B7, B8) | 4090 3x stock (S9, S10) | 4090 3x new (B9, B10) |
+|---|---|---|---|---|
+| title | 15,366 / 15,423 | 17,950 / 17,696 (+16%) | 1,138 / 1,139 | 1,342 / 1,352 (+18%) |
+| menu | 9,984 / 9,804 | 10,800 / 10,923 (+10%) | 709 / 720 | 840 / 852 (+18%) |
+| movie | 9,645 / 9,503 | 9,861 / 9,955 (+3.5%) | 797 / 809 | 873 / 877 (+9%) |
+| cutscene | 10,313 / 10,538 | 10,454 / 10,961 (+2.7%) | 891 / 999 | 912 / 1,069 (+4%) |
+| popup (frozen 3D scene) | 31,852 / 31,978 | 34,961 / 34,821 (+9.3%) | 4,109 / 1,798 | 7,593 / 3,899 (~2x) |
+
+- GPU busy (all passes) in the popup scene: 780M 82.5 -> 86.1 ms (+4%); 4090 13.7/11.6 -> 18.0/13.4 ms.
+- Without the draw-time vertex fetch (780M amdN7): popup +2.1%, title +16%: the fetch costs ~7 points in 3D,
+  nothing on the title.
+- Every pipeline link-time optimised (4090 nvL11, `vulkan_offline_lto=1`): title 1,348, popup 3,810 - the same as
+  fast links. So the cost is in the translated shaders, not in GPL linking.
+- Loading only the format's words in the fetch (305c72c1): no gain (780M popup 35,356), cold preparation 398 s
+  instead of 144 s (780M) and 75 s instead of 49 s (4090). Reverted (6d32c5a6).
+
+### After 4048f909 (pixel shaders branch around the pixel parameters and missing inputs), RTX 4090 at 3x
+
+| phase | stock (S9 / S10) | new before (B9 / B10) | new, 4048f909 (P12) | P12, no EDS3 (E12) |
+|---|---|---|---|---|
+| title | 1,138 / 1,139 | 1,342 / 1,352 | 1,238 (+9%) | 1,236 |
+| menu | 709 / 720 | 840 / 852 | 786 (+10%) | 803 |
+| movie | 797 / 809 | 873 / 877 | 862 (+7%) | 859 |
+| cutscene | 891 / 999 | 912 / 1,069 | 999 (+0-12%) | 984 |
+
+- The cost over stock halved. Cold preparation of the 5,223 libraries took 25.6 s (was 49 s).
+- 0 pipelines built (14,738 frames). 26 frames over 66 ms, all with no guest commands (120-200 ms, the game's CPU
+  side) or at boot; none with shader work. The other sessions' builds may have been running; not checked.
+- Without extended dynamic state 3 (`vulkan_offline_dynamic_state3=0`): the same GPU time, but 112 slow frames
+  (blend states in libraries made while playing). So EDS3 isn't the cost and stays on.
+- Left: about +9% on the title and menu, +7% on the movie. Not split further (candidates: the vertex shader writes
+  every interpolator up to its last instead of only those the pixel shader reads; the param-gen inputs declared).
+
+### Plan as it stands (2026-12-19, owner's 4090-only rule)
+
+- No runs on the Radeon 780M. All game runs, shader builds, tours and measurements on the RTX 4090; each log must
+  name it (`run_locked.ps1` writes it).
+- Item 1 (vertex fetch limit) and item 2 (code and switch for AMD's optimised links) are done. Item 3: 4090 frame
+  times only (done above).
+- For the owner / the Steam Deck test with the owner (AMD only, not on the 780M):
+  1. Does AMD's driver still drop the discard of fast-linked depth-only pipelines? Run a port with
+     `--vulkan_offline_pipelines=true --vulkan_offline_lto=0` where alpha-tested shadows or foliage are drawn
+     (Super Odyssey's case: shadow casters); look for solid squares in shadows.
+  2. With `--vulkan_offline_lto_background=true`: no 100-250 ms stalls at new alpha-tested shadow casters, and no
+     wrong shadows for more than a few frames after one appears.
+  3. RADV (Deck): the start log line "[offline] Pipelines from shader libraries" (fast linking, which dynamic
+     states the driver has); 0 pipelines built during a tour; GPU time against stock in the same scenes.
+- Open: the remaining +7-10% GPU cost in light scenes (4090).
