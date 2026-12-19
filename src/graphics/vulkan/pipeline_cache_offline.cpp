@@ -689,6 +689,9 @@ VulkanShader* VulkanPipelineCache::GetOfflineVertexFetchTemplate(VulkanShader& v
   const std::vector<uint32_t>& ucode = vertex_shader.ucode_data();
   bool eligible = !offsets.empty() &&
                   offsets.size() <= SpirvShaderTranslator::kMaxRuntimeVertexFetchSlots;
+  const char* fallback_reason = offsets.size() > SpirvShaderTranslator::kMaxRuntimeVertexFetchSlots
+                                    ? "too many vertex fetches"
+                                    : nullptr;
   std::vector<uint32_t> normalized;
   if (eligible) {
     normalized = ucode;
@@ -697,6 +700,8 @@ VulkanShader* VulkanPipelineCache::GetOfflineVertexFetchTemplate(VulkanShader& v
       if (size_t(offset) * 3 + 3 > normalized.size() || (words[0] & (UINT32_C(1) << 18))) {
         // Out of the microcode, or a relative destination register.
         eligible = false;
+        fallback_reason = (words[0] & (UINT32_C(1) << 18)) ? "a relative destination register"
+                                                           : "a fetch outside the microcode";
         break;
       }
       // Kept: the opcode, the index source register (relative or not) and swizzle, the
@@ -728,6 +733,13 @@ VulkanShader* VulkanPipelineCache::GetOfflineVertexFetchTemplate(VulkanShader& v
     if (analyze_template && !template_shader->is_ucode_analyzed()) {
       template_shader->AnalyzeUcode(ucode_disasm_buffer_);
     }
+  }
+  if (fallback_reason) {
+    // It still works, as stock: a translation (and its libraries) per vertex layout the game makes.
+    ++offline_vertex_fetch_fallback_count_;
+    REXGPU_INFO("[offline] Vertex shader {:016X} ({} vertex fetches) keeps a translation per vertex "
+                "layout: {}",
+                vertex_shader.ucode_data_hash(), offsets.size(), fallback_reason);
   }
   vertex_shader.SetOfflineVertexFetchTemplate(template_shader);
   return template_shader;
@@ -1090,8 +1102,9 @@ void VulkanPipelineCache::PrepareOfflineLibraries() {
       }
     }
     REXGPU_INFO("[offline] Vertex fetch from the system constants: {} stored shaders, {} to prepare, "
-                "{} vertex shader templates",
-                stored_shaders.size(), shaders.size(), offline_vertex_fetch_template_count_);
+                "{} vertex shader templates, {} vertex shaders with a translation per layout",
+                stored_shaders.size(), shaders.size(), offline_vertex_fetch_template_count_,
+                offline_vertex_fetch_fallback_count_);
   }
   // Vertex input libraries: one per topology class.
   {

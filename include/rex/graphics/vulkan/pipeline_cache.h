@@ -531,6 +531,9 @@ class VulkanPipelineCache {
   std::deque<VulkanShader*> offline_background_queue_;
   bool offline_background_shutdown_ = false;
   uint64_t offline_vertex_fetch_template_count_ = 0;
+  // Vertex shaders with vertex fetches that keep a translation per vertex layout (more than
+  // kMaxRuntimeVertexFetchSlots fetches, or a relative destination register).
+  uint64_t offline_vertex_fetch_fallback_count_ = 0;
   bool offline_dynamic_polygon_mode_ = false;
   bool offline_dynamic_depth_clamp_ = false;
   bool offline_dynamic_samples_ = false;
