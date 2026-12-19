@@ -362,3 +362,31 @@ Main pass us/frame; all offline runs with ps_inputs_from_vs + param_gen_variants
   playing: 14 libraries either way, max 2.7 ms. 26 game-made vertex lines (13 templates, 13 own layouts made
   in the background). pcA4 ran first (GPU idle before it), vbA1 second; vfB1, which ran first in its hold,
   gave the same numbers. Picture check queued (vf_pics, vpB1 / vpA1).
+- Picture check (vf_pics, one slot, 17:4x, vpB3 = ps_inputs_from_vs + param_gen_variants, vpA3 = the same + baked;
+  captures need the swapchain made with capture on, `--present_capture_interval_ms=15000` at start, and the UI
+  pass, `--show_fps_counter=true`: vpB1/vpA1 and vpB2/vpA2 wrote none): title and menu the same (0.04 / 0.03 %
+  of pixels differ by more than 24, the FPS strip left out); cutscene, popup and play differ only by the moment
+  caught (animation, enemies; ~1 s apart in script time), models, lighting, textures and the popup alike. No
+  faults from the baked layouts.
+
+### Second game: GRAW multiplayer, stock against all three switches (2026-12-19 17:3x, 4090 at 3x)
+Test copy `sdk-offline-shaders-work\graw-bin` (GRAW's 14:46 graw_mp.exe, its config, a copy of its shader store),
+SDK graw f5d88f89 + offline-shaders + wide-projection (branch graw-offline-test, local). One hold on both slots,
+gpu_mp (Local Play, lobby, START, A on Setup Equipment at 38 s, then stand / turn / walk), 1920x1080 window,
+`--vulkan_gpu_timestamp_buckets=true`. grS1 = `--vulkan_offline_pipelines=false` (GRAW's recorded preparation,
+242 shaders / 299 pipelines, warm), grT1 = ps_inputs_from_vs + param_gen_variants + vertex_fetch_baked, second.
+
+| Main pass us/frame | stand | turn | walk |
+|---|---|---|---|
+| stock grS1 | 8,060 | 9,551 | 9,304 |
+| three switches grT1 | 6,904 (-14 %) | 8,356 (-13 %) | 5,146 (not comparable, below) |
+
+- Each run's buckets sum to the frame (16.4-16.5 ms; GRAW is held at 60): the idle goes into ResolveGap, so
+  Main is the measure. Walk: the same script, but the soldier ends at a wall and the AI team moves on its own;
+  -45 % is the view, not the shaders. Stand and turn start from the same spawn and look the same in grF2 / grF3.
+- One pair, stock first; the order wasn't swapped.
+- Prep: three switches 4,952 libraries for 488 stored shaders in 1.95 s at the start (warm); stock 9 ms.
+- Hitches: stock made 2 pipelines on the GPU thread in play (187 ms at turn, a 202 ms frame); the three switches
+  made 59 libraries at the match load (198 ms in all, a 448 ms frame on the loading screen) and 8 in play (max
+  37 ms; worst play frame 52 ms). The load batch is GRAW's known stored-pixel-shader variant miss (SDK-FIXES
+  ~14:25), not these switches.
