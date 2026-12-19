@@ -4,6 +4,45 @@ Branch `offline-shaders` of the ReXGlue SDK fork, made from `fifastreet3` (f3d87
 prepares every shader from the game's files at setup, with no recorded play-through, and builds no
 pipeline while playing.
 
+## Paused 2026-12-19 ~18:35 (owner: SDK session paused until after Dec 25): where I am
+
+Work folder `_shared\sdk-offline-shaders-work` (scripts, test copies, runs\, snaps\). All game folders only read.
+Queue: `run_locked.ps1` (wait file `_shared\locks\wait\sdk.txt`, one waiter at a time; `-Both` for timing).
+
+1. **Offline shader switches: done.** "Should a port turn them on" is in SDK-FIXES ~18:10; every game told. KC will
+   merge up to 449baf3c and decide from its own cold run. Open: GRAW's match-load miss of stored pixel shader
+   variants (59 libraries at the load); waits for GRAW's cold mp run with the 6c81b150 logs.
+2. **Hor+ by projection in VS constants (`wide_projection_vs`, branch wide-projection):**
+   - 6c034086 compiled and works on GRAW's campaign (Training, cwA2 / cwA3: c4-c7 rows widened, true shape, more at
+     the sides). 5a266e60 (accept a world-view-projection: no constant-w test) is pushed and merged into
+     graw-offline-test but **not compiled yet**.
+   - Open: the widened runs are slower with the same draws (2,663-2,678 a frame): 44-51 FPS (cwA3) and once 32-35
+     (cwA2) against 59-60; with `--occlusion_query_enable=false` 50-55 (cwO3). Next: the GPU-timestamp pair, both
+     slots (cancelled before it started):
+     `$w = @('--headless=true','--window_width=2520','--window_height=1080','--video_mode_follows_window=false',
+     '--show_fps_counter=true','--present_capture_interval_ms=15000','--draw_resolution_scale_x_factor=1.3333333',
+     '--present_display_aspect=2.3703704','--vulkan_gpu_timestamp_buckets=true')`;
+     `.\run_locked.ps1 -Both -Game graw -Exe graw_campaign -Script camp_wide2 -Name cwB4 -Timeout 150 -GameArgs $w
+     -Name2 cwA4 -GameArgs2 ($w + @('--wide_projection_vs=4','--wide_projection_x=0.75'))`
+     (rebuild first, for 5a266e60: `.\run_locked.ps1 -Both -BuildOnly -BuildCmd '"<work>\build_graw.bat"' -Name grBuild3`).
+     Then python gpu_buckets.py runs/cwB4.log runs/cwA4.log. GRAW 2 wants it too (its projection not found yet).
+3. **GRAW 2 mission 4, command processor ~3.3 us a draw (its NOTES 37):** test copy graw2-bin (its 16:02 campaign exe
+   + AI DLL, game junction), graw2-cache (its shader store copy), SDK worktree `_shared\sdk-graw2-cp` branch graw2-cp
+   = origin/graw2 438acce7 (local, nothing changed yet), built (g2Build0). Profile run: `.\prof_graw2.ps1 -Name g2P1`
+   (tour_m04_cp.txt; samples the busiest threads for 10 s from the intro's "log sample", into g2P1.prof; per-frame
+   `[frame cpu]` lines over the intro and the town view).
+   - First sample (g2P0, the intro, 30 a second): game thread 91 % of a core, 41 % + 11 % in D3D's fence spin
+     (sub_8258FF50 / sub_825A6420); **the command processor thread only 55 %**: ntdll 19.8 %, the NVIDIA driver
+     17.1 %, WriteRegister 9.5 + 8.9 %, UpdateBindings 5.6 %, ExecutePacketType0 4.4 %, bit_scan_forward 1.9 % (an
+     out-of-line call into rexruntimerd.dll), cvar::HasNonDefaultValue 1.1 % (per draw), XXH3 1.0 %,
+     TextureCache::DebugLogTeamProfileBackgroundTextureCandidate 0.4 % (a debug hook on the draw path).
+     So both sides wait part of the time: look first at when the fence the game spins on gets written back (at the
+     EVENT_WRITE / MEM_WRITE as the CP passes it, or only after a submit), then the per-draw costs above.
+     Full list: work folder g2P0.prof.txt.
+   - Not started: the 39 ms vkQueueSubmit (GRAW 2's frame 2234, hitch3_m04).
+4. Branch state: offline-shaders, perf-overlay, forza3-squeeze-y, wide-projection pushed; graw-offline-test,
+   kc-offline-test, graw2-cp local test merges only.
+
 ## Switches (every change from stock has one)
 
 | cvar | default | what |
