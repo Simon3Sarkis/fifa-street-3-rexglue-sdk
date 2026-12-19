@@ -99,6 +99,11 @@ class SpirvShaderTranslator : public ShaderTranslator {
       // interpolator mask is every interpolator the shader may read (0...N-1), and inputs at or
       // above SystemConstants::vs_interpolator_count read as 0 (as the stock mask intersection).
       uint32_t offline : 1;
+      // vulkan_offline_param_gen_variants: with offline, a translation for draws without pixel
+      // parameters whose vertex shader writes every input this shader reads: no per-draw
+      // parameter or input count branches, no position / facing / point inputs for them.
+      // 0 = both chosen per draw (SystemConstants::ps_param_gen, vs_interpolator_count).
+      uint32_t offline_static_inputs : 1;
     } pixel;
     uint64_t value = 0;
 

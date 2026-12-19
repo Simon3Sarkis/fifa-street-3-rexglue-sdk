@@ -64,6 +64,16 @@
 #include <rex/ui/vulkan/util.h>
 
 // Legacy backend compatibility aliases for shared readback controls.
+REXCVAR_DEFINE_BOOL(vulkan_offline_ps_inputs_from_vs, false, "GPU/Vulkan",
+                    "vulkan_offline_pipelines: a draw's pixel shader reads only the interpolators "
+                    "its vertex shader writes (as stock), not every one its registers allow (a "
+                    "pixel library per such mask, made when first drawn)")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_BOOL(vulkan_offline_trim_interpolators, false, "GPU/Vulkan",
+                    "vulkan_offline_pipelines: a draw's vertex shader passes on only the "
+                    "interpolators up to the pixel shader's last input (a vertex library per such "
+                    "count, made when first drawn), not every one it writes")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 REXCVAR_DEFINE_BOOL(vulkan_readback_resolve, false, "GPU/Vulkan",
                     "Read render-to-texture results on the CPU")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
@@ -4878,7 +4888,11 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
   if (offline_pipelines && pipeline_cache_->IsOfflineVertexFetch()) {
     VulkanShader* vertex_fetch_template =
         pipeline_cache_->GetOfflineVertexFetchTemplate(*vertex_shader);
-    if (vertex_fetch_template) {
+    // vulkan_offline_vertex_fetch_baked: the shader's own libraries once they are ready.
+    const bool baked_ready =
+        pipeline_cache_->IsOfflineVertexFetchBaked() && vertex_shader->offline_prepared() &&
+        !vertex_shader->offline_preparing().load(std::memory_order_acquire);
+    if (vertex_fetch_template && !baked_ready) {
       vertex_shader_host = vertex_fetch_template;
     }
   }
@@ -5001,8 +5015,23 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
       // The pixel parameters replace their input per draw (system constants), not in the
       // translation.
       ps_interpolator_mask = ps_interpolator_mask_unmasked;
+      // vulkan_offline_ps_inputs_from_vs: only the inputs the vertex shader writes (still at
+      // location = index); the others read as 0 anyway, but each declared input is interpolated.
+      if (REXCVAR_GET(vulkan_offline_ps_inputs_from_vs)) {
+        ps_interpolator_mask &= vs_interpolator_mask;
+      }
       if (ps_param_gen_pos < xenos::kMaxInterpolators) {
         ps_interpolator_mask |= UINT32_C(1) << ps_param_gen_pos;
+      }
+      // vulkan_offline_trim_interpolators: up to the pixel shader's last input only (still 0...N-1,
+      // interpolator N at location N); none without a pixel shader.
+      if (REXCVAR_GET(vulkan_offline_trim_interpolators)) {
+        const uint32_t ps_count =
+            pixel_shader ? 32 - rex::lzcnt(ps_interpolator_mask) : 0;
+        const uint32_t vs_count = rex::bit_count(vs_interpolator_mask);
+        if (ps_count < vs_count) {
+          vs_interpolator_mask = (uint32_t(1) << ps_count) - 1;
+        }
       }
     }
     vertex_shader_modification = pipeline_cache_->GetCurrentVertexShaderModification(
@@ -5021,6 +5050,13 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
           uint32_t(offline_vertex_fetch_shader_ != nullptr);
       if (pixel_shader) {
         pixel_shader_modification.pixel.offline = 1;
+        // vulkan_offline_param_gen_variants: draws without pixel parameters, whose vertex shader
+        // writes every input of the pixel shader, take the translation without the per-draw
+        // branches for them.
+        pixel_shader_modification.pixel.offline_static_inputs =
+            uint32_t(pipeline_cache_->IsOfflineParamGenVariants() &&
+                     ps_param_gen_pos >= xenos::kMaxInterpolators &&
+                     !(pixel_shader_modification.pixel.interpolator_mask & ~vs_interpolator_mask));
       }
     }
 

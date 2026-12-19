@@ -62,8 +62,14 @@ std::pair<std::filesystem::path, std::filesystem::path> Shader::Translation::Dum
   // Ensure target path exists.
   std::filesystem::path target_path = base_path;
   if (!target_path.empty()) {
-    target_path = std::filesystem::absolute(target_path);
-    std::filesystem::create_directories(target_path);
+    // The non-throwing forms: shaders are analyzed and translated on several threads at once,
+    // and an exception here (two threads making the same folder) ended the program.
+    std::error_code error;
+    std::filesystem::path absolute_path = std::filesystem::absolute(target_path, error);
+    if (!error) {
+      target_path = std::move(absolute_path);
+    }
+    std::filesystem::create_directories(target_path, error);
   }
 
   const char* type_extension = shader().type() == xenos::ShaderType::kVertex ? "vert" : "frag";
@@ -124,8 +130,14 @@ std::pair<std::filesystem::path, std::filesystem::path> Shader::DumpUcode(
   // Ensure target path exists.
   std::filesystem::path target_path = base_path;
   if (!target_path.empty()) {
-    target_path = std::filesystem::absolute(target_path);
-    std::filesystem::create_directories(target_path);
+    // The non-throwing forms: shaders are analyzed and translated on several threads at once,
+    // and an exception here (two threads making the same folder) ended the program.
+    std::error_code error;
+    std::filesystem::path absolute_path = std::filesystem::absolute(target_path, error);
+    if (!error) {
+      target_path = std::move(absolute_path);
+    }
+    std::filesystem::create_directories(target_path, error);
   }
 
   const char* type_extension = type() == xenos::ShaderType::kVertex ? "vert" : "frag";

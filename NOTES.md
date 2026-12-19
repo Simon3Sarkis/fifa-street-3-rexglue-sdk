@@ -210,3 +210,125 @@ Draw passes (Main+Depth+NoPS, us/frame, average of 120-frame samples). Repeatabl
   3. RADV (Deck): the start log line "[offline] Pipelines from shader libraries" (fast linking, which dynamic
      states the driver has); 0 pipelines built during a tour; GPU time against stock in the same scenes.
 - Open: the remaining +7-10% GPU cost in light scenes (4090).
+
+### The remaining GPU cost (night 2026-12-19, RTX 4090 at 3x, KC test copy, `overlay_cost` script)
+
+Main color passes only (us/frame, `gpu_buckets.py`: gpu_phases split by pass), input clock from the first poll.
+
+| phase | stock stS5 | offline pgA3 | offline, no draw-time vertex fetch vfV5 | offline + param gen variants pgB3 |
+|---|---|---|---|---|
+| title | 1,079 | 1,179 (+9.3%) | 1,153 (+6.9%) | 1,147 |
+| menu | 719 | 775 (+7.8%) | 751 (+4.5%) | 777 |
+| movie | 753 | 817 (+8.5%) | 783 (+4.0%) | 817 |
+| cutscene | 747 | 810 (+8.4%) | 779 (+4.3%) | 808 |
+
+- Depth-only and no-pixel-shader passes cost the same as stock; only draws with a pixel shader cost more.
+- The draw-time vertex fetch (`vulkan_offline_vertex_fetch`) is about 30-35 us of it (3-5 points). Off, the
+  menu had a 3.5 s pipeline hitch (a translation per vertex layout), so it stays on.
+  vfV5 shared the GPU with another session's KC run started at 10:01 during this lock hold, which can only make
+  vfV5 slower: the vertex fetch's share is at least this.
+- Tried and measured, no gain: `vulkan_offline_param_gen_variants` (58252812, reverted in 2dfc248c), every
+  pixel shader also prepared without the per-draw pixel parameter and input count branches, taken by draws that
+  need neither (5,223 -> 8,427 libraries, 21 s more cold preparation): pgB3 against pgA3 in the same lock hold,
+  inside the run-to-run spread (title 1,138-1,179 over three offline runs). An earlier pair (pgB2 / pgA2) seemed
+  to show -8% / -10%, but every copy and upload bucket of that run was +20-60% too (something else on the GPU);
+  `run_locked.ps1` now logs the GPU's load and clocks before each run and waits for the last game process.
+- The other 4-7 points, candidates not measured: the offline vertex shader and its geometry shader pass on every
+  interpolator up to the last the vertex shader writes (stock: only those the pixel shader reads), so
+  rectangle-list sprites, expanded by the geometry shader, write more per vertex; the libraries' pipeline layouts
+  with independent sets. Neither has a switch to measure it with; trimming the interpolators would need the
+  pre-rasterization libraries per pixel shader input count (more libraries, or links made while playing).
+- `--dump_shaders` ends this build at start (exit 0xC0000409, stock and offline both, right after "Initializing
+  shader storage"), so the SPIR-V of the two paths wasn't compared. Not looked into.
+
+### Stored centroid masks (2026-12-19, Top Spin 3 and GRAW's misses)
+
+- Top Spin 3 offc1 (its NOTES 33): 39 libraries made while playing, 35 of them pixel shader libraries with a
+  "centers and centroids" pattern (SQ_INTERPOLATOR_CNTL), 190-436 ms each. GRAW cold3_mp (its NOTES 48, mask
+  list "1"): 50, 45 of them with a mixed pattern. The offline preparation predicted none / all at the centroid and
+  the `vulkan_offline_centroid_patterns` list for every pixel shader, and read nothing from the stored pipeline
+  descriptions, though both ports' recipes list the exact pipelines.
+- `vulkan_offline_stored_centroid_masks` (05aba247, default on, offline only): each pixel shader also gets a
+  library for each mixed pattern its stored pipelines had. From a stock description it takes the pattern's
+  center interpolators and puts the rest (the inputs the vertex shader doesn't write) at the centroid.
+- Checked on the two games' storage after those runs, read-only (`tools/stored_centroid_check.py <xpso> <log>`):
+  Top Spin 3 (cache_offc1, offc1.log): 794 stored pipelines, 353 pixel shaders with a mixed pattern; covers all
+  34 of the in-play libraries with a mixed pattern (the 35th, A8D1E41B, has none at the centroid and is a shader
+  the game creates while it runs). GRAW (cold/cold3_mp, cold3_mp.log): 299 stored pipelines, 123 pixel shaders
+  with a mixed pattern; covers 41 of the 45 (4 pixel shaders the recipe has no pipeline for).
+- So a port can keep the pattern list short (GRAW multiplayer's "1": 8.9 s at start instead of 22 s) and still
+  get its recipe's patterns. Not yet measured in a game run: for the ports' cold pairs.
+- The offline path still writes no pipeline descriptions of its own to the storage, so a game without a recipe
+  only learns these from stock runs.
+
+### Trimmed vertex interpolators: no gain; dump_shaders fixed (2026-12-19, RTX 4090 at 3x, KC test copy)
+
+- `vulkan_offline_trim_interpolators` (8281fdac, default off): a draw's offline vertex shader keeps only the
+  interpolators 0...k-1, k = the pixel shader's last input + 1 (0 without a pixel shader); a vertex library per
+  such count is made when first drawn. Measured in one hold on both slots, same build, `overlay_cost`, input clock
+  from the first poll: trB1 (off) / trA1 (on), main color passes us/frame: title 1,171 / 1,194, menu 751 / 754,
+  movie 819 / 819, cutscene 813 / 813; depth-only and no-pixel-shader passes equal. No gain.
+- Why: trA1 made only 3 new vertex libraries while playing, all for draws without a pixel shader (mask 0). In KC
+  every pixel shader reads up to the vertex shader's last interpolator, so the offline vertex shader passes on no
+  more than stock does (at most the holes of the stock VS∩PS mask). The extra-interpolators candidate is out
+  for KC. The switch stays (off) for games where it may differ.
+- Ruled out so far for the main-pass cost (+8-9%): extra interpolators (this), the param gen / input count
+  branches (2dfc248c), LTO, EDS3, rectangle lists, depth_stencil_mode. Measured: the draw-time vertex fetch is
+  3-5 points of it. Left: the pixel shader reads every input it uses, even those the vertex shader doesn't write
+  (stock: VS∩PS only), and always declares FragCoord / FrontFacing / point coordinates (the variants test removed
+  those only for draws that need neither, no gain); the libraries' pipeline layouts (independent sets, one per
+  texture count). Next: compare the SPIR-V of the same pixel shader in both paths (dumps work again, below).
+- `--dump_shaders` ended the game at start (0xC0000409). Cause: Shader::DumpUcode / Translation::Dump used the
+  throwing std::filesystem::absolute / create_directories, and the path given was "F:\Xbox" (Start-Process cut
+  the unquoted path at its space), where a file of that name exists, so the first shader analyzed threw.
+  d92906f5: the error-code forms; a folder that can't be made just means no dump files. The test scripts now
+  quote arguments with spaces.
+- Top Spin 3's A8D1E41B (still built while playing in offc2): built 30 ms after boot, at the game's first draw,
+  with its vertex shader 00A0FE42 (1.8 + 4.2 ms). They are shaders the game makes at start, so a cold run can't
+  have them ahead; the stock recipe path waits for the same pipeline (4.5 ms, stockc2). At parity: nothing to fix.
+
+### Pixel shader inputs: the offline ones declare more (2026-12-19 12:40, partial result)
+
+- Dumps (dmpS / dmpO, KC, 75 s each from the start, `tools`-free: `spv_compare.py` in the work folder): of 80 pixel
+  shaders translated by both paths, the offline ones are +5.5% instructions, and declare many more inputs. E.g.
+  FE222B4F: 1 input stock, 12 offline; B8E56158: 8 / 19; FFF237E5: 1 / 8. Stock reads VS∩PS; the offline pixel
+  shader reads every interpolator its register count allows (plus FragCoord / FrontFacing / point coordinates)
+  and zeroes those past the vertex shader's count with a select, so each is still interpolated per pixel.
+- `vulkan_offline_ps_inputs_from_vs` (fa289523, default off): a draw's pixel shader reads only the inputs its vertex
+  shader writes (and the pixel parameter one), location = index as before; its libraries are made when first
+  drawn. piB1 (off) / piA1 (on), one hold on both slots, main passes us/frame: title 1,178 / 1,161 (-1.4%), menu
+  779 / 743 (-4.6%), movie 817 / 818, cutscene 810 / 812. Title is inside the run-to-run spread (1,138-1,230
+  over the offline runs), menu at its edge. piA1 made 21 libraries while playing (up to 158 ms), not prepared.
+- So at most a small part of the +8-9%; the rest is still open. Worth trying next: the pixel shader without the
+  FragCoord / FrontFacing / point coordinate inputs when the draw has no pixel parameters together with this switch
+  (the earlier variants test kept the full input list), and the libraries' pipeline layouts. Repeat piA / piB
+  before trusting the menu number.
+
+### Stored centroid masks: GRAW confirmed (2026-12-19, GRAW's run)
+
+- GRAW cold4_mp (both slots, RTX 4090, graw 54f87b1e = 05aba247 + 870a7a2a / da0c6063, `graw_mp_centroid_patterns=1`):
+  start 976 libraries / 154 shaders in 11.6 s; first match load's longest frame 365 ms (17.5 s with all masks,
+  9.1 s with "1" before 05aba247); the last library is made at the loading screen; nothing made in play, worst
+  frame about 31 ms. GRAW now defaults to "1" (GRAW main 4d2313c, its NOTES 48).
+- Repeat (13:18, piB2 off / piA2 on, one hold on both slots, same build, idle GPU before both): title 1,173 /
+  1,156 (-1.5%, as in the first pair), menu 771 / 778 (the first pair's -4.6% was noise), movie 819 / 814,
+  cutscene 812 / 808. So: a small, repeatable gain on the title only. **Caveat:** another port's build ran
+  13:17:55-13:19 during piA2's logos, title and menu (CPU load), so those two numbers are not clean; piA3
+  (same switch, next hold) repeats them. Next (queued after a build): this switch
+  together with `vulkan_offline_param_gen_variants` (brought back in 5d437948, off), so that draws without pixel
+  parameters also lose the FragCoord / FrontFacing / point coordinate inputs.
+- With `vulkan_offline_param_gen_variants` as well (KC, 4090 at 3x, one hold on both slots after a build in the
+  hold; pcA1 both switches, then piA3 ps_inputs_from_vs alone), main pass us/frame piA3 / pcA1: title 1,161 / 1,101
+  (-5.2 %), menu 770 / 710 (-7.8 %), movie 815 / 805, cutscene 809 / 800. Stock stS5 was 1,079 / 719 / 753 / 747,
+  so the title and menu are near stock with both. Cost: 8,427 libraries at boot instead of 5,223 (3.2 s instead of
+  1.8 s); pcA1 made one library while playing in 170 ms (piA3: at most 3.8 ms). pcA1 ran first (idle GPU before it),
+  so the reverse order (piA4, then pcA2) is queued before this counts.
+- piA3, the clean repeat of ps_inputs_from_vs alone against piB2 (off): title 1,173 / 1,161 (-1 %), menu 771 / 770:
+  alone it is within noise.
+- Reverse order (14:1x, piA4 ps_inputs_from_vs alone first, then pcA2 both): title 1,159 / 1,115 (-3.8 %), menu
+  756 / 733 (-3.0 %), movie 813 / 805 (-1.0 %), cutscene 808 / 799 (-1.1 %). pcA2 made nothing slow while playing
+  (max 3.1 ms; pcA1's 170 ms was that variant's first driver compile). Boot prep 3.0 s instead of 2.0 s.
+  **Result: the two switches together cut the main pass 1-5 % in both orders** (title -3.8 to -5.2 %, menu -3.0 to
+  -7.8 %, movie / cutscene -1 %); title now ~3 % over stock (1,079), menu at stock (719). Cost: +3,200 libraries
+  (60 % more) and ~1 s more boot prep on a warm driver cache. Both stay off by default; a port opts in.
+  Left of the offline cost: the title's ~3 % and the movie / cutscene's ~7 % (805 / 800 vs 753 / 747).

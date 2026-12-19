@@ -70,6 +70,11 @@ REXCVAR_DEFINE_BOOL(vulkan_offline_geometry_variants, true, "GPU/Vulkan",
                     "SDK adds for them)")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
+REXCVAR_DEFINE_BOOL(vulkan_offline_param_gen_variants, false, "GPU/Vulkan",
+                    "vulkan_offline_pipelines: at start, also make every pixel shader's library "
+                    "without the per-draw pixel parameters and input count (draws that need neither "
+                    "take it: less GPU time, twice the pixel shader libraries)")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 REXCVAR_DEFINE_BOOL(vulkan_offline_centroid_variants, true, "GPU/Vulkan",
                     "vulkan_offline_pipelines: at start, also make every pixel shader's library "
                     "with all inputs sampled at the centroid (multisampled draws)")
@@ -84,11 +89,24 @@ REXCVAR_DEFINE_STRING(vulkan_offline_centroid_patterns, "", "GPU/Vulkan",
                       "only none / all at the centroid")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
+REXCVAR_DEFINE_BOOL(vulkan_offline_stored_centroid_masks, true, "GPU/Vulkan",
+                    "vulkan_offline_pipelines: at start, also make each pixel shader's library with "
+                    "the \"centers and centroids\" pattern its stored pipelines (the shader "
+                    "storage, or a port's recipe) were drawn with")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+
 REXCVAR_DEFINE_BOOL(vulkan_offline_vertex_fetch, true, "GPU/Vulkan",
                     "vulkan_offline_pipelines: translate vertex shaders with their vertex fetch "
                     "fields cleared and read the real fields per draw (format, stride, offset, "
                     "destination...), so one translation serves every vertex layout a game "
                     "rewrites its vertex shaders for; off = a translation per rewritten shader")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_BOOL(vulkan_offline_vertex_fetch_baked, false, "GPU/Vulkan",
+                    "vulkan_offline_vertex_fetch: a vertex shader whose own libraries (its vertex "
+                    "layout in the translation) are ready draws with them; the shared translation "
+                    "with the per-draw vertex fetch only covers the others until the background "
+                    "has made theirs. Stored shaders get theirs at start, game-made ones in the "
+                    "background")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
 REXCVAR_DEFINE_INT32(vulkan_offline_dynamic_state3, -1, "GPU/Vulkan",
@@ -111,6 +129,16 @@ REXCVAR_DEFINE_BOOL(vulkan_offline_background, true, "GPU/Vulkan",
                     "creates while running on a background thread (a draw that needs one waits "
                     "for it); off = on the GPU thread when the shader is given")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_BOOL(vulkan_offline_draw_needed_only, false, "GPU/Vulkan",
+                    "vulkan_offline_background: a draw that needs a game-made shader the background "
+                    "hasn't reached yet makes only the libraries it uses (the rest as later draws "
+                    "use them), not every predicted one on the GPU thread")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(vulkan_offline_background_vertex_first, false, "GPU/Vulkan",
+                    "vulkan_offline_background: game-made vertex shaders go before the queued pixel "
+                    "shaders (a few cheap libraries each, and every draw needs one), instead of in the "
+                    "order the game made them")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
 REXCVAR_DEFINE_BOOL(vulkan_offline_log, false, "GPU/Vulkan",
                     "vulkan_offline_pipelines: log every link and every library made while "
@@ -548,6 +576,34 @@ VkPipeline VulkanPipelineCache::GetOrCreateOfflineLibrary(
                   full_description.vertex_shader_modification, full_description.pixel_shader_hash,
                   full_description.pixel_shader_modification,
                   uint32_t(full_description.geometry_shader), full_description.render_pass_key.key);
+      // What this shader had (prepared or made before), to tell a variant the prediction missed
+      // from a shader it never reached.
+      if (type == OfflineLibraryType::kPreRasterization ||
+          type == OfflineLibraryType::kFragmentShader) {
+        const bool vertex = type == OfflineLibraryType::kPreRasterization;
+        const uint64_t hash = vertex ? key.vertex_shader_hash : key.pixel_shader_hash;
+        std::string others;
+        uint32_t other_count = 0;
+        {
+          std::lock_guard<std::mutex> lock(offline_libraries_mutex_);
+          for (const auto& entry : offline_libraries_[size_t(type)]) {
+            const PipelineDescription& other = entry.first;
+            if ((vertex ? other.vertex_shader_hash : other.pixel_shader_hash) != hash ||
+                entry.second.get() == library) {
+              continue;
+            }
+            if (++other_count <= 24) {
+              others += vertex ? fmt::format(" {:016X}/gs{}", other.vertex_shader_modification,
+                                             uint32_t(other.geometry_shader))
+                               : fmt::format(" {:016X}{}", other.pixel_shader_modification,
+                                             other.sample_rate_shading ? "/ssr" : "");
+            }
+          }
+        }
+        REXGPU_INFO("[offline]   this shader's other {} libraries ({}):{}",
+                    vertex ? "pre-rasterization" : "fragment shader", other_count,
+                    other_count ? others : std::string(" none"));
+      }
     } else {
       offline_stats_.prepared_libraries.fetch_add(1, std::memory_order_relaxed);
       if (REXCVAR_GET(vulkan_offline_log)) {
@@ -832,6 +888,51 @@ VulkanShader* VulkanPipelineCache::GetOfflineVertexFetchTemplate(VulkanShader& v
   return template_shader;
 }
 
+void VulkanPipelineCache::CollectOfflineStoredCentroidMasks(
+    const std::vector<PipelineStoredDescription>& stored) {
+  offline_stored_centroid_masks_.clear();
+  if (!REXCVAR_GET(vulkan_offline_stored_centroid_masks)) {
+    return;
+  }
+  size_t mask_count = 0;
+  for (const PipelineStoredDescription& stored_description : stored) {
+    const PipelineDescription& d = stored_description.description;
+    if (!d.pixel_shader_hash) {
+      continue;
+    }
+    const SpirvShaderTranslator::Modification modification(d.pixel_shader_modification);
+    const uint32_t inputs = modification.pixel.interpolator_mask;
+    const uint32_t centroid = modification.pixel.interpolators_centroid & inputs;
+    uint32_t offline_centroid;
+    if (modification.pixel.offline) {
+      // Written by the offline path: the mask is of the offline translation's inputs already.
+      offline_centroid = centroid;
+    } else {
+      // A stock description: its inputs are those the vertex shader also writes. Only a mixed
+      // pattern says something new (none and all are predicted anyway); the interpolators outside
+      // its inputs are taken as sampled at the centroid, past the pattern's last center one.
+      if (!centroid || centroid == inputs) {
+        continue;
+      }
+      const uint32_t center = inputs & ~centroid;
+      offline_centroid = ~center & 0xFFFFu;
+    }
+    if (!offline_centroid) {
+      continue;
+    }
+    std::vector<uint32_t>& masks = offline_stored_centroid_masks_[d.pixel_shader_hash];
+    if (std::find(masks.begin(), masks.end(), offline_centroid) == masks.end()) {
+      masks.push_back(offline_centroid);
+      ++mask_count;
+    }
+  }
+  if (mask_count) {
+    REXGPU_INFO("[offline] {} centroid masks of {} pixel shaders from {} stored pipelines "
+                "(vulkan_offline_stored_centroid_masks)",
+                mask_count, offline_stored_centroid_masks_.size(), stored.size());
+  }
+}
+
 void VulkanPipelineCache::GetOfflinePredictedModifications(
     const Shader& shader, std::vector<uint64_t>& modifications_out) const {
   modifications_out.clear();
@@ -874,6 +975,9 @@ void VulkanPipelineCache::GetOfflinePredictedModifications(
         (modification.pixel.interpolator_mask && REXCVAR_GET(vulkan_offline_centroid_variants))
             ? 2
             : 1;
+    // vulkan_offline_param_gen_variants: also a translation without the per-draw pixel parameters
+    // and input count.
+    const uint32_t param_gen_variants = REXCVAR_GET(vulkan_offline_param_gen_variants) ? 2 : 1;
     const bool early_hint_variant =
         render_target_cache_.GetPath() == RenderTargetCache::Path::kHostRenderTargets &&
         shader.implicit_early_z_write_allowed();
@@ -901,15 +1005,31 @@ void VulkanPipelineCache::GetOfflinePredictedModifications(
         }
       }
     }
+    // The masks of this shader's stored pipelines (vulkan_offline_stored_centroid_masks).
+    if (input_mask) {
+      if (auto it = offline_stored_centroid_masks_.find(shader.ucode_data_hash());
+          it != offline_stored_centroid_masks_.end()) {
+        for (uint32_t stored_mask : it->second) {
+          const uint32_t mask = stored_mask & input_mask;
+          if (std::find(centroid_masks.begin(), centroid_masks.end(), mask) ==
+              centroid_masks.end()) {
+            centroid_masks.push_back(mask);
+          }
+        }
+      }
+    }
     for (uint32_t centroid_mask : centroid_masks) {
       modification.pixel.interpolators_centroid = centroid_mask;
-      modification.pixel.depth_stencil_mode =
-          SpirvShaderTranslator::Modification::DepthStencilMode::kNoModifiers;
-      modifications_out.push_back(modification.value);
-      if (early_hint_variant) {
+      for (uint32_t static_inputs = 0; static_inputs < param_gen_variants; ++static_inputs) {
+        modification.pixel.offline_static_inputs = static_inputs;
         modification.pixel.depth_stencil_mode =
-            SpirvShaderTranslator::Modification::DepthStencilMode::kEarlyHint;
+            SpirvShaderTranslator::Modification::DepthStencilMode::kNoModifiers;
         modifications_out.push_back(modification.value);
+        if (early_hint_variant) {
+          modification.pixel.depth_stencil_mode =
+              SpirvShaderTranslator::Modification::DepthStencilMode::kEarlyHint;
+          modifications_out.push_back(modification.value);
+        }
       }
     }
   }
@@ -1047,10 +1167,26 @@ void VulkanPipelineCache::PrepareOfflineShaderInBackground(VulkanShader& shader)
   if (!prepared.is_ucode_analyzed()) {
     prepared.AnalyzeUcode(ucode_disasm_buffer_);
   }
+  // vulkan_offline_vertex_fetch_baked: the game-made shader's own translation, after its template
+  // (draws use the template until this one is ready).
+  VulkanShader* baked = nullptr;
+  if (&prepared != &shader && offline_vertex_fetch_baked_ && !shader.offline_prepared()) {
+    shader.SetOfflinePrepared();
+    shader.offline_preparing().store(true, std::memory_order_release);
+    baked = &shader;
+  }
   if (prepared.offline_prepared() || prepared.offline_preparing().load()) {
     if (&prepared != &shader) {
       REXGPU_INFO("[offline] Game-made vertex shader {:016X}: template {:016X} already prepared",
                   shader.ucode_data_hash(), prepared.ucode_data_hash());
+    }
+    if (baked) {
+      {
+        std::lock_guard<std::mutex> lock(offline_background_mutex_);
+        offline_background_queue_.push_back(baked);
+        StartOfflineBackgroundThreadsLocked();
+      }
+      offline_background_cond_.notify_all();
     }
     return;
   }
@@ -1058,7 +1194,20 @@ void VulkanPipelineCache::PrepareOfflineShaderInBackground(VulkanShader& shader)
   prepared.offline_preparing().store(true, std::memory_order_release);
   {
     std::lock_guard<std::mutex> lock(offline_background_mutex_);
-    offline_background_queue_.push_back(&prepared);
+    if (baked) {
+      offline_background_queue_.push_back(baked);
+    }
+    if (prepared.type() == xenos::ShaderType::kVertex &&
+        REXCVAR_GET(vulkan_offline_background_vertex_first)) {
+      // Before the first queued pixel shader, after the vertex shaders already queued.
+      auto it = std::find_if(offline_background_queue_.begin(), offline_background_queue_.end(),
+                             [](const VulkanShader* queued) {
+                               return queued->type() != xenos::ShaderType::kVertex;
+                             });
+      offline_background_queue_.insert(it, &prepared);
+    } else {
+      offline_background_queue_.push_back(&prepared);
+    }
     StartOfflineBackgroundThreadsLocked();
   }
   offline_background_cond_.notify_all();
@@ -1153,6 +1302,20 @@ void VulkanPipelineCache::WaitForOfflineShaderPreparedSlow(VulkanShader& shader)
       taken = true;
     }
   }
+  if (taken && REXCVAR_GET(vulkan_offline_draw_needed_only)) {
+    // The draw makes the libraries it uses itself (made while playing), the others are made as
+    // draws use them.
+    {
+      std::lock_guard<std::mutex> lock(offline_background_mutex_);
+      shader.offline_preparing().store(false, std::memory_order_release);
+    }
+    offline_background_cond_.notify_all();
+    ++offline_stats_.background_waits;
+    REXGPU_INFO("[offline] A draw needed shader {:016X} before the background reached it: only "
+                "the libraries draws use are made (vulkan_offline_draw_needed_only)",
+                shader.ucode_data_hash());
+    return;
+  }
   if (taken) {
     const uint32_t libraries =
         PrepareOfflineShader(shader, *shader_translator_, ucode_disasm_buffer_, false);
@@ -1214,12 +1377,23 @@ void VulkanPipelineCache::PrepareOfflineLibraries() {
     std::vector<VulkanShader*> stored_shaders = std::move(shaders);
     shaders.clear();
     std::unordered_set<VulkanShader*> shaders_added;
+    size_t baked_count = 0;
     for (VulkanShader* shader : stored_shaders) {
       VulkanShader* template_shader = GetOfflineVertexFetchTemplate(*shader);
       VulkanShader* prepared = template_shader ? template_shader : shader;
       if (shaders_added.insert(prepared).second) {
         shaders.push_back(prepared);
       }
+      // vulkan_offline_vertex_fetch_baked: the stored shader's own translation too.
+      if (template_shader && offline_vertex_fetch_baked_ && shaders_added.insert(shader).second) {
+        shaders.push_back(shader);
+        ++baked_count;
+      }
+    }
+    if (offline_vertex_fetch_baked_) {
+      REXGPU_INFO("[offline] {} stored vertex shaders also prepared with their own vertex layout "
+                  "(vulkan_offline_vertex_fetch_baked)",
+                  baked_count);
     }
     REXGPU_INFO("[offline] Vertex fetch from the system constants: {} stored shaders, {} to prepare, "
                 "{} vertex shader templates, {} vertex shaders with a translation per layout",
