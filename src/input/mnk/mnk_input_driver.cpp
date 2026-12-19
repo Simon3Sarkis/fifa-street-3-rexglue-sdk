@@ -176,6 +176,8 @@ std::atomic<float> pointer_x{0.0f}, pointer_y{0.0f}, pointer_aspect{16.0f / 9.0f
 uint16_t KeyIndex(std::string_view name) {
   const uint16_t idx = static_cast<uint16_t>(rex::ui::ParseVirtualKey(name));
   return idx < 256 ? idx : 0;
+}
+
 // Native mouse aim (TakeMouseLook): filled on the UI thread while captured, drained by the game.
 std::mutex g_look_mutex;
 float g_look_dx = 0.0f;
@@ -236,6 +238,7 @@ bool InjectKey(std::string_view name, bool down) {
   }
   return true;
 }
+
 bool TakeMouseLook(float* dx, float* dy) {
   std::lock_guard lock(g_look_mutex);
   const bool captured = g_mouse_captured.load(std::memory_order_relaxed);
