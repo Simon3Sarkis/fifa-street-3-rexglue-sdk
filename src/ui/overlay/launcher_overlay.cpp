@@ -413,9 +413,10 @@ LauncherDialog::LauncherDialog(ImGuiDrawer* drawer, Window* window, Options opti
                                CheckGameCallback check_game, PlayCallback play, QuitCallback quit)
     : ImGuiDialog(drawer),
       SettingsModel(window, Config{options.settings_path, options.defaults_path,
-                                   options.update_check_cvar, options.in_game, {},
-                                   options.aspect_values, options.aspect_label,
-                                   options.aspect_help}),
+                                   options.update_check_cvar, options.in_game,
+                                   options.reset_gpu_context, options.aspect_values,
+                                   options.aspect_label, options.aspect_help,
+                                   options.apply_aspect_ratio}),
       options_(std::move(options)),
       check_game_(std::move(check_game)),
       play_(std::move(play)),
@@ -429,6 +430,9 @@ LauncherDialog::LauncherDialog(ImGuiDrawer* drawer, Window* window, Options opti
   if (SDL_InitSubSystem(SDL_INIT_GAMEPAD)) {
     pad_opened_ = true;
   }
+  // In game, changes wait for Apply.
+  hold_ = options_.in_game;
+  applied_ = TakeSnapshot();
 }
 
 // The owner destroys the dialog (outside the UI drawer) once Play or Quit has run; Close() isn't
@@ -438,6 +442,52 @@ LauncherDialog::~LauncherDialog() {
   OnClose();
   if (pad_opened_) {
     SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
+  }
+}
+
+void LauncherDialog::AnswerConfirm(bool yes) {
+  const Confirm question = confirm_;
+  confirm_ = Confirm::kNone;
+  confirm_open_ = false;
+  REXLOG_INFO("Options: {} -> {}",
+              question == Confirm::kDefaults ? "restore defaults"
+              : question == Confirm::kApply  ? "apply"
+              : question == Confirm::kQuit   ? "quit with changes"
+                                             : "leave with changes",
+              yes ? "yes" : "no");
+  switch (question) {
+    case Confirm::kApply:
+      if (yes) {
+        ApplyChoices(applied_);
+        applied_ = TakeSnapshot();
+      }
+      break;
+    case Confirm::kDefaults:
+      if (yes) {
+        if (options_.in_game) {
+          LoadDefaults();
+          ApplyChoices(applied_);
+          applied_ = TakeSnapshot();
+        } else {
+          RestoreDefaults();
+        }
+      }
+      break;
+    case Confirm::kLeave:
+    case Confirm::kQuit:
+      if (yes) {
+        ApplyChoices(applied_);
+        applied_ = TakeSnapshot();
+      } else {
+        RestoreSnapshot(applied_);  // unapply: the old choices, as they still are in the game
+        REXLOG_INFO("Options: changes put back");
+      }
+      played_ = true;
+      pending_action_ = question == Confirm::kQuit ? 2 : 1;
+      closing_since_ = ImGui::GetTime();
+      break;
+    case Confirm::kNone:
+      break;
   }
 }
 
@@ -616,6 +666,52 @@ T SettingsModel::Setting(std::string_view name) const {
   }
 }
 
+SettingsModel::Snapshot SettingsModel::TakeSnapshot() const {
+  // The display's three first (ApplyChoices compares them).
+  return {display_index_,         screen_mode_index_,   refresh_index_,         vsync_index_,
+          resolution_index_,      scale_index_,         aspect_index_,          button_pictures_index_,
+          frame_rate_,            smooth_pacing_index_, variable_refresh_index_, async_shaders_index_,
+          upscale_index_,         sharpness_index_,     aniso_index_,           fxaa_index_,
+          fps_index_,             update_check_index_,  vibration_index_,       trigger_index_,
+          light_index_,           nintendo_index_,      deadzone_index_,        hd_haptics_index_,
+          volume_index_,          speakers_index_};
+}
+
+void SettingsModel::RestoreSnapshot(const Snapshot& snapshot) {
+  int* fields[] = {&display_index_,         &screen_mode_index_,   &refresh_index_,
+                   &vsync_index_,           &resolution_index_,    &scale_index_,
+                   &aspect_index_,          &button_pictures_index_, &frame_rate_,
+                   &smooth_pacing_index_,   &variable_refresh_index_, &async_shaders_index_,
+                   &upscale_index_,         &sharpness_index_,     &aniso_index_,
+                   &fxaa_index_,            &fps_index_,           &update_check_index_,
+                   &vibration_index_,       &trigger_index_,       &light_index_,
+                   &nintendo_index_,        &deadzone_index_,      &hd_haptics_index_,
+                   &volume_index_,          &speakers_index_};
+  static_assert(std::size(fields) == 26);
+  if (snapshot.size() != std::size(fields)) {
+    return;
+  }
+  for (size_t i = 0; i < std::size(fields); ++i) {
+    *fields[i] = snapshot[i];
+  }
+}
+
+void SettingsModel::ApplyChoices(const Snapshot& applied) {
+  const bool hold = hold_;
+  hold_ = false;
+  const Snapshot now = TakeSnapshot();
+  if (applied.size() != now.size() || !std::equal(now.begin(), now.begin() + 3, applied.begin())) {
+    ApplyDisplay();
+  }
+  ApplyLive();
+  if (!config_.update_check_cvar.empty()) {
+    rex::cvar::SetFlagByName(config_.update_check_cvar, update_check_index_ ? "true" : "false");
+  }
+  SaveAll();
+  hold_ = hold;
+  REXLOG_INFO("Options: changes applied");
+}
+
 void SettingsModel::RestoreDefaults() {
   LoadDefaults();
   ApplyLive();
@@ -680,6 +776,9 @@ void SettingsModel::LoadDefaults() {
 }
 
 void SettingsModel::ApplyLive() {
+  if (hold_) {
+    return;
+  }
   const auto& level = kSharpness[std::clamp(sharpness_index_, 0, int(std::size(kSharpness)) - 1)];
   const std::string_view effect = kUpscalers[upscale_index_].cvar;
   // Sharpening first, so the filter switch below already paints with it. Only the active
@@ -926,15 +1025,24 @@ void LauncherDialog::PollPicker() {
   }
 }
 
-void SettingsModel::ApplyDisplay() {
-  std::string monitor = std::to_string(display_index_ + 1);
-  std::string mode = screen_mode_index_ == 2 ? "exclusive" : "borderless";
-  std::string refresh = "0";
+void SettingsModel::DisplayValues(std::string& monitor, std::string& mode, std::string& refresh,
+                                  std::string& fullscreen) const {
+  monitor = std::to_string(display_index_ + 1);
+  mode = screen_mode_index_ == 2 ? "exclusive" : "borderless";
+  refresh = "0";
   const auto& rates = displays_[display_index_].refresh_rates;
   if (screen_mode_index_ == 2 && refresh_index_ > 0 && refresh_index_ <= int(rates.size())) {
     refresh = fmt::format("{:.3f}", rates[refresh_index_ - 1]);
   }
-  std::string fullscreen = screen_mode_index_ != 0 ? "true" : "false";
+  fullscreen = screen_mode_index_ != 0 ? "true" : "false";
+}
+
+void SettingsModel::ApplyDisplay() {
+  if (hold_) {
+    return;
+  }
+  std::string monitor, mode, refresh, fullscreen;
+  DisplayValues(monitor, mode, refresh, fullscreen);
   auto apply = [monitor, mode, refresh, fullscreen, window = window_]() {
     rex::cvar::SetFlagByName("monitor", monitor);
     rex::cvar::SetFlagByName("fullscreen_mode", mode);
@@ -977,6 +1085,19 @@ void SettingsModel::SaveForNextStart() {
   }
   const bool vsync = vsync_index_ == 1;
   const int scale = scale_index_ + 1;
+  // The display as chosen: ApplyDisplay sets those cvars a moment later, on the UI thread, so their
+  // values here may still be the old ones (a new screen mode was applied but not kept).
+  {
+    std::string monitor, mode, refresh, fullscreen;
+    DisplayValues(monitor, mode, refresh, fullscreen);
+    // monitor 0 (the primary display) stays 0 while the first display is chosen.
+    if (!(rex::cvar::Query<int32_t>("monitor") <= 0 && display_index_ == 0)) {
+      table.insert_or_assign("monitor", int64_t(std::atoi(monitor.c_str())));
+    }
+    table.insert_or_assign("fullscreen", fullscreen == "true");
+    table.insert_or_assign("fullscreen_mode", mode);
+    table.insert_or_assign("fullscreen_refresh_rate", std::strtod(refresh.c_str(), nullptr));
+  }
   table.insert_or_assign("vulkan_allow_present_mode_immediate", !vsync);
   table.insert_or_assign("vulkan_allow_present_mode_mailbox", !vsync);
   table.insert_or_assign("resolution", std::string(kResolutions[resolution_index_].resolution));
@@ -1067,6 +1188,16 @@ void SettingsModel::SaveForNextStart() {
       Window* window = window_;
       window->app_context().CallInUIThreadDeferred([window]() { window->ReconnectPresenter(); });
     }
+  }
+  // Speakers and DualSense haptics apply now too: their change callbacks reopen the sound output
+  // (sdl_audio_driver) and attach or detach the pad's haptics (dualsense_haptics).
+  if (rex::cvar::Query<bool>("audio_force_stereo") != (speakers_index_ == 0)) {
+    rex::cvar::SetFlagByName("audio_force_stereo", speakers_index_ == 0 ? "true" : "false");
+    REXLOG_INFO("Options: speakers {} applied now", speakers_index_ == 0 ? "stereo" : "5.1");
+  }
+  if (has_controls_ && rex::cvar::GetFlagInfo("hid_dualsense_hd_haptics") &&
+      rex::cvar::Query<bool>("hid_dualsense_hd_haptics") != (hd_haptics_index_ == 1)) {
+    rex::cvar::SetFlagByName("hid_dualsense_hd_haptics", hd_haptics_index_ == 1 ? "true" : "false");
   }
 }
 
@@ -1196,7 +1327,6 @@ void LauncherDialog::PollGamepad(ImGuiIO& io) {
   };
   button(ImGuiKey_GamepadFaceDown, confirm);
   button(ImGuiKey_GamepadFaceRight, back);
-  button(ImGuiKey_GamepadFaceLeft, SDL_GAMEPAD_BUTTON_WEST);
   button(ImGuiKey_GamepadFaceUp, SDL_GAMEPAD_BUTTON_NORTH);
   button(ImGuiKey_GamepadDpadUp, SDL_GAMEPAD_BUTTON_DPAD_UP);
   button(ImGuiKey_GamepadDpadDown, SDL_GAMEPAD_BUTTON_DPAD_DOWN);
@@ -1209,6 +1339,14 @@ void LauncherDialog::PollGamepad(ImGuiIO& io) {
     close_requested_ = true;
   }
   pad_b_was_down_ = b_down;
+  // X (the left face button): Apply, in game. Not passed to ImGui (its X holds for window
+  // switching).
+  const bool x_down = SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_WEST);
+  if (options_.in_game && x_down && !pad_x_was_down_ &&
+      !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId)) {
+    apply_requested_ = true;
+  }
+  pad_x_was_down_ = x_down;
   // Start + Back closes the in-game menu here too: while the game is paused it doesn't poll the
   // controller, so the input system's own chord detection is idle.
   const bool chord_down = SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_START) &&
@@ -1265,9 +1403,9 @@ bool LauncherDialog::DrawCombo(const char* id, int& index, const std::vector<Cho
                                 : ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))) {
     hot_row_next_ = current_row_;
   }
-  // Left / right change the value at once, as in the game's own menus (A opens the list).
-  if (!open && enabled && choices.size() > 1 && ImGui::IsItemFocused() &&
-      ImGui::GetIO().NavVisible) {
+  // Left / right change the value at once, as in the game's own menus (A opens the list). Any focused
+  // row: a first d-pad press, before ImGui shows its focus highlight, counts too.
+  if (!open && enabled && choices.size() > 1 && ImGui::IsItemFocused()) {
     const bool left = ImGui::IsKeyPressed(ImGuiKey_LeftArrow, true) ||
                       ImGui::IsKeyPressed(ImGuiKey_GamepadDpadLeft, true) ||
                       ImGui::IsKeyPressed(ImGuiKey_GamepadLStickLeft, true);
@@ -1322,8 +1460,19 @@ std::vector<SettingsModel::ResolutionOption> SettingsModel::ResolutionOptions() 
     }
   }
   const int presets = has_render_height_ ? int(std::size(kResolutions)) : kFirstLowEndResolution;
+  // In game with a GPU state rebuild: only the sizes of the mode the game runs in. A render scale
+  // applies at once; another mode can't (the game sets up its buffers for its mode at start).
+  const bool running_mode_only = config_.in_game && bool(config_.reset_gpu_context);
+  const std::string running_resolution =
+      running_mode_only ? rex::cvar::Query<std::string>("resolution") : std::string();
+  const int running_height =
+      running_mode_only && has_render_height_ ? rex::cvar::Query<int32_t>("render_height") : 0;
   std::vector<ResolutionOption> out;
   for (int p = 0; p < presets; ++p) {
+    if (running_mode_only && (running_resolution != kResolutions[p].resolution ||
+                              (has_render_height_ && running_height != kResolutions[p].render_height))) {
+      continue;
+    }
     // Low-end sizes only at 1x: scaled up they are just a slower way to an existing size.
     const int max_scale = p >= kFirstLowEndResolution ? 1 : kMaxRenderScale;
     for (int scale = 1; scale <= max_scale; ++scale) {
@@ -1515,7 +1664,7 @@ std::vector<SettingsModel::Row> SettingsModel::Rows() const {
     add("Graphics", "resolution", "Resolution",
         "The size everything is drawn at, menus too. 1280 x 720 as on the console; the smallest "
         "sizes are for weak GPUs.",
-        true, std::move(sizes), selected);
+        !(config_.in_game && config_.reset_gpu_context), std::move(sizes), selected);
   }
   {
     frame_rate_rows_ = FrameRates();
@@ -1562,13 +1711,13 @@ std::vector<SettingsModel::Row> SettingsModel::Rows() const {
         false, std::move(volumes), volume_index_);
   }
   add("Audio", "speakers", "Speakers",
-      "Stereo: the game's 5.1 mix folded to two channels. Surround: its own 5.1 mix.", true,
+      "Stereo: the game's 5.1 mix folded to two channels. Surround: its own 5.1 mix.", false,
       {"Stereo", "Surround 5.1"}, speakers_index_);
   if (has_controls_) {
     add("Audio", "hd_haptics", "DualSense haptics",
         "HD haptics on the DualSense's voice coils; needs renhdrum.dll beside the game "
         "(Windows, Steam Input off).",
-        true, {"Off", "On"}, hd_haptics_index_);
+        false, {"Off", "On"}, hd_haptics_index_);
   }
 
   // Controller.
@@ -1722,7 +1871,9 @@ void LauncherDialog::OnDraw(ImGuiIO& io) {
     const int action = pending_action_;
     pending_action_ = 0;
     if (action == 1) {
-      SaveAll();
+      if (!options_.in_game) {
+        SaveAll();  // in game the choices were applied (or put back) when leaving was asked
+      }
       PlayCallback play_callback = play_;
       std::filesystem::path game = game_path_;
       if (play_callback) {
@@ -1917,7 +2068,8 @@ void LauncherDialog::OnDraw(ImGuiIO& io) {
     if (hot) {
       ImGui::PopStyleColor();
     }
-    if (options_.in_game && applies != Applies::kNone) {
+    // In game every change waits for Apply: only rows that still need a restart are tagged.
+    if (options_.in_game && applies == Applies::kRestart) {
       ImGui::SameLine(ImGui::GetCursorStartPos().x + 192.0f * s);
       ImGui::PushFont(font_display, (condensed ? 17.0f : 12.0f) * s);
       const bool now = applies == Applies::kNow;
@@ -2126,7 +2278,7 @@ void LauncherDialog::OnDraw(ImGuiIO& io) {
         }
       }
       row_label(config_.aspect_label.empty() ? "Aspect ratio" : config_.aspect_label.c_str(),
-                Applies::kRestart);
+                config_.apply_aspect_ratio ? Applies::kNow : Applies::kRestart);
       int row = AspectRow();
       if (DrawCombo("##aspect", row, aspects, true, field_w)) {
         aspect_index_ = aspect_rows_[std::clamp(row, 0, int(aspect_rows_.size()) - 1)];
@@ -2158,7 +2310,8 @@ void LauncherDialog::OnDraw(ImGuiIO& io) {
       }
     }
     int pick = std::max(selected, 0);
-    row_label("Resolution", Applies::kRestart);
+    row_label("Resolution",
+              config_.reset_gpu_context ? Applies::kNow : Applies::kRestart);
     if (DrawCombo("##resolution", pick, resolutions, true, field_w)) {
       resolution_index_ = options[pick].preset;
       scale_index_ = options[pick].scale - 1;
@@ -2211,7 +2364,7 @@ void LauncherDialog::OnDraw(ImGuiIO& io) {
       frame_rates.push_back({std::move(label), std::move(tip)});
     }
     int rate_index = FrameRateIndex();
-    row_label("Frame rate", Applies::kRestart);
+    row_label("Frame rate", Applies::kNow);
     if (DrawCombo("##framerate", rate_index, frame_rates, true, field_w)) {
       frame_rate_ = rates[rate_index];
     }
@@ -2296,7 +2449,7 @@ void LauncherDialog::OnDraw(ImGuiIO& io) {
         ApplyLive();
       }
     }
-    row_label("Speakers", Applies::kRestart);
+    row_label("Speakers", Applies::kNow);
     DrawCombo("##speakers", speakers_index_,
               {{"Stereo (original)", "Two channels: the game's 5.1 mix folded down, for speakers "
                                      "and headphones."},
@@ -2375,7 +2528,7 @@ void LauncherDialog::OnDraw(ImGuiIO& io) {
       ApplyLive();
     }
     const std::string haptics_now = "Now: " + rex::input::sdl::HapticsStatus();
-    row_label("HD haptics", Applies::kRestart);
+    row_label("HD haptics", Applies::kNow);
     DrawCombo("##hdhaptics", hd_haptics_index_,
               {{"Off", "DualSense HD haptics off: standard rumble on every controller.\n" + haptics_now},
                {"DualSense (needs renhdrum.dll)",
@@ -2460,7 +2613,8 @@ void LauncherDialog::OnDraw(ImGuiIO& io) {
                       {{"Off", "Checks only when you press Check now."},
                        {"On", "Asks GitHub once at each start whether a newer version is out. "
                               "Nothing is downloaded until you press Update."}},
-                      true, field_w)) {
+                      true, field_w) &&
+            !options_.in_game) {  // in game: with Apply
           rex::cvar::SetFlagByName(options_.update_check_cvar,
                                    update_check_index_ ? "true" : "false");
         }
@@ -2505,41 +2659,64 @@ void LauncherDialog::OnDraw(ImGuiIO& io) {
 
   // Buttons.
   ImGui::Dummy(ImVec2(0, 16.0f * s));
-  const float play_w = 220.0f * s;
-  const float quit_w = (options_.in_game ? 170.0f : 140.0f) * s;
+  const float play_w = (options_.in_game ? 210.0f : 220.0f) * s;
+  const float quit_w = (options_.in_game ? 150.0f : 140.0f) * s;
   const float button_h = 54.0f * s;
-  // Restore defaults, on the left: a first press asks, a second (within 4 s) restores.
+  const bool in_game = options_.in_game;
+  const bool pending = HasPendingChanges();
+  // Restore defaults, on the left (asks first); in game APPLY beside it (asks first; X or F too).
   {
-    const double now = ImGui::GetTime();
-    const bool armed = now < defaults_armed_until_;
     ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0, 0, 0, 0));
     ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(kInk.x, kInk.y, kInk.z, 0.18f));
     ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(kInk.x, kInk.y, kInk.z, 0.28f));
-    ImGui::PushStyleColor(ImGuiCol_Text, armed ? kAccent : kText);
+    ImGui::PushStyleColor(ImGuiCol_Text, kText);
     ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, button_h * 0.5f);
     ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 2.0f * s);
-    ImGui::PushStyleColor(ImGuiCol_Border, armed ? kAccent : kInk);
-    ImGui::PushFont(font_display, (condensed ? 24.0f : 16.0f) * s);
-    const float defaults_w = 230.0f * s;
-    if (ImGui::Button(armed ? "PRESS AGAIN TO RESTORE###defaults" : "RESTORE DEFAULTS###defaults",
-                      ImVec2(defaults_w, button_h)) &&
-        !played_) {
-      if (armed) {
-        defaults_armed_until_ = -1.0;
-        RestoreDefaults();
-      } else {
-        defaults_armed_until_ = now + 4.0;
-      }
+    ImGui::PushStyleColor(ImGuiCol_Border, kInk);
+    ImGui::PushFont(font_display, (condensed ? (in_game ? 22.0f : 24.0f) : 16.0f) * s);
+    const float defaults_w = (in_game ? 196.0f : 230.0f) * s;
+    if (ImGui::Button("RESTORE DEFAULTS###defaults", ImVec2(defaults_w, button_h)) && !played_) {
+      confirm_ = Confirm::kDefaults;
     }
-    if (ImGui::IsItemHovered() && !armed) {
-      ImGui::SetTooltip("Every setting back to how the port ships (the display and the game "
-                        "location stay). Press twice.");
+    if (ImGui::IsItemHovered()) {
+      ImGui::SetTooltip("Every setting back to how the port ships. Asks first.");
     }
     ImGui::PopFont();
     ImGui::PopStyleColor();
     ImGui::PopStyleVar(2);
     ImGui::PopStyleColor(4);
     ImGui::SameLine();
+    if (in_game) {
+      ImGui::BeginDisabled(!pending);
+      ImGui::PushStyleColor(ImGuiCol_Button, kAccent);
+      ImGui::PushStyleColor(ImGuiCol_ButtonHovered, kAccentHover);
+      ImGui::PushStyleColor(ImGuiCol_ButtonActive, kAccentHover);
+      ImGui::PushStyleColor(ImGuiCol_Text, kTextLight);
+      ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, button_h * 0.5f);
+      ImGui::PushFont(font_display, (condensed ? 28.0f : 19.0f) * s);
+      if (ImGui::Button("APPLY (X)###apply", ImVec2(140.0f * s, button_h)) && !played_) {
+        apply_requested_ = true;
+      }
+      ImGui::PopFont();
+      ImGui::PopStyleVar();
+      ImGui::PopStyleColor(4);
+      ImGui::EndDisabled();
+      ImGui::SameLine();
+    }
+  }
+  if (in_game && !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId)) {
+    if (ImGui::IsKeyPressed(ImGuiKey_F, false)) {
+      apply_requested_ = true;
+    }
+    if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
+      close_requested_ = true;
+    }
+  }
+  if (apply_requested_) {
+    apply_requested_ = false;
+    if (pending && confirm_ == Confirm::kNone && !played_) {
+      confirm_ = Confirm::kApply;
+    }
   }
   ImGui::SetCursorPosX(ImGui::GetStyle().WindowPadding.x + content_w - play_w - quit_w -
                        ImGui::GetStyle().ItemSpacing.x);
@@ -2548,12 +2725,16 @@ void LauncherDialog::OnDraw(ImGuiIO& io) {
   ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.34f, 0.26f, 0.19f, 0.95f));
   ImGui::PushStyleColor(ImGuiCol_Text, kTextLight);
   ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, button_h * 0.5f);
-  ImGui::PushFont(font_display, (condensed ? 28.0f : 19.0f) * s);
+  ImGui::PushFont(font_display, (condensed ? (options_.in_game ? 25.0f : 28.0f) : 19.0f) * s);
   if (ImGui::Button(options_.in_game ? "QUIT GAME" : "QUIT", ImVec2(quit_w, button_h)) &&
       !played_) {
-    played_ = true;
-    pending_action_ = 2;
-    closing_since_ = ImGui::GetTime();
+    if (pending) {
+      confirm_ = Confirm::kQuit;
+    } else {
+      played_ = true;
+      pending_action_ = 2;
+      closing_since_ = ImGui::GetTime();
+    }
   }
   ImGui::PopFont();
   ImGui::PopStyleVar();
@@ -2598,8 +2779,8 @@ void LauncherDialog::OnDraw(ImGuiIO& io) {
   ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + content_w);
   if (options_.in_game) {
     const std::string footer = fmt::format(
-        "{}NOW: changes at once. RESTART: the next time the game starts. Tabs: LB / RB or "
-        "PgUp / PgDn. Close: B, Esc, F1 or Start + Back.",
+        "{}Changes apply with APPLY: X, F or the button. RESTART: the next time the game starts. "
+        "Tabs: LB / RB or PgUp / PgDn. Close: B, Esc or Start + Back.",
         options_.in_game_note.empty() ? std::string() : options_.in_game_note + " ");
     ImGui::TextUnformatted(footer.c_str());
   } else {
@@ -2612,6 +2793,126 @@ void LauncherDialog::OnDraw(ImGuiIO& io) {
   ImGui::PopStyleColor();
   ImGui::PopFont();
 
+  // Leaving (B, Esc, Start + Back, BACK TO GAME) with changes not applied asks first.
+  if (close_requested_) {
+    close_requested_ = false;
+    play = true;
+  }
+  if (play && play_enabled && !played_ && pending) {
+    play = false;
+    if (confirm_ == Confirm::kNone) {
+      confirm_ = Confirm::kLeave;
+    }
+  }
+
+  // The question: YES / NO (A on the focused one, Y / N keys); B or Esc closes it unanswered.
+  if (confirm_ != Confirm::kNone) {
+    if (!confirm_open_) {
+      ImGui::OpenPopup("###confirm");
+      confirm_open_ = true;
+      confirm_armed_ = false;
+    }
+    ImGui::SetNextWindowPos(ImVec2(display.x * 0.5f, display.y * 0.5f), ImGuiCond_Always,
+                            ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowSize(ImVec2(std::min(display.x - 32.0f * s, 560.0f * s), 0.0f));
+    ImGui::PushStyleColor(ImGuiCol_ModalWindowDimBg, ImVec4(0.0f, 0.0f, 0.0f, 0.45f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(32.0f * s, 26.0f * s));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 14.0f * s);
+    if (ImGui::BeginPopupModal("###confirm", nullptr,
+                               ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoMove |
+                                   ImGuiWindowFlags_NoSavedSettings |
+                                   ImGuiWindowFlags_AlwaysAutoResize)) {
+      const bool defaults = confirm_ == Confirm::kDefaults;
+      ImGui::PushFont(font_display, (condensed ? 32.0f : 22.0f) * s);
+      ImGui::TextUnformatted(caps(defaults ? "Restore the default settings?"
+                                           : "Apply these settings?")
+                                 .c_str());
+      ImGui::PopFont();
+      const char* body =
+          defaults ? "Every setting goes back to how the port ships."
+          : confirm_ == Confirm::kApply
+              ? "The changed settings take effect now."
+              : "Some changes aren't applied yet. No puts the old settings back.";
+      ImGui::PushStyleColor(ImGuiCol_Text, kTextDim);
+      ImGui::PushTextWrapPos(0.0f);
+      ImGui::TextUnformatted(body);
+      ImGui::PopTextWrapPos();
+      ImGui::PopStyleColor();
+      ImGui::Dummy(ImVec2(0, 10.0f * s));
+      const float answer_w = 150.0f * s;
+      ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, button_h * 0.5f);
+      ImGui::PushFont(font_display, (condensed ? 28.0f : 19.0f) * s);
+      ImGui::PushStyleColor(ImGuiCol_Button, kAccent);
+      ImGui::PushStyleColor(ImGuiCol_ButtonHovered, kAccentHover);
+      ImGui::PushStyleColor(ImGuiCol_ButtonActive, kAccentHover);
+      ImGui::PushStyleColor(ImGuiCol_Text, kTextLight);
+      // Left / right (d-pad, stick, arrows) pick YES or NO; A / Enter on the picked one answers.
+      int focus = ImGui::IsWindowAppearing() ? 0 : -1;
+      if (ImGui::IsKeyPressed(ImGuiKey_GamepadDpadLeft, false) ||
+          ImGui::IsKeyPressed(ImGuiKey_GamepadLStickLeft, false) ||
+          ImGui::IsKeyPressed(ImGuiKey_LeftArrow, false)) {
+        focus = 0;
+      } else if (ImGui::IsKeyPressed(ImGuiKey_GamepadDpadRight, false) ||
+                 ImGui::IsKeyPressed(ImGuiKey_GamepadLStickRight, false) ||
+                 ImGui::IsKeyPressed(ImGuiKey_RightArrow, false)) {
+        focus = 1;
+      }
+      if (focus == 0) {
+        ImGui::SetKeyboardFocusHere();
+      }
+      bool yes = ImGui::Button("YES###yes", ImVec2(answer_w, button_h));
+      if (ImGui::IsWindowAppearing()) {
+        ImGui::SetItemDefaultFocus();
+      }
+      ImGui::PopStyleColor(4);
+      ImGui::SameLine();
+      ImGui::PushStyleColor(ImGuiCol_Button, kInk);
+      ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.34f, 0.26f, 0.19f, 0.95f));
+      ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.34f, 0.26f, 0.19f, 0.95f));
+      ImGui::PushStyleColor(ImGuiCol_Text, kTextLight);
+      if (focus == 1) {
+        ImGui::SetKeyboardFocusHere();
+      }
+      bool no = ImGui::Button("NO###no", ImVec2(answer_w, button_h));
+      ImGui::PopStyleColor(4);
+      ImGui::PopFont();
+      ImGui::PopStyleVar();
+      // Only once every answer key is up again: the B / Esc / A that asked would answer it at once
+      // (the pad's presses reach ImGui a frame after this menu sees them).
+      if (!confirm_armed_) {
+        confirm_armed_ = true;
+        for (ImGuiKey key : {ImGuiKey_GamepadFaceDown, ImGuiKey_GamepadFaceRight, ImGuiKey_Escape,
+                             ImGuiKey_Enter, ImGuiKey_KeypadEnter, ImGuiKey_Space, ImGuiKey_Y,
+                             ImGuiKey_N}) {
+          confirm_armed_ = confirm_armed_ && !ImGui::IsKeyDown(key);
+        }
+        confirm_armed_ = confirm_armed_ && !pad_b_was_down_;  // the pad's back button, read from SDL
+      }
+      const bool fresh = confirm_armed_;
+      yes = fresh && (yes || ImGui::IsKeyPressed(ImGuiKey_Y, false));
+      no = fresh && (no || ImGui::IsKeyPressed(ImGuiKey_N, false));
+      const bool cancel = fresh && !yes && !no &&
+                          (ImGui::IsKeyPressed(ImGuiKey_Escape, false) ||
+                           ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false));
+      if (yes || no || cancel) {
+        ImGui::CloseCurrentPopup();
+        if (cancel) {
+          confirm_ = Confirm::kNone;
+          confirm_open_ = false;
+        } else {
+          AnswerConfirm(yes);
+        }
+      }
+      ImGui::EndPopup();
+    } else {
+      // Closed some other way (ImGui): as unanswered.
+      confirm_ = Confirm::kNone;
+      confirm_open_ = false;
+    }
+    ImGui::PopStyleVar(2);
+    ImGui::PopStyleColor();
+  }
+
   ImGui::End();
   ImGui::PopFont();
   ImGui::PopStyleColor(20);
@@ -2623,10 +2924,6 @@ void LauncherDialog::OnDraw(ImGuiIO& io) {
   hot_row_next_ = -1;
   current_row_ = -1;
 
-  if (close_requested_) {
-    close_requested_ = false;
-    play = true;
-  }
   if (play && play_enabled && !played_) {
     // Slide out first; the next frames run Play / Back to game (see the top of OnDraw).
     played_ = true;

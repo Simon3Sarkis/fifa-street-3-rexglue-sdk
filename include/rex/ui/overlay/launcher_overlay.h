@@ -72,6 +72,16 @@ class SettingsModel {
   // Saves the choices to the player's settings file.
   void SaveAll();
 
+  // Pending changes, for menus with an Apply step: every choice as it stands now (not applied).
+  using Snapshot = std::vector<int>;
+  Snapshot TakeSnapshot() const;
+  // Puts the choices back as they were in `snapshot`; nothing is applied (unapply on "No").
+  void RestoreSnapshot(const Snapshot& snapshot);
+  // Applies every choice now and saves them: the display (when it differs from `applied`, the
+  // choices as they were last applied), the live options, and what SaveAll applies in the game
+  // (frame rate, render scale, picture shape, vsync, speakers, haptics).
+  void ApplyChoices(const Snapshot& applied);
+
  protected:
   struct Choice {
     std::string label;
@@ -79,12 +89,18 @@ class SettingsModel {
   };
 
   void LoadFromSettings();
+  // While set, ApplyDisplay / ApplyLive change nothing: the in-game menu holds changes until
+  // Apply (ApplyChoices).
+  bool hold_ = false;
   // The default choices (shipped file, else built-in), loaded but not applied.
   void LoadDefaults();
   // A setting as LoadFromSettings sees it: the cvar, or its default while RestoreDefaults runs.
   template <typename T>
   T Setting(std::string_view name) const;
   void ApplyDisplay();
+  // The display cvars' values for the current choices.
+  void DisplayValues(std::string& monitor, std::string& mode, std::string& refresh,
+                     std::string& fullscreen) const;
   // The options that change while the game runs (upscaling filter, sharpening, texture
   // filtering, FXAA, FPS counter, controller, volume): set their cvars now.
   void ApplyLive();
@@ -218,6 +234,11 @@ class LauncherDialog final : public ImGuiDialog, public SettingsModel {
     std::vector<std::string> aspect_values;
     std::string aspect_label;
     std::string aspect_help;
+    // In game, as SettingsModel::Config: rebuild the GPU's host state (a new render scale then
+    // applies at once; the Resolution list keeps to the game's running mode) and apply a new
+    // picture shape now. Unset: those rows apply at the next start.
+    std::function<bool()> reset_gpu_context;
+    std::function<void()> apply_aspect_ratio;
   };
   using CheckGameCallback = std::function<GameCheck(const std::filesystem::path&)>;
   using PlayCallback = std::function<void(const std::filesystem::path& game_path)>;
@@ -259,7 +280,6 @@ class LauncherDialog final : public ImGuiDialog, public SettingsModel {
 
   int tab_ = 0;                // Display, Graphics, Performance, Audio, Controls, Updates
   int tab_request_ = -1;       // tab to select on the next frame (LB / RB, PgUp / PgDn)
-  double defaults_armed_until_ = -1.0;  // first press of Restore defaults: a second confirms
   // The controller driving the menu: its family picks the confirm glyph.
   enum class PadFamily { kXbox, kPlayStation, kNintendo };
   PadFamily pad_family_ = PadFamily::kXbox;
@@ -276,6 +296,18 @@ class LauncherDialog final : public ImGuiDialog, public SettingsModel {
   bool pad_lb_was_down_ = true;
   bool pad_rb_was_down_ = true;
   bool close_requested_ = false;
+  // In game: changes wait for Apply (X, F or the APPLY button), which asks first. Leaving with
+  // changes asks the same question (No puts the old choices back); Restore defaults asks too.
+  enum class Confirm { kNone, kApply, kLeave, kQuit, kDefaults };
+  Confirm confirm_ = Confirm::kNone;
+  bool confirm_open_ = false;  // the popup for confirm_ has been opened
+  bool confirm_armed_ = false;  // every answer key was up since it opened
+  Snapshot applied_;           // the choices as last applied
+  bool HasPendingChanges() const { return options_.in_game && TakeSnapshot() != applied_; }
+  bool apply_requested_ = false;  // X pressed
+  bool pad_x_was_down_ = true;
+  // Runs once the question is answered: Yes / No.
+  void AnswerConfirm(bool yes);
 
   // Look: open / close animation and the highlighted row (the game's red pill).
   double open_time_ = -1.0;
