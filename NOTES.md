@@ -213,26 +213,28 @@ Draw passes (Main+Depth+NoPS, us/frame, average of 120-frame samples). Repeatabl
 
 ### The remaining GPU cost (night 2026-12-19, RTX 4090 at 3x, KC test copy, `overlay_cost` script)
 
-Main passes (us/frame; `gpu_buckets.py` splits gpu_phases by pass). Stock S9 / S10 are the earlier stock runs.
+Main color passes only (us/frame, `gpu_buckets.py`: gpu_phases split by pass), input clock from the first poll.
 
-| phase | stock S9 / S10 | offline pgA / pgA2 / pgA3 | offline + param gen variants pgB3 |
-|---|---|---|---|
-| title | 1,088-1,138 | 1,138 / 1,148 / 1,179 | 1,147 |
-| menu | 670-709 | 752 / 780 / 775 | 777 |
-| movie | 755-797 | 816 / 819 / 817 | 817 |
-| cutscene | 848-891 | 808 / 811 / 810 | 808 |
+| phase | stock stS5 | offline pgA3 | offline, no draw-time vertex fetch vfV5 | offline + param gen variants pgB3 |
+|---|---|---|---|---|
+| title | 1,079 | 1,179 (+9.3%) | 1,153 (+6.9%) | 1,147 |
+| menu | 719 | 775 (+7.8%) | 751 (+4.5%) | 777 |
+| movie | 753 | 817 (+8.5%) | 783 (+4.0%) | 817 |
+| cutscene | 747 | 810 (+8.4%) | 779 (+4.3%) | 808 |
 
-- Only the main color passes cost more (title +6-8%, menu +10-15%, movie +7%); depth-only and no-pixel-shader
-  passes are the same as stock. So it's in draws with a pixel shader.
-- Tried and measured, no gain: `vulkan_offline_param_gen_variants` (58252812, reverted in 2dfc248c). It also
-  prepared every pixel shader without the per-draw pixel parameter branch and the input count branch, taken by
-  draws that need neither (5,223 -> 8,427 libraries, 21 s more cold preparation). pgB3 against pgA3, same lock
-  hold: title 1,147 / 1,179, menu 777 / 775, movie 817 / 817, cutscene 808 / 810, inside the run-to-run spread.
-  An earlier pair (pgB2 / pgA2) seemed to show -8% / -10%, but in that run every copy and upload bucket was also
-  +20-60% (something else on the GPU), so it doesn't count; `run_locked.ps1` now logs the GPU's load and clocks
-  before each run and waits for the previous game process to end.
-- Left as candidates (not measured): the offline vertex shader and its geometry shader pass on every interpolator
-  up to the last the vertex shader writes (stock: only those the pixel shader reads), so rectangle-list sprites,
-  expanded by the geometry shader, write more per vertex; the libraries' pipeline layouts with independent sets.
+- Depth-only and no-pixel-shader passes cost the same as stock; only draws with a pixel shader cost more.
+- The draw-time vertex fetch (`vulkan_offline_vertex_fetch`) is about 30-35 us of it (3-5 points). Off, the
+  menu had a 3.5 s pipeline hitch (a translation per vertex layout), so it stays on.
+- Tried and measured, no gain: `vulkan_offline_param_gen_variants` (58252812, reverted in 2dfc248c), every
+  pixel shader also prepared without the per-draw pixel parameter and input count branches, taken by draws that
+  need neither (5,223 -> 8,427 libraries, 21 s more cold preparation): pgB3 against pgA3 in the same lock hold,
+  inside the run-to-run spread (title 1,138-1,179 over three offline runs). An earlier pair (pgB2 / pgA2) seemed
+  to show -8% / -10%, but every copy and upload bucket of that run was +20-60% too (something else on the GPU);
+  `run_locked.ps1` now logs the GPU's load and clocks before each run and waits for the last game process.
+- The other 4-7 points, candidates not measured: the offline vertex shader and its geometry shader pass on every
+  interpolator up to the last the vertex shader writes (stock: only those the pixel shader reads), so
+  rectangle-list sprites, expanded by the geometry shader, write more per vertex; the libraries' pipeline layouts
+  with independent sets. Neither has a switch to measure it with; trimming the interpolators would need the
+  pre-rasterization libraries per pixel shader input count (more libraries, or links made while playing).
 - `--dump_shaders` ends this build at start (exit 0xC0000409, stock and offline both, right after "Initializing
   shader storage"), so the SPIR-V of the two paths wasn't compared. Not looked into.
