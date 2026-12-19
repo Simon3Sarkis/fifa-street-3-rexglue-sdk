@@ -593,25 +593,17 @@ void SpirvShaderTranslator::ProcessVertexFetchInstructionRuntime(
                            address_full);
   builder_->createStore(address, var_main_vfetch_address_);
 
-  // Load 4 words from the offset (the largest format) and swap their endianness.
+  // The words are loaded in each format's case, only as many as the format has (a vertex layout
+  // is mostly 1-word formats), and their endianness swapped.
   address = builder_->createBinOp(spv::OpIAdd, type_int_, address, bits_s(word_2, 8, 23));
-  spv::Id loaded_words[4];
-  for (int32_t i = 0; i < 4; ++i) {
-    loaded_words[i] = LoadUint32FromSharedMemory(
-        i ? builder_->createBinOp(spv::OpIAdd, type_int_, address, int_const(i)) : address);
-  }
-  id_vector_temp_.clear();
-  id_vector_temp_.insert(id_vector_temp_.cend(), loaded_words, loaded_words + 4);
-  spv::Id words = builder_->createCompositeConstruct(type_uint4_, id_vector_temp_);
-  words = EndianSwap32Uint(
-      words, builder_->createBinOp(spv::OpBitwiseAnd, type_uint_, fetch_constant_word_1,
-                                   uint_const(0b11)));
-  spv::Id word_values[4];
-  spv::Id word_values_signed[4];
-  for (uint32_t i = 0; i < 4; ++i) {
-    word_values[i] = builder_->createCompositeExtract(words, type_uint_, i);
-    word_values_signed[i] = builder_->createUnaryOp(spv::OpBitcast, type_int_, word_values[i]);
-  }
+  spv::Id fetch_endian =
+      builder_->createBinOp(spv::OpBitwiseAnd, type_uint_, fetch_constant_word_1, uint_const(0b11));
+  auto load_word = [&](int32_t i) {
+    return EndianSwap32Uint(
+        LoadUint32FromSharedMemory(
+            i ? builder_->createBinOp(spv::OpIAdd, type_int_, address, int_const(i)) : address),
+        fetch_endian);
+  };
 
   // Convert by the format, in a switch (the same case for every invocation of the draw).
   spv::Id var_fetched = builder_->createVariable(spv::NoPrecision, spv::StorageClassFunction,
@@ -654,6 +646,34 @@ void SpirvShaderTranslator::ProcessVertexFetchInstructionRuntime(
   for (int format_index = 0; format_index < kFormatCount; ++format_index) {
     builder_->nextSwitchSegment(segment_blocks, format_index);
     const RuntimeFormat& format = kFormats[format_index];
+    uint32_t word_count;
+    switch (format.format) {
+      case xenos::VertexFormat::k_16_16_FLOAT:
+      case xenos::VertexFormat::k_16_16_16_16_FLOAT:
+        word_count = format.component_count / 2;
+        break;
+      case xenos::VertexFormat::k_32_FLOAT:
+      case xenos::VertexFormat::k_32_32_FLOAT:
+      case xenos::VertexFormat::k_32_32_32_32_FLOAT:
+      case xenos::VertexFormat::k_32_32_32_FLOAT:
+      case xenos::VertexFormat::k_32:
+      case xenos::VertexFormat::k_32_32:
+      case xenos::VertexFormat::k_32_32_32_32:
+        word_count = format.component_count;
+        break;
+      default:
+        word_count = 0;
+        for (uint32_t i = 0; i < format.component_count; ++i) {
+          word_count = std::max(word_count, uint32_t(format.packed[i][0]) + 1);
+        }
+        break;
+    }
+    spv::Id word_values[4] = {};
+    spv::Id word_values_signed[4] = {};
+    for (uint32_t i = 0; i < word_count; ++i) {
+      word_values[i] = load_word(int32_t(i));
+      word_values_signed[i] = builder_->createUnaryOp(spv::OpBitcast, type_int_, word_values[i]);
+    }
     spv::Id components[4] = {const_float_0_, const_float_0_, const_float_0_, const_float_0_};
     switch (format.format) {
       case xenos::VertexFormat::k_16_16_FLOAT:
