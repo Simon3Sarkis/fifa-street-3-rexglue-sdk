@@ -325,3 +325,10 @@ Main color passes only (us/frame, `gpu_buckets.py`: gpu_phases split by pass), i
   so the reverse order (piA4, then pcA2) is queued before this counts.
 - piA3, the clean repeat of ps_inputs_from_vs alone against piB2 (off): title 1,173 / 1,161 (-1 %), menu 771 / 770:
   alone it is within noise.
+- Reverse order (14:1x, piA4 ps_inputs_from_vs alone first, then pcA2 both): title 1,159 / 1,115 (-3.8 %), menu
+  756 / 733 (-3.0 %), movie 813 / 805 (-1.0 %), cutscene 808 / 799 (-1.1 %). pcA2 made nothing slow while playing
+  (max 3.1 ms; pcA1's 170 ms was that variant's first driver compile). Boot prep 3.0 s instead of 2.0 s.
+  **Result: the two switches together cut the main pass 1-5 % in both orders** (title -3.8 to -5.2 %, menu -3.0 to
+  -7.8 %, movie / cutscene -1 %); title now ~3 % over stock (1,079), menu at stock (719). Cost: +3,200 libraries
+  (60 % more) and ~1 s more boot prep on a warm driver cache. Both stay off by default; a port opts in.
+  Left of the offline cost: the title's ~3 % and the movie / cutscene's ~7 % (805 / 800 vs 753 / 747).
