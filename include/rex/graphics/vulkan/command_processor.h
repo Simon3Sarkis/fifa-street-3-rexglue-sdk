@@ -301,7 +301,7 @@ class VulkanCommandProcessor : public CommandProcessor {
                     const IndexBufferInfo* index_buffer_info);
   bool ReadUiExtents(const Shader& vertex_shader, uint32_t index_count,
                      const IndexBufferInfo* index_buffer_info, float& min_x, float& max_x, float& min_y,
-                     float& max_y);
+                     float& max_y, float* min_z = nullptr, float* max_z = nullptr);
   void PlaceUiDraw(const Shader& vertex_shader, char mode, float squeeze, uint32_t index_count,
                    const IndexBufferInfo* index_buffer_info, float& a, float& b);
   bool IssueDraw(xenos::PrimitiveType prim_type, uint32_t index_count,
