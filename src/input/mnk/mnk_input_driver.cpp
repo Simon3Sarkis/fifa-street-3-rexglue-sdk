@@ -193,11 +193,30 @@ bool TakeMouseLook(float* dx, float* dy) {
 bool IsMouseCaptured() { return g_mouse_captured.load(std::memory_order_relaxed); }
 
 
+// Scripted keys a capture took: their release is not given to the game either.
+static std::atomic<bool> captured_injected[256];
+
 bool InjectKey(std::string_view name, bool down) {
   const rex::ui::VirtualKey vk = rex::ui::ParseVirtualKey(name);
   const uint16_t idx = static_cast<uint16_t>(vk);
   if (vk == rex::ui::VirtualKey::kNone || idx >= 256) {
     return false;
+  }
+  // A key capture waiting (rex::input::CaptureNextKey) takes a scripted key press as it takes a real one
+  // (OnKeyDown), so input scripts can test bindings pages. Its release goes nowhere.
+  if (down && rex::input::IsCapturingKey()) {
+    if (auto done = rex::input::TakeKeyCapture()) {
+      const std::string bind = vk == rex::ui::VirtualKey::kEscape   ? std::string()
+                               : vk == rex::ui::VirtualKey::kReturn ? std::string("Return")
+                                                                    : rex::ui::VirtualKeyToString(vk);
+      REXLOG_INFO("Input: key capture (script): '{}'", bind);
+      done(bind);
+      captured_injected[idx].store(true);
+      return true;
+    }
+  }
+  if (!down && captured_injected[idx].exchange(false)) {
+    return true;
   }
   if (injected_keys[idx].exchange(down) != down) {
     injected_count += down ? 1 : -1;
