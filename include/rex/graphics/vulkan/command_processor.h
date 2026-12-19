@@ -546,6 +546,8 @@ class VulkanCommandProcessor : public CommandProcessor {
   bool EnsureSwapFxaaSourceImage(uint32_t width, uint32_t height);
   void DestroySwapFxaaSourceImage();
 
+  // PlaceUiDraw mode r: the next UpdateDynamicState squeezes about the render target's centre.
+  bool ui_place_about_frame_ = false;
   void UpdateDynamicState(const draw_util::ViewportInfo& viewport_info, bool primitive_polygonal,
                           reg::RB_DEPTHCONTROL normalized_depth_control, float place_a = 1.0f,
                           float place_b = 0.0f);

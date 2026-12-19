@@ -157,7 +157,8 @@ REXCVAR_DEFINE_STRING(ui_squeeze_vs, "", "GPU",
                       "element's matrix in c12-c15 (row vectors), t = row vectors in c0-c3, s = screen "
                       "rows in c0 (clip x = dot(c0, pos)), p = positions in clip space, w = x y z through a world "
                       "matrix in c177-c180 and a view-projection in c181-c184 (row vectors, perspective; Top "
-                      "Spin 3), f = pictures (full-frame "
+                      "Spin 3), r = drawn in the frame's pixels (no viewport transform: squeezed around the render "
+                      "target's centre), f = pictures (full-frame "
                       "copies of the GPU's own frames drawn across, others squeezed around the frame's "
                       "centre); none = centred only")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
@@ -4626,7 +4627,14 @@ void VulkanCommandProcessor::PlaceUiDraw(const Shader& vertex_shader, char mode,
                                          float& a, float& b) {
   a = squeeze;
   b = 0.0f;
+  ui_place_about_frame_ = false;
   const uint32_t* r = register_file_->values;
+  if (mode == 'r') {
+    // Drawn in the frame's own pixels (no viewport transform: the host viewport is the guard band, not
+    // the frame), so squeezed around the render target's centre.
+    ui_place_about_frame_ = true;
+    return;
+  }
   if (mode == 'f') {
     // A picture drawn into the frame (f = full-frame pictures and their small inserts). One that fills the
     // frame and was resolved from the GPU's own (scaled) render targets is a copy of a frame already laid
@@ -5500,6 +5508,7 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
     // Update dynamic graphics pipeline state. The game's 2D layer may be drawn narrower (wide pictures).
     float place_a = 1.0f, place_b = 0.0f;
     char ui_mode = 'c';
+    ui_place_about_frame_ = false;
     if (const double ui_squeeze = REXCVAR_GET(ui_squeeze_x);
         ui_squeeze > 0.0 && ui_squeeze < 1.0 &&
         (!REXCVAR_GET(ui_squeeze_depth_off_only) ||
@@ -8802,12 +8811,16 @@ void VulkanCommandProcessor::UpdateDynamicState(const draw_util::ViewportInfo& v
   scissor_rect.extent.height = scissor.extent[1];
   if ((place_a != 1.0f || place_b != 0.0f) && viewport.width > 1.0f) {
     // The 2D layer on a wide picture (PlaceUiDraw): clip x -> a * x + b, the scissor with it (clip
-    // rectangles of the 2D layer).
-    const float center = viewport.x + viewport.width * 0.5f;
+    // rectangles of the 2D layer). Mode r: around the render target's centre instead of the viewport's.
+    const float pitch = float(regs.values[XE_GPU_REG_RB_SURFACE_INFO] & 0x3FFF);
+    const bool about_frame = ui_place_about_frame_ && pitch > 0.0f;
+    const float center = about_frame ? pitch * float(draw_resolution_scale_x) * 0.5f
+                                     : viewport.x + viewport.width * 0.5f;
     const float half = viewport.width * 0.5f;
     auto map = [&](float px) { return center + (px - center) * place_a + place_b * half; };
+    const float viewport_center = viewport.x + viewport.width * 0.5f;
     viewport.width *= place_a;
-    viewport.x = center + place_b * half - viewport.width * 0.5f;
+    viewport.x = map(viewport_center) - viewport.width * 0.5f;
     const float left = map(float(scissor_rect.offset.x));
     const float right = map(float(scissor_rect.offset.x) + float(scissor_rect.extent.width));
     scissor_rect.offset.x = std::max(int32_t(0), int32_t(std::floor(left)));
