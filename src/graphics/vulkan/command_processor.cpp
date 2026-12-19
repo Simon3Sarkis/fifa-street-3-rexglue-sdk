@@ -63,6 +63,11 @@
 #include <rex/ui/vulkan/util.h>
 
 // Legacy backend compatibility aliases for shared readback controls.
+REXCVAR_DEFINE_BOOL(vulkan_offline_ps_inputs_from_vs, false, "GPU/Vulkan",
+                    "vulkan_offline_pipelines: a draw's pixel shader reads only the interpolators "
+                    "its vertex shader writes (as stock), not every one its registers allow (a "
+                    "pixel library per such mask, made when first drawn)")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 REXCVAR_DEFINE_BOOL(vulkan_offline_trim_interpolators, false, "GPU/Vulkan",
                     "vulkan_offline_pipelines: a draw's vertex shader passes on only the "
                     "interpolators up to the pixel shader's last input (a vertex library per such "
@@ -4612,6 +4617,11 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
       // The pixel parameters replace their input per draw (system constants), not in the
       // translation.
       ps_interpolator_mask = ps_interpolator_mask_unmasked;
+      // vulkan_offline_ps_inputs_from_vs: only the inputs the vertex shader writes (still at
+      // location = index); the others read as 0 anyway, but each declared input is interpolated.
+      if (REXCVAR_GET(vulkan_offline_ps_inputs_from_vs)) {
+        ps_interpolator_mask &= vs_interpolator_mask;
+      }
       if (ps_param_gen_pos < xenos::kMaxInterpolators) {
         ps_interpolator_mask |= UINT32_C(1) << ps_param_gen_pos;
       }
