@@ -31,6 +31,9 @@ bool IsMouseLookActive();
 /// this sets mnk_mouse_to_stick = false so the mouse doesn't also move the right stick.
 bool TakeMouseLook(float* dx, float* dy);
 
+/// Tests (input scripts' `look` command): raw mouse motion for TakeMouseLook, as if captured.
+void InjectMouseLook(float dx, float dy);
+
 /// True while the pointer is locked for mouse look (cursor hidden).
 bool IsMouseCaptured();
 
