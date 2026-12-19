@@ -20,6 +20,7 @@
 #include <rex/cvar.h>
 #include <rex/filesystem.h>
 #include <rex/dbg.h>
+#include <rex/input/active_device.h>
 #include <rex/input/device_assignment.h>
 #include <rex/input/flags.h>
 #include <rex/input/input_driver.h>
@@ -499,6 +500,12 @@ X_RESULT InputSystem::GetState(uint32_t user_index, X_INPUT_STATE* out_state) {
       continue;
     }
     active_devices_.Observe(user_index, id, state.gamepad);
+    // Automatic switching: a controller pressed or moved past its dead zone becomes the device used.
+    if (!IsNeutral(state.gamepad)) {
+      if (const DeviceInfo* info = DeviceInfoFor(id); info && !info->synthetic) {
+        NoteInputUsed(info->family);
+      }
+    }
     if (!any) {
       merged = state;
       any = true;
@@ -588,6 +595,9 @@ bool InputSystem::GetUiGamepadState(X_INPUT_GAMEPAD* out_gamepad) {
       X_INPUT_STATE state = {};
       if (driver->GetDeviceStateUi(info.id, &state) != X_ERROR_SUCCESS) {
         continue;
+      }
+      if (!info.synthetic && !IsNeutral(state.gamepad)) {
+        NoteInputUsed(info.family);
       }
       any = true;
       merged.buttons = static_cast<uint16_t>(merged.buttons) |

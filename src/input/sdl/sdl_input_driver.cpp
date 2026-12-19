@@ -47,6 +47,21 @@ REXCVAR_DEFINE_BOOL(hid_nintendo_button_labels, false, "Input",
                     "Nintendo controllers: buttons by their labels (A confirms, as on a Switch) "
                     "instead of by position (the bottom button confirms, as on an Xbox pad)")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+// Back paddles and grips: Xbox Elite P1-P4, DualSense Edge back buttons, Steam Deck L4/L5/R4/R5,
+// Steam Controller grips. Each is given to the game as the button named here (none, a, b, x, y, lb,
+// rb, lt, rt, ls, rs, back, start, up, down, left, right).
+REXCVAR_DEFINE_STRING(hid_paddle_right1, "y", "Input",
+                      "Upper right back paddle (Elite P1, Steam Deck R4, Edge right): the button it presses")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_STRING(hid_paddle_left1, "b", "Input",
+                      "Upper left back paddle (Elite P3, Steam Deck L4, Edge left): the button it presses")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_STRING(hid_paddle_right2, "x", "Input",
+                      "Lower right back paddle (Elite P2, Steam Deck R5): the button it presses")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_STRING(hid_paddle_left2, "a", "Input",
+                      "Lower left back paddle (Elite P4, Steam Deck L5): the button it presses")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_INT32(hid_stick_deadzone, 0, "Input",
                      "Extra stick deadzone in percent (0 = the game's own only), for worn sticks "
                      "that drift")
@@ -115,6 +130,43 @@ int16_t Deadzone(int32_t v, int32_t dz) {
   }
   const int32_t scaled = (mag - dz) * 32767 / (32767 - dz);
   return int16_t(v < 0 ? -std::min(scaled, 32768) : std::min(scaled, 32767));
+}
+
+void ApplyPaddleTarget(const std::string& target, X_INPUT_GAMEPAD& pad) {
+  struct Target {
+    const char* name;
+    uint16_t button;
+  };
+  static constexpr Target kTargets[] = {
+      {"a", X_INPUT_GAMEPAD_A},
+      {"b", X_INPUT_GAMEPAD_B},
+      {"x", X_INPUT_GAMEPAD_X},
+      {"y", X_INPUT_GAMEPAD_Y},
+      {"lb", X_INPUT_GAMEPAD_LEFT_SHOULDER},
+      {"rb", X_INPUT_GAMEPAD_RIGHT_SHOULDER},
+      {"ls", X_INPUT_GAMEPAD_LEFT_THUMB},
+      {"rs", X_INPUT_GAMEPAD_RIGHT_THUMB},
+      {"back", X_INPUT_GAMEPAD_BACK},
+      {"start", X_INPUT_GAMEPAD_START},
+      {"up", X_INPUT_GAMEPAD_DPAD_UP},
+      {"down", X_INPUT_GAMEPAD_DPAD_DOWN},
+      {"left", X_INPUT_GAMEPAD_DPAD_LEFT},
+      {"right", X_INPUT_GAMEPAD_DPAD_RIGHT},
+  };
+  if (target == "lt") {
+    pad.left_trigger = 0xFF;
+    return;
+  }
+  if (target == "rt") {
+    pad.right_trigger = 0xFF;
+    return;
+  }
+  for (const auto& t : kTargets) {
+    if (target == t.name) {
+      pad.buttons = uint16_t(pad.buttons | t.button);
+      return;
+    }
+  }
 }
 
 }  // namespace
@@ -283,6 +335,26 @@ void SDLInputDriver::EnumerateDevices(std::vector<DeviceInfo>& out) {
                      static_cast<int>(sizeof(guid_text)));
     info.guid = guid_text;
     info.synthetic = false;
+    switch (SDL_GetGamepadType(controller.sdl)) {
+      case SDL_GAMEPAD_TYPE_PS3:
+      case SDL_GAMEPAD_TYPE_PS4:
+      case SDL_GAMEPAD_TYPE_PS5:
+        info.family = InputFamily::kPlayStation;
+        break;
+      case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_PRO:
+      case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_LEFT:
+      case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_RIGHT:
+      case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_PAIR:
+        info.family = InputFamily::kNintendo;
+        break;
+      default:
+        // Valve hardware (Steam Controller, Steam Deck); Steam Input's virtual pad plays as Xbox.
+        info.family = SDL_GetGamepadVendor(controller.sdl) == kValveVendorId &&
+                              SDL_GetGamepadProduct(controller.sdl) != kSteamVirtualGamepadProductId
+                          ? InputFamily::kSteam
+                          : InputFamily::kXbox;
+        break;
+    }
     out.push_back(info);
   }
 }
@@ -770,6 +842,15 @@ void SDLInputDriver::OnControllerDeviceButtonChangedLocked(const SDL_Event& even
   }
   auto& controller = controllers_.at(*idx);
 
+  // Back paddles: kept apart and given to the game as hid_paddle_* says (AdjustGuestState).
+  if (event.gbutton.button >= SDL_GAMEPAD_BUTTON_RIGHT_PADDLE1 &&
+      event.gbutton.button <= SDL_GAMEPAD_BUTTON_LEFT_PADDLE2) {
+    const uint8_t bit = uint8_t(1u << (event.gbutton.button - SDL_GAMEPAD_BUTTON_RIGHT_PADDLE1));
+    controller.paddles = event.gbutton.down ? uint8_t(controller.paddles | bit)
+                                            : uint8_t(controller.paddles & ~bit);
+    controller.state_changed = true;
+    return;
+  }
   uint16_t xbuttons = controller.state.gamepad.buttons;
   // Lookup the XInput button code.
   if (event.gbutton.button >= xbutton_lookup.size()) {
@@ -831,6 +912,15 @@ void SDLInputDriver::AdjustGuestState(const ControllerState& controller,
     swap(X_INPUT_GAMEPAD_A, X_INPUT_GAMEPAD_B);
     swap(X_INPUT_GAMEPAD_X, X_INPUT_GAMEPAD_Y);
     pad.buttons = b;
+  }
+  if (controller.paddles) {
+    const std::string targets[4] = {REXCVAR_GET(hid_paddle_right1), REXCVAR_GET(hid_paddle_left1),
+                                    REXCVAR_GET(hid_paddle_right2), REXCVAR_GET(hid_paddle_left2)};
+    for (int i = 0; i < 4; ++i) {
+      if (controller.paddles & (1u << i)) {
+        ApplyPaddleTarget(targets[i], pad);
+      }
+    }
   }
   const int32_t dz_percent = std::clamp(REXCVAR_GET(hid_stick_deadzone), 0, 40);
   if (dz_percent > 0) {
