@@ -177,3 +177,20 @@ Draw passes (Main+Depth+NoPS, us/frame, average of 120-frame samples). Repeatabl
   fast links. So the cost is in the translated shaders, not in GPL linking.
 - Loading only the format's words in the fetch (305c72c1): no gain (780M popup 35,356), cold preparation 398 s
   instead of 144 s (780M) and 75 s instead of 49 s (4090). Reverted (6d32c5a6).
+
+### After 4048f909 (pixel shaders branch around the pixel parameters and missing inputs), RTX 4090 at 3x
+
+| phase | stock (S9 / S10) | new before (B9 / B10) | new, 4048f909 (P12) | P12, no EDS3 (E12) |
+|---|---|---|---|---|
+| title | 1,138 / 1,139 | 1,342 / 1,352 | 1,238 (+9%) | 1,236 |
+| menu | 709 / 720 | 840 / 852 | 786 (+10%) | 803 |
+| movie | 797 / 809 | 873 / 877 | 862 (+7%) | 859 |
+| cutscene | 891 / 999 | 912 / 1,069 | 999 (+0-12%) | 984 |
+
+- The cost over stock halved. Cold preparation of the 5,223 libraries took 25.6 s (was 49 s).
+- 0 pipelines built (14,738 frames). 26 frames over 66 ms, all with no guest commands (120-200 ms, the game's CPU
+  side) or at boot; none with shader work. The other sessions' builds may have been running; not checked.
+- Without extended dynamic state 3 (`vulkan_offline_dynamic_state3=0`): the same GPU time, but 112 slow frames
+  (blend states in libraries made while playing). So EDS3 isn't the cost and stays on.
+- Left: about +9% on the title and menu, +7% on the movie. Not split further (candidates: the vertex shader writes
+  every interpolator up to its last instead of only those the pixel shader reads; the param-gen inputs declared).
