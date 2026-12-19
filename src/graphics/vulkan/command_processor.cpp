@@ -63,6 +63,11 @@
 #include <rex/ui/vulkan/util.h>
 
 // Legacy backend compatibility aliases for shared readback controls.
+REXCVAR_DEFINE_BOOL(vulkan_offline_trim_interpolators, false, "GPU/Vulkan",
+                    "vulkan_offline_pipelines: a draw's vertex shader passes on only the "
+                    "interpolators up to the pixel shader's last input (a vertex library per such "
+                    "count, made when first drawn), not every one it writes")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 REXCVAR_DEFINE_BOOL(vulkan_readback_resolve, false, "GPU/Vulkan",
                     "Read render-to-texture results on the CPU")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
@@ -4609,6 +4614,16 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
       ps_interpolator_mask = ps_interpolator_mask_unmasked;
       if (ps_param_gen_pos < xenos::kMaxInterpolators) {
         ps_interpolator_mask |= UINT32_C(1) << ps_param_gen_pos;
+      }
+      // vulkan_offline_trim_interpolators: up to the pixel shader's last input only (still 0...N-1,
+      // interpolator N at location N); none without a pixel shader.
+      if (REXCVAR_GET(vulkan_offline_trim_interpolators)) {
+        const uint32_t ps_count =
+            pixel_shader ? 32 - rex::lzcnt(ps_interpolator_mask) : 0;
+        const uint32_t vs_count = rex::bit_count(vs_interpolator_mask);
+        if (ps_count < vs_count) {
+          vs_interpolator_mask = (uint32_t(1) << ps_count) - 1;
+        }
       }
     }
     vertex_shader_modification = pipeline_cache_->GetCurrentVertexShaderModification(
