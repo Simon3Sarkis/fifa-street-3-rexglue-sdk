@@ -444,8 +444,7 @@ LauncherDialog::LauncherDialog(ImGuiDrawer* drawer, Window* window, Options opti
     pad_opened_ = true;
   }
   // In game, changes wait for Apply.
-  hold_ = options_.in_game;
-  applied_ = TakeSnapshot();
+  HoldChanges(options_.in_game);
 }
 
 // The owner destroys the dialog (outside the UI drawer) once Play or Quit has run; Close() isn't
@@ -471,16 +470,14 @@ void LauncherDialog::AnswerConfirm(bool yes) {
   switch (question) {
     case Confirm::kApply:
       if (yes) {
-        ApplyChoices(applied_);
-        applied_ = TakeSnapshot();
+        ApplyChanges();
       }
       break;
     case Confirm::kDefaults:
       if (yes) {
         if (options_.in_game) {
           LoadDefaults();
-          ApplyChoices(applied_);
-          applied_ = TakeSnapshot();
+          ApplyChanges();
         } else {
           RestoreDefaults();
         }
@@ -489,11 +486,9 @@ void LauncherDialog::AnswerConfirm(bool yes) {
     case Confirm::kLeave:
     case Confirm::kQuit:
       if (yes) {
-        ApplyChoices(applied_);
-        applied_ = TakeSnapshot();
+        ApplyChanges();
       } else {
-        RestoreSnapshot(applied_);  // unapply: the old choices, as they still are in the game
-        REXLOG_INFO("Options: changes put back");
+        RevertChanges();  // unapply: the old choices, as they still are in the game
       }
       played_ = true;
       pending_action_ = question == Confirm::kQuit ? 2 : 1;
@@ -665,52 +660,6 @@ T SettingsModel::Setting(std::string_view name) const {
   } else {
     return T(std::strtoll(v.c_str(), nullptr, 10));
   }
-}
-
-SettingsModel::Snapshot SettingsModel::TakeSnapshot() const {
-  // The display's three first (ApplyChoices compares them).
-  return {display_index_,         screen_mode_index_,   refresh_index_,         vsync_index_,
-          resolution_index_,      scale_index_,         aspect_index_,          button_pictures_index_,
-          frame_rate_,            smooth_pacing_index_, variable_refresh_index_, async_shaders_index_,
-          upscale_index_,         sharpness_index_,     aniso_index_,           fxaa_index_,
-          fps_index_,             update_check_index_,  vibration_index_,       trigger_index_,
-          light_index_,           nintendo_index_,      deadzone_index_,        hd_haptics_index_,
-          volume_index_,          speakers_index_};
-}
-
-void SettingsModel::RestoreSnapshot(const Snapshot& snapshot) {
-  int* fields[] = {&display_index_,         &screen_mode_index_,   &refresh_index_,
-                   &vsync_index_,           &resolution_index_,    &scale_index_,
-                   &aspect_index_,          &button_pictures_index_, &frame_rate_,
-                   &smooth_pacing_index_,   &variable_refresh_index_, &async_shaders_index_,
-                   &upscale_index_,         &sharpness_index_,     &aniso_index_,
-                   &fxaa_index_,            &fps_index_,           &update_check_index_,
-                   &vibration_index_,       &trigger_index_,       &light_index_,
-                   &nintendo_index_,        &deadzone_index_,      &hd_haptics_index_,
-                   &volume_index_,          &speakers_index_};
-  static_assert(std::size(fields) == 26);
-  if (snapshot.size() != std::size(fields)) {
-    return;
-  }
-  for (size_t i = 0; i < std::size(fields); ++i) {
-    *fields[i] = snapshot[i];
-  }
-}
-
-void SettingsModel::ApplyChoices(const Snapshot& applied) {
-  const bool hold = hold_;
-  hold_ = false;
-  const Snapshot now = TakeSnapshot();
-  if (applied.size() != now.size() || !std::equal(now.begin(), now.begin() + 3, applied.begin())) {
-    ApplyDisplay();
-  }
-  ApplyLive();
-  if (!config_.update_check_cvar.empty()) {
-    rex::cvar::SetFlagByName(config_.update_check_cvar, update_check_index_ ? "true" : "false");
-  }
-  SaveAll();
-  hold_ = hold;
-  REXLOG_INFO("Options: changes applied");
 }
 
 void SettingsModel::RestoreDefaults() {
@@ -1125,6 +1074,19 @@ void SettingsModel::SaveForNextStart() {
     table.insert_or_assign("aspect_ratio", std::string(kAspects[aspect_index_].value));
   }
   table.insert_or_assign("audio_force_stereo", speakers_index_ == 0);
+  // The display as chosen: ApplyDisplay sets those cvars a moment later, on the UI thread, so their
+  // values here may still be the old ones (a new screen mode was applied but not kept).
+  {
+    std::string monitor, mode, refresh, fullscreen;
+    DisplayValues(monitor, mode, refresh, fullscreen);
+    // monitor 0 (the primary display) stays 0 while the first display is chosen.
+    if (!(rex::cvar::Query<int32_t>("monitor") <= 0 && display_index_ == 0)) {
+      table.insert_or_assign("monitor", int64_t(std::atoi(monitor.c_str())));
+    }
+    table.insert_or_assign("fullscreen", fullscreen == "true");
+    table.insert_or_assign("fullscreen_mode", mode);
+    table.insert_or_assign("fullscreen_refresh_rate", std::strtod(refresh.c_str(), nullptr));
+  }
   std::error_code ec;
   const auto temp = config_.settings_path.string() + ".tmp";
   {
@@ -1139,52 +1101,12 @@ void SettingsModel::SaveForNextStart() {
   if (ec) {
     REXLOG_ERROR("Options: cannot replace {}: {}", config_.settings_path.string(), ec.message());
   }
-  // A new render scale at the resolution preset the game runs at: the GPU's host state is rebuilt
-  // with it after the current frame (the game's own resolution still needs a restart).
-  const auto& running_preset = kResolutions[resolution_index_];
-  if (config_.reset_gpu_context &&
-      rex::cvar::Query<std::string>("resolution") == running_preset.resolution &&
-      (!has_render_height_ ||
-       rex::cvar::Query<int32_t>("render_height") == running_preset.render_height) &&
-      (rex::cvar::Query<int32_t>("draw_resolution_scale_x") != scale ||
-       rex::cvar::Query<int32_t>("draw_resolution_scale_y") != scale)) {
-    const std::string old_x = rex::cvar::GetFlagByName("draw_resolution_scale_x");
-    const std::string old_y = rex::cvar::GetFlagByName("draw_resolution_scale_y");
-    rex::cvar::SetFlagByName("draw_resolution_scale_x", std::to_string(scale));
-    rex::cvar::SetFlagByName("draw_resolution_scale_y", std::to_string(scale));
-    if (config_.reset_gpu_context()) {
-      REXLOG_INFO("Options: render scale {} applied now", scale);
-    } else {
-      rex::cvar::SetFlagByName("draw_resolution_scale_x", old_x);
-      rex::cvar::SetFlagByName("draw_resolution_scale_y", old_y);
-    }
-  }
-  // These two also apply now: new pipelines read async_shader_compilation as they are made, and
-  // the present mode is picked when the presenter reconnects to the window (a new swapchain).
-  rex::cvar::SetFlagByName("async_shader_compilation", async_shaders_index_ == 1 ? "true" : "false");
-  if (rex::cvar::Query<bool>("vulkan_allow_present_mode_immediate") == vsync) {
-    rex::cvar::SetFlagByName("vulkan_allow_present_mode_immediate", vsync ? "false" : "true");
-    rex::cvar::SetFlagByName("vulkan_allow_present_mode_mailbox", vsync ? "false" : "true");
-    if (window_) {
-      Window* window = window_;
-      window->app_context().CallInUIThreadDeferred([window]() { window->ReconnectPresenter(); });
-    }
-  }
-  // Speakers and DualSense haptics apply now too: their change callbacks reopen the sound output
-  // (sdl_audio_driver) and attach or detach the pad's haptics (dualsense_haptics).
-  if (rex::cvar::Query<bool>("audio_force_stereo") != (speakers_index_ == 0)) {
-    rex::cvar::SetFlagByName("audio_force_stereo", speakers_index_ == 0 ? "true" : "false");
-    REXLOG_INFO("Options: speakers {} applied now", speakers_index_ == 0 ? "stereo" : "5.1");
-  }
-  if (has_controls_ && rex::cvar::GetFlagInfo("hid_dualsense_hd_haptics") &&
-      rex::cvar::Query<bool>("hid_dualsense_hd_haptics") != (hd_haptics_index_ == 1)) {
-    rex::cvar::SetFlagByName("hid_dualsense_hd_haptics", hd_haptics_index_ == 1 ? "true" : "false");
-  }
 }
 
 void SettingsModel::SaveAll() {
   if (config_.in_game) {
     SaveForNextStart();
+    ApplyNow();
     return;
   }
   const bool vsync = vsync_index_ == 1;
@@ -1460,6 +1382,11 @@ std::vector<SettingsModel::ResolutionOption> SettingsModel::ResolutionOptions() 
     // Low-end sizes only at 1x: scaled up they are just a slower way to an existing size.
     const int max_scale = p >= kFirstLowEndResolution ? 1 : kMaxRenderScale;
     for (int scale = 1; scale <= max_scale; ++scale) {
+      if (running_mode_only &&
+          (running_resolution != kResolutions[p].resolution ||
+           (has_render_height_ && running_height != kResolutions[p].render_height))) {
+        break;  // not the running mode
+      }
       int w = 0, h = 0;
       DrawnSizeFor(kResolutions[p], aspect, scale, w, h);
       ResolutionOption o;
@@ -1743,6 +1670,9 @@ std::vector<SettingsModel::Row> SettingsModel::Rows() const {
         "Asks GitHub once at start whether a newer version is out.", false, {"Off", "On"},
         update_check_index_);
   }
+  for (Row& row : rows) {
+    row.restart = RestartInGame(row.key, row.restart);
+  }
   return rows;
 }
 
@@ -1823,6 +1753,172 @@ bool SettingsModel::Choose(std::string_view key, int index) {
     return false;
   }
   return true;
+}
+
+bool SettingsModel::RestartInGame(std::string_view key, bool restart) const {
+  if (!config_.in_game) {
+    return restart;
+  }
+  if (key == "vsync" || key == "frame_rate" || key == "new_shaders" || key == "speakers" ||
+      key == "hd_haptics") {
+    return false;
+  }
+  if (key == "resolution") {
+    return !config_.reset_gpu_context;
+  }
+  if (key == "aspect_ratio") {
+    return !config_.apply_aspect_ratio;
+  }
+  return restart;
+}
+
+void SettingsModel::ApplyNow() {
+  const int scale = scale_index_ + 1;
+  // A new render scale at the resolution preset the game runs at: the GPU's host state is rebuilt
+  // with it after the current frame (the game's own resolution still needs a restart).
+  const auto& running_preset = kResolutions[resolution_index_];
+  if (config_.reset_gpu_context &&
+      rex::cvar::Query<std::string>("resolution") == running_preset.resolution &&
+      (!has_render_height_ ||
+       rex::cvar::Query<int32_t>("render_height") == running_preset.render_height) &&
+      (rex::cvar::Query<int32_t>("draw_resolution_scale_x") != scale ||
+       rex::cvar::Query<int32_t>("draw_resolution_scale_y") != scale)) {
+    const std::string old_x = rex::cvar::GetFlagByName("draw_resolution_scale_x");
+    const std::string old_y = rex::cvar::GetFlagByName("draw_resolution_scale_y");
+    rex::cvar::SetFlagByName("draw_resolution_scale_x", std::to_string(scale));
+    rex::cvar::SetFlagByName("draw_resolution_scale_y", std::to_string(scale));
+    if (config_.reset_gpu_context()) {
+      REXLOG_INFO("Options: render scale {} applied now", scale);
+    } else {
+      rex::cvar::SetFlagByName("draw_resolution_scale_x", old_x);
+      rex::cvar::SetFlagByName("draw_resolution_scale_y", old_y);
+    }
+  }
+  // The frame rate: the guest vblank follows video_mode_refresh_rate.
+  {
+    const bool match = frame_rate_ == 0;
+    const bool even = frame_rate_ == kAutomaticFrameRate;
+    const double rate = frame_rate_ > 0 ? double(frame_rate_) : 60.0;
+    if (rex::cvar::Query<bool>("frame_rate_match_display") != match ||
+        rex::cvar::Query<bool>("frame_rate_even") != even ||
+        (!match && !even &&
+         std::abs(rex::cvar::Query<double>("video_mode_refresh_rate") - rate) > 0.01)) {
+      rex::cvar::SetFlagByName("frame_rate_match_display", match ? "true" : "false");
+      rex::cvar::SetFlagByName("frame_rate_even", even ? "true" : "false");
+      rex::cvar::SetFlagByName("video_mode_refresh_rate", fmt::format("{}", rate));
+      ResolveFrameRateForDisplay();
+      REXLOG_INFO("Options: frame rate {:.2f} FPS applied now",
+                  rex::cvar::Query<double>("video_mode_refresh_rate"));
+    }
+  }
+  // The picture shape, when the game can apply it now.
+  if (has_aspect_ && config_.apply_aspect_ratio &&
+      rex::cvar::Query<std::string>("aspect_ratio") != kAspects[aspect_index_].value) {
+    rex::cvar::SetFlagByName("aspect_ratio", kAspects[aspect_index_].value);
+    config_.apply_aspect_ratio();
+    REXLOG_INFO("Options: picture shape {} applied now", kAspects[aspect_index_].value);
+  }
+  // New pipelines read async_shader_compilation as they are made; the present mode is picked when
+  // the presenter reconnects to the window (a new swapchain).
+  rex::cvar::SetFlagByName("async_shader_compilation", async_shaders_index_ == 1 ? "true" : "false");
+  const bool vsync = vsync_index_ == 1;
+  if (rex::cvar::Query<bool>("vulkan_allow_present_mode_immediate") == vsync) {
+    rex::cvar::SetFlagByName("vulkan_allow_present_mode_immediate", vsync ? "false" : "true");
+    rex::cvar::SetFlagByName("vulkan_allow_present_mode_mailbox", vsync ? "false" : "true");
+    if (window_) {
+      Window* window = window_;
+      window->app_context().CallInUIThreadDeferred([window]() { window->ReconnectPresenter(); });
+    }
+  }
+  // Speakers and DualSense haptics: their change callbacks reopen the sound output
+  // (sdl_audio_driver) and attach or detach the pad's haptics (dualsense_haptics).
+  if (rex::cvar::Query<bool>("audio_force_stereo") != (speakers_index_ == 0)) {
+    rex::cvar::SetFlagByName("audio_force_stereo", speakers_index_ == 0 ? "true" : "false");
+    REXLOG_INFO("Options: speakers {} applied now", speakers_index_ == 0 ? "stereo" : "5.1");
+  }
+  if (has_controls_ && rex::cvar::GetFlagInfo("hid_dualsense_hd_haptics") &&
+      rex::cvar::Query<bool>("hid_dualsense_hd_haptics") != (hd_haptics_index_ == 1)) {
+    rex::cvar::SetFlagByName("hid_dualsense_hd_haptics", hd_haptics_index_ == 1 ? "true" : "false");
+  }
+}
+
+SettingsModel::Snapshot SettingsModel::TakeSnapshot() const {
+  Snapshot snapshot;
+  for (const Row& row : Rows()) {
+    snapshot.emplace_back(row.key, row.index);
+  }
+  return snapshot;
+}
+
+void SettingsModel::RestoreSnapshot(const Snapshot& snapshot) {
+  // Twice: some lists depend on other rows (refresh rates on the display, resolution sizes on the
+  // picture shape), so a row put back before the one it depends on is set again with its own list.
+  for (int pass = 0; pass < 2; ++pass) {
+    for (const auto& [key, index] : snapshot) {
+      for (const Row& row : Rows()) {
+        if (row.key == key) {
+          if (row.index != index) {
+            Choose(key, index);
+          }
+          break;
+        }
+      }
+    }
+  }
+}
+
+void SettingsModel::HoldChanges(bool hold) {
+  hold_ = hold;
+  applied_ = hold ? TakeSnapshot() : Snapshot();
+}
+
+bool SettingsModel::HasPendingChanges() const {
+  return hold_ && TakeSnapshot() != applied_;
+}
+
+void SettingsModel::ApplyChanges() {
+  const Snapshot now = TakeSnapshot();
+  auto changed = [&](std::string_view key) {
+    auto find = [&](const Snapshot& s) {
+      for (const auto& [k, index] : s) {
+        if (k == key) {
+          return index;
+        }
+      }
+      return -1;
+    };
+    return applied_.empty() || find(now) != find(applied_);
+  };
+  const bool held = hold_;
+  hold_ = false;
+  if (changed("screen_mode") || changed("display") || changed("refresh_rate")) {
+    ApplyDisplay();
+  }
+  ApplyLive();
+  if (!config_.update_check_cvar.empty()) {
+    rex::cvar::SetFlagByName(config_.update_check_cvar, update_check_index_ ? "true" : "false");
+  }
+  SaveAll();
+  hold_ = held;
+  applied_ = held ? now : Snapshot();
+  REXLOG_INFO("Options: changes applied");
+}
+
+void SettingsModel::RevertChanges() {
+  if (!hold_ || applied_.empty()) {
+    return;
+  }
+  RestoreSnapshot(applied_);
+  REXLOG_INFO("Options: changes put back");
+}
+
+bool SettingsModel::NeedsRestart(std::string_view key) const {
+  for (const Row& row : Rows()) {
+    if (row.key == key) {
+      return row.restart;
+    }
+  }
+  return false;
 }
 
 void LauncherDialog::OnDraw(ImGuiIO& io) {

@@ -35,6 +35,9 @@ class SettingsModel {
     // and it succeeds, a new render scale at the same resolution preset applies at once
     // (draw_resolution_scale_x / _y set now) instead of at the next start.
     std::function<bool()> reset_gpu_context;
+    // In game: applies the aspect_ratio cvar now (the game's own wide-picture setup). When set, a new
+    // picture shape applies at once instead of at the next start.
+    std::function<void()> apply_aspect_ratio;
   };
   // One setting for a game's own menu: short texts, its choices and the current one.
   struct Row {
@@ -63,15 +66,22 @@ class SettingsModel {
   // Saves the choices to the player's settings file.
   void SaveAll();
 
-  // Pending changes, for menus with an Apply step: every choice as it stands now (not applied).
-  using Snapshot = std::vector<int>;
+  // Pending changes, for a settings page the game draws itself (call from the UI thread):
+  //   HoldChanges(true) when the page opens: from then on Choose() and RestoreDefaults() only change
+  //   the choices (Rows() shows them); nothing is applied or saved.
+  //   HasPendingChanges(): a choice differs from what was applied (ask "Apply these settings?").
+  //   ApplyChanges(): applies every pending choice at once, live where it can be, and saves them.
+  //   RevertChanges(): puts the applied choices back ("No" on leaving the page).
+  //   HoldChanges(false) when the page closes.
+  // NeedsRestart(key): the row's setting takes effect only at the next start (Row::restart).
+  using Snapshot = std::vector<std::pair<std::string, int>>;  // every row's key and choice
   Snapshot TakeSnapshot() const;
-  // Puts the choices back as they were in `snapshot`; nothing is applied (unapply on "No").
   void RestoreSnapshot(const Snapshot& snapshot);
-  // Applies every choice now and saves them: the display (when it differs from `applied`, the
-  // choices as they were last applied), the live options, and what SaveAll applies in the game
-  // (frame rate, render scale, picture shape, vsync, speakers, haptics).
-  void ApplyChoices(const Snapshot& applied);
+  void HoldChanges(bool hold);
+  bool HasPendingChanges() const;
+  void ApplyChanges();
+  void RevertChanges();
+  bool NeedsRestart(std::string_view key) const;
 
  protected:
   struct Choice {
@@ -80,9 +90,6 @@ class SettingsModel {
   };
 
   void LoadFromSettings();
-  // While set, ApplyDisplay / ApplyLive change nothing: the in-game menu holds changes until
-  // Apply (ApplyChoices).
-  bool hold_ = false;
   // The default choices (shipped file, else built-in), loaded but not applied.
   void LoadDefaults();
   // A setting as LoadFromSettings sees it: the cvar, or its default while RestoreDefaults runs.
@@ -92,6 +99,13 @@ class SettingsModel {
   // The display cvars' values for the current choices.
   void DisplayValues(std::string& monitor, std::string& mode, std::string& refresh,
                      std::string& fullscreen) const;
+  // In game, after SaveForNextStart: what the running game can take now (render scale, frame rate,
+  // picture shape, vsync, new shaders, speakers, DualSense haptics) is set at once.
+  void ApplyNow();
+  // A row's restart flag as it is in game: false for what ApplyNow (or the live cvars) applies.
+  bool RestartInGame(std::string_view key, bool restart) const;
+  bool hold_ = false;   // HoldChanges: ApplyDisplay / ApplyLive do nothing
+  Snapshot applied_;    // the choices last applied (HoldChanges, ApplyChanges)
   // The options that change while the game runs (upscaling filter, sharpening, texture
   // filtering, FXAA, FPS counter, controller, volume): set their cvars now.
   void ApplyLive();
@@ -302,8 +316,6 @@ class LauncherDialog final : public ImGuiDialog, public SettingsModel {
   Confirm confirm_ = Confirm::kNone;
   bool confirm_open_ = false;  // the popup for confirm_ has been opened
   bool confirm_armed_ = false;  // every answer key was up since it opened
-  Snapshot applied_;           // the choices as last applied
-  bool HasPendingChanges() const { return options_.in_game && TakeSnapshot() != applied_; }
   bool apply_requested_ = false;  // X pressed
   bool pad_x_was_down_ = true;
   // Runs once the question is answered: Yes / No.
