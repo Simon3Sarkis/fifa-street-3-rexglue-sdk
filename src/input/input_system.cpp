@@ -10,6 +10,7 @@
  */
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cmath>
@@ -78,6 +79,15 @@ REXCVAR_DEFINE_BOOL(input_ignore_held_after_menu, true, "Input",
                     "released and pressed again")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 namespace rex::input {
+
+namespace {
+std::atomic<bool> keyboard_last_used[kMaxGuestUsers];
+}  // namespace
+
+bool KeyboardLastUsed(uint32_t user_index) {
+  return user_index < kMaxGuestUsers && keyboard_last_used[user_index].load(std::memory_order_relaxed);
+}
+
 void TestRumbleCommand();
 }  // namespace rex::input
 REXCVAR_DEFINE_BOOL(hid_rumble_enabled, true, "Input", "Enable controller vibration");
@@ -512,6 +522,11 @@ X_RESULT InputSystem::GetState(uint32_t user_index, X_INPUT_STATE* out_state) {
       return X_ERROR_DEVICE_NOT_CONNECTED;
     }
     merged = {};
+  }
+
+  if (user_index < kMaxGuestUsers) {
+    const DeviceInfo* active = DeviceInfoFor(active_devices_.Active(user_index));
+    keyboard_last_used[user_index].store(active && active->synthetic, std::memory_order_relaxed);
   }
 
   const uint16_t menu_chord_buttons = ChordMaskFromSpec(REXCVAR_GET(menu_chord));

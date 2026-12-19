@@ -30,6 +30,10 @@ class Window;
 
 namespace rex::input {
 
+/// Whether the device a guest user last used (pressed something on) is the keyboard / mouse pad (true)
+/// or a controller (false; also before any input). For prompts that follow the device in hand. Any thread.
+bool KeyboardLastUsed(uint32_t user_index);
+
 class InputSystem : public system::IInputSystem {
  public:
   explicit InputSystem(rex::ui::Window* window);
