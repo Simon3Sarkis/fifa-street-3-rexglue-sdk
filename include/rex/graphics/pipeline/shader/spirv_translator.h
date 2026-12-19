@@ -239,7 +239,9 @@ class SpirvShaderTranslator : public ShaderTranslator {
 
   // vulkan_offline_vertex_fetch: the most vertex fetch instructions a vertex shader may have to
   // be translated with them read from the system constants.
-  static constexpr uint32_t kMaxRuntimeVertexFetchSlots = 32;
+  // The most vertex fetches seen in one shader: 16 (Knights Contract; GRAW 2 and Top Spin 3 14,
+  // GRAW 8, of 2,080 stored vertex shaders). Only the slots a shader has are uploaded per draw.
+  static constexpr uint32_t kMaxRuntimeVertexFetchSlots = 64;
 
   struct SystemConstants {
     uint32_t flags;

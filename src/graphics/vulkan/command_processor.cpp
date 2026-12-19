@@ -8956,6 +8956,7 @@ void VulkanCommandProcessor::UpdateSystemConstantValues(
   system_constants_.ps_param_gen = offline_ps_param_gen_;
 
   // vulkan_offline_vertex_fetch: the real vertex fetch instructions of the draw's vertex shader.
+  offline_vertex_fetch_slot_count_ = 0;
   if (offline_vertex_fetch_shader_) {
     const std::vector<uint32_t>& vfetch_offsets =
         offline_vertex_fetch_shader_->vertex_fetch_instruction_offsets();
@@ -8963,6 +8964,8 @@ void VulkanCommandProcessor::UpdateSystemConstantValues(
     size_t vfetch_slot_count =
         std::min(vfetch_offsets.size(),
                  size_t(SpirvShaderTranslator::kMaxRuntimeVertexFetchSlots));
+    offline_vertex_fetch_slot_count_ = uint32_t(vfetch_slot_count);
+    dirty |= offline_vertex_fetch_slot_count_ > offline_vertex_fetch_uploaded_slot_count_;
     for (size_t i = 0; i < vfetch_slot_count; ++i) {
       const uint32_t* vfetch_words = vfetch_ucode + size_t(vfetch_offsets[i]) * 3;
       uint32_t* slot = system_constants_.vertex_fetch_slots[i];
@@ -9274,11 +9277,12 @@ bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
         ~(UINT32_C(1) << SpirvShaderTranslator::kDescriptorSetConstants);
     size_t uniform_buffer_alignment =
         size_t(vulkan_device->properties().minUniformBufferOffsetAlignment);
-    // System constants (vulkan_offline_vertex_fetch: with the vertex fetch slots only where a
-    // shader may read them).
+    // System constants (vulkan_offline_vertex_fetch: with the vertex fetch slots the draw's shader
+    // reads; a shader without runtime vertex fetch doesn't declare them).
     const size_t system_constants_upload_size =
-        pipeline_cache_->IsOfflineVertexFetch()
-            ? sizeof(SpirvShaderTranslator::SystemConstants)
+        offline_vertex_fetch_slot_count_
+            ? offsetof(SpirvShaderTranslator::SystemConstants, vertex_fetch_slots) +
+                  sizeof(uint32_t) * 4 * size_t(offline_vertex_fetch_slot_count_)
             : offsetof(SpirvShaderTranslator::SystemConstants, vertex_fetch_slots_padding);
     if (!(current_constant_buffers_up_to_date_ &
           (UINT32_C(1) << SpirvShaderTranslator::kConstantBufferSystem))) {
@@ -9292,6 +9296,7 @@ bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
       }
       buffer_info.range = system_constants_upload_size;
       std::memcpy(mapping, &system_constants_, system_constants_upload_size);
+      offline_vertex_fetch_uploaded_slot_count_ = offline_vertex_fetch_slot_count_;
       current_constant_buffers_up_to_date_ |= UINT32_C(1)
                                               << SpirvShaderTranslator::kConstantBufferSystem;
     }
