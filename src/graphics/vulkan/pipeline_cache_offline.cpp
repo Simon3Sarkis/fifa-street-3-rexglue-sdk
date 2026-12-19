@@ -70,11 +70,6 @@ REXCVAR_DEFINE_BOOL(vulkan_offline_geometry_variants, true, "GPU/Vulkan",
                     "SDK adds for them)")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
-REXCVAR_DEFINE_BOOL(vulkan_offline_param_gen_variants, false, "GPU/Vulkan",
-                    "vulkan_offline_pipelines: at start, also make every pixel shader's library "
-                    "without the per-draw pixel parameters and input count (draws that need neither "
-                    "take it: less GPU time, twice the pixel shader libraries)")
-    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 REXCVAR_DEFINE_BOOL(vulkan_offline_centroid_variants, true, "GPU/Vulkan",
                     "vulkan_offline_pipelines: at start, also make every pixel shader's library "
                     "with all inputs sampled at the centroid (multisampled draws)")
@@ -879,9 +874,6 @@ void VulkanPipelineCache::GetOfflinePredictedModifications(
         (modification.pixel.interpolator_mask && REXCVAR_GET(vulkan_offline_centroid_variants))
             ? 2
             : 1;
-    // vulkan_offline_param_gen_variants: also a translation without the per-draw pixel parameters
-    // and input count.
-    const uint32_t param_gen_variants = REXCVAR_GET(vulkan_offline_param_gen_variants) ? 2 : 1;
     const bool early_hint_variant =
         render_target_cache_.GetPath() == RenderTargetCache::Path::kHostRenderTargets &&
         shader.implicit_early_z_write_allowed();
@@ -911,16 +903,13 @@ void VulkanPipelineCache::GetOfflinePredictedModifications(
     }
     for (uint32_t centroid_mask : centroid_masks) {
       modification.pixel.interpolators_centroid = centroid_mask;
-      for (uint32_t static_inputs = 0; static_inputs < param_gen_variants; ++static_inputs) {
-        modification.pixel.offline_static_inputs = static_inputs;
+      modification.pixel.depth_stencil_mode =
+          SpirvShaderTranslator::Modification::DepthStencilMode::kNoModifiers;
+      modifications_out.push_back(modification.value);
+      if (early_hint_variant) {
         modification.pixel.depth_stencil_mode =
-            SpirvShaderTranslator::Modification::DepthStencilMode::kNoModifiers;
+            SpirvShaderTranslator::Modification::DepthStencilMode::kEarlyHint;
         modifications_out.push_back(modification.value);
-        if (early_hint_variant) {
-          modification.pixel.depth_stencil_mode =
-              SpirvShaderTranslator::Modification::DepthStencilMode::kEarlyHint;
-          modifications_out.push_back(modification.value);
-        }
       }
     }
   }

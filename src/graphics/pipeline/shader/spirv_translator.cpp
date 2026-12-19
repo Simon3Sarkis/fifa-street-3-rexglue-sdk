@@ -2877,9 +2877,8 @@ void SpirvShaderTranslator::StartFragmentShaderBeforeMain() {
   }
 
   // vulkan_offline_pipelines: the pixel parameters are chosen per draw (system constants).
-  const bool param_gen_dynamic = !is_depth_only_fragment_shader_ &&
-                                 shader_modification.pixel.offline &&
-                                 !shader_modification.pixel.offline_static_inputs;
+  const bool param_gen_dynamic =
+      !is_depth_only_fragment_shader_ && shader_modification.pixel.offline;
   bool param_gen_needed = param_gen_dynamic || (!is_depth_only_fragment_shader_ &&
                                                 GetPsParamGenInterpolator() != UINT32_MAX);
 
@@ -3208,8 +3207,7 @@ void SpirvShaderTranslator::StartFragmentShaderInMain() {
   // vulkan_offline_pipelines: the vertex shader of the draw is not known at translation time, the
   // inputs it doesn't write read as 0, as with the stock vertex/pixel mask intersection.
   spv::Id offline_vs_interpolator_count = spv::NoResult;
-  if (GetSpirvShaderModification().pixel.offline &&
-      !GetSpirvShaderModification().pixel.offline_static_inputs && interpolator_mask) {
+  if (GetSpirvShaderModification().pixel.offline && interpolator_mask) {
     id_vector_temp_.clear();
     id_vector_temp_.push_back(builder_->makeIntConstant(kSystemConstantVsInterpolatorCount));
     offline_vs_interpolator_count = builder_->createLoad(
