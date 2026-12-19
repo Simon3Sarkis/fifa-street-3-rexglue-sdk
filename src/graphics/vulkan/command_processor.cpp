@@ -158,7 +158,7 @@ REXCVAR_DEFINE_STRING(ui_squeeze_vs, "", "GPU",
                       "rows in c0 (clip x = dot(c0, pos)), p = positions in clip space, w = x y z through a world "
                       "matrix in c177-c180 and a view-projection in c181-c184 (row vectors, perspective; Top "
                       "Spin 3), r = drawn in the frame's pixels (no viewport transform: squeezed around the render "
-                      "target's centre), f = pictures (full-frame "
+                      "target's centre; placed by x times the viewport's x scale plus offset), f = pictures (full-frame "
                       "copies of the GPU's own frames drawn across, others squeezed around the frame's "
                       "centre); none = centred only")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
@@ -4631,9 +4631,9 @@ void VulkanCommandProcessor::PlaceUiDraw(const Shader& vertex_shader, char mode,
   const uint32_t* r = register_file_->values;
   if (mode == 'r') {
     // Drawn in the frame's own pixels (no viewport transform: the host viewport is the guard band, not
-    // the frame), so squeezed around the render target's centre.
+    // the frame), so squeezed around the render target's centre; with ui_wide_fill / ui_wide_hud, placed by
+    // the positions through the guest's viewport scale and offset (when enabled), in frame units (below).
     ui_place_about_frame_ = true;
-    return;
   }
   if (mode == 'f') {
     // A picture drawn into the frame (f = full-frame pictures and their small inserts). One that fills the
@@ -4718,6 +4718,17 @@ void VulkanCommandProcessor::PlaceUiDraw(const Shader& vertex_shader, char mode,
       m_x = 1.0f;  // positions already in clip space
       m_y = 0.0f;
       m_w = 0.0f;
+    } else if (mode == 'r') {
+      // Screen x = x * the viewport's x scale + its offset (each when enabled), then -1..1 across the frame.
+      const auto vte = register_file_->Get<reg::PA_CL_VTE_CNTL>();
+      float sx = 1.0f, ox = 0.0f;
+      if (vte.vport_x_scale_ena) std::memcpy(&sx, &r[XE_GPU_REG_PA_CL_VPORT_XSCALE], 4);
+      if (vte.vport_x_offset_ena) std::memcpy(&ox, &r[XE_GPU_REG_PA_CL_VPORT_XOFFSET], 4);
+      const float pitch = float(r[XE_GPU_REG_RB_SURFACE_INFO] & 0x3FFF);
+      if (pitch <= 0.0f) return;
+      m_x = sx / (pitch * 0.5f);
+      m_y = 0.0f;
+      m_w = ox / (pitch * 0.5f) - 1.0f;
     } else {
       return;
     }
@@ -4775,10 +4786,14 @@ void VulkanCommandProcessor::LogUiExtents(const Shader& vertex_shader, uint32_t 
     return v;
   };
   REXGPU_INFO("[ui extents] vs={:016X} n={} x {:.2f}..{:.2f} y {:.2f}..{:.2f} | c0 {:.5f} {:.5f} {:.5f} {:.5f} "
-              "| c12.x {:.5f} c13.x {:.5f} c15 {:.5f} {:.5f} | ps {:016X} depth {}",
+              "| c12.x {:.5f} c13.x {:.5f} c15 {:.5f} {:.5f} | ps {:016X} depth {} | vte {:03X} x scale {:.3f} "
+              "offset {:.3f} pitch {}",
               vertex_shader.ucode_data_hash(), index_count, min_x, max_x, min_y, max_y, c(0), c(1), c(2), c(3),
               c(48), c(52), c(60), c(61), active_pixel_shader() ? active_pixel_shader()->ucode_data_hash() : 0,
-              (r[XE_GPU_REG_RB_DEPTHCONTROL] & 0x2) ? "on" : "off");
+              (r[XE_GPU_REG_RB_DEPTHCONTROL] & 0x2) ? "on" : "off", r[XE_GPU_REG_PA_CL_VTE_CNTL] & 0xFFF,
+              [&] { float v; std::memcpy(&v, &r[XE_GPU_REG_PA_CL_VPORT_XSCALE], 4); return v; }(),
+              [&] { float v; std::memcpy(&v, &r[XE_GPU_REG_PA_CL_VPORT_XOFFSET], 4); return v; }(),
+              r[XE_GPU_REG_RB_SURFACE_INFO] & 0x3FFF);
 }
 
 bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t index_count,
@@ -8816,7 +8831,7 @@ void VulkanCommandProcessor::UpdateDynamicState(const draw_util::ViewportInfo& v
     const bool about_frame = ui_place_about_frame_ && pitch > 0.0f;
     const float center = about_frame ? pitch * float(draw_resolution_scale_x) * 0.5f
                                      : viewport.x + viewport.width * 0.5f;
-    const float half = viewport.width * 0.5f;
+    const float half = about_frame ? center : viewport.width * 0.5f;
     auto map = [&](float px) { return center + (px - center) * place_a + place_b * half; };
     const float viewport_center = viewport.x + viewport.width * 0.5f;
     viewport.width *= place_a;
