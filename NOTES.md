@@ -100,3 +100,23 @@ All on this PC (RTX 4090 driver 610.88, Radeon 780M driver 2.0.353), Knights Con
   cold test with the driver cache redirected; Steam Deck (RADV) check with the owner's OK and deck.lock.
 - All code commits are pushed (`offline-shaders`, last 244ffd64). KC's session has the results and its switches
   (KC 381b6f2).
+
+## Plan for the next turn (owner's request, 2026-12-18)
+
+The owner asked for these two to be on the plan:
+
+1. **Cover vertex shaders that fall back to the old per-layout path.**
+   - Raise `kMaxRuntimeVertexFetchSlots` from 32 (64 or more). Only changed slot words are uploaded per draw,
+     so the cost is small when they're unused. Measure the upload size and GPU time before and after.
+   - Handle a fetch whose destination register is relative (picked at run time), as the format is now.
+   - Behind its own switch; count, per game, how many shaders still fall back (log line at start).
+2. **Remove the AMD optimised-link stalls (130-230 ms in depth-only pipelines whose pixel shader discards).**
+   - a. Check whether the current AMD driver still drops the discard: rerun Super Odyssey's original case
+     (black squares) with `vulkan_offline_lto=0` on the 780M. If it's fixed, apply the workaround only to
+     older driver versions.
+   - b. If the bug is still there: fast link at the draw, optimised link on a background thread, swapped in
+     when ready (old pipeline destroyed after its last submission). Switch, default off.
+   - Steam Deck (RADV) is a different driver: test it separately (owner's OK and `deck.lock`).
+
+Then the four frame-time runs above, and the next port (Top Spin 3 first: it already has the shader-creation
+hook).
