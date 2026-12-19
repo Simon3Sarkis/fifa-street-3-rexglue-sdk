@@ -188,6 +188,12 @@ REXCVAR_DEFINE_DOUBLE(ui_squeeze_x, 1.0, "GPU",
                       "ui_squeeze_vs around their viewport's centre (1 = as the game draws them; a "
                       "wide picture keeps the 2D layer at its own shape)")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_DOUBLE(ui_squeeze_y, 1.0, "GPU",
+                      "Set by the game's code, not a setting: height factor for the draws of "
+                      "ui_squeeze_vs around their viewport's centre (1 = as the game draws them; a "
+                      "tall picture such as 16:10 keeps the 2D layer at its own shape). ui_wide_fill "
+                      "and ui_wide_hud work on it as on ui_squeeze_x, with top and bottom for sides")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_STRING(debug_log_draws_ps, "", "GPU/Debug",
                       "Comma-separated pixel shader ucode hashes (hex, or * for all) whose draws log "
                       "their render-backend state (targets, formats, depth/stencil, blend)");
@@ -4676,6 +4682,103 @@ void VulkanCommandProcessor::PlaceUiDraw(const Shader& vertex_shader, char mode,
   }
 }
 
+// ui_squeeze_y, the vertical twin of PlaceUiDraw: y_tall = a * y + b in clip units. By default the layer keeps
+// its shape in the middle of the frame's height; full-frame pictures copied from the GPU's own frames are drawn
+// as they are; ui_wide_fill draws layers as tall as the frame over its whole height and stretches those against
+// the top or the bottom to it; ui_wide_hud keeps draws near the top or the bottom at their distance to it.
+void VulkanCommandProcessor::PlaceUiDrawY(const Shader& vertex_shader, char mode, float squeeze,
+                                          uint32_t index_count, const IndexBufferInfo* index_buffer_info,
+                                          float& a, float& b) {
+  a = squeeze;
+  b = 0.0f;
+  const uint32_t* r = register_file_->values;
+  if (mode == 'f') {
+    float vp_scale_x, vp_offset_x;
+    std::memcpy(&vp_scale_x, &r[XE_GPU_REG_PA_CL_VPORT_XSCALE], 4);
+    std::memcpy(&vp_offset_x, &r[XE_GPU_REG_PA_CL_VPORT_XOFFSET], 4);
+    const float pitch = float(r[XE_GPU_REG_RB_SURFACE_INFO] & 0x3FFF);
+    vp_scale_x = std::abs(vp_scale_x);
+    const bool full_frame = pitch > 0.0f && std::abs(vp_scale_x * 2.0f - pitch) <= 2.0f &&
+                            std::abs(vp_offset_x - pitch * 0.5f) <= 2.0f;
+    if (full_frame) {
+      const Shader* ps = active_pixel_shader();
+      if (ps && !ps->texture_bindings().empty() &&
+          texture_cache_->IsActiveTextureResolutionScaled(ps->texture_bindings()[0].fetch_constant)) {
+        a = 1.0f;
+      }
+    }
+    return;
+  }
+  const bool fill = REXCVAR_GET(ui_wide_fill), hud = REXCVAR_GET(ui_wide_hud);
+  if (mode == 'c' || (!fill && !hud)) {
+    return;
+  }
+  auto c = [r](uint32_t i) {
+    float v;
+    std::memcpy(&v, &r[XE_GPU_REG_SHADER_CONSTANT_000_X + i], 4);
+    return v;
+  };
+  float lx0, lx1, ly0, ly1;
+  if (!ReadUiExtents(vertex_shader, index_count, index_buffer_info, lx0, lx1, ly0, ly1)) {
+    return;
+  }
+  float m_x, m_y, m_w;  // clip y = lx * m_x + ly * m_y + m_w
+  if (mode == 'e') {
+    m_x = c(12 * 4 + 1);
+    m_y = c(13 * 4 + 1);
+    m_w = c(15 * 4 + 1);
+  } else if (mode == 't') {
+    m_x = c(1);
+    m_y = c(5);
+    m_w = c(13);
+  } else if (mode == 's') {
+    m_x = c(4);
+    m_y = c(5);
+    m_w = c(7);
+  } else if (mode == 'p') {
+    m_x = 0.0f;
+    m_y = 1.0f;
+    m_w = 0.0f;
+  } else {
+    return;
+  }
+  const float ys[4] = {lx0 * m_x + ly0 * m_y + m_w, lx1 * m_x + ly0 * m_y + m_w,
+                       lx0 * m_x + ly1 * m_y + m_w, lx1 * m_x + ly1 * m_y + m_w};
+  const float y0 = std::min(std::min(ys[0], ys[1]), std::min(ys[2], ys[3]));
+  const float y1 = std::max(std::max(ys[0], ys[1]), std::max(ys[2], ys[3]));
+  const bool has_extents = std::isfinite(y0) && std::isfinite(y1) && y1 > y0;
+  if (!has_extents) {
+    return;
+  }
+  if (fill) {
+    constexpr float kEdge = 0.985f;
+    const bool low = y0 <= -kEdge, high = y1 >= kEdge;
+    if (low && high) {
+      a = 1.0f;
+      return;
+    }
+    if (low && y1 > -kEdge) {
+      a = std::min(8.0f, (squeeze * y1 + 1.0f) / (y1 + 1.0f));
+      b = a - 1.0f;
+      return;
+    }
+    if (high && y0 < kEdge) {
+      a = std::min(8.0f, (1.0f - squeeze * y0) / (1.0f - y0));
+      b = 1.0f - a;
+      return;
+    }
+  }
+  if (hud) {
+    const float centre = (y0 + y1) * 0.5f;
+    const float zone = float(REXCVAR_GET(ui_wide_hud_zone));
+    if (centre < -zone) {
+      b = squeeze - 1.0f;
+    } else if (centre > zone) {
+      b = 1.0f - squeeze;
+    }
+  }
+}
+
 // Debugging the 2D layer's placement: the extents of a draw's positions and the constants that transform
 // them.
 void VulkanCommandProcessor::LogUiExtents(const Shader& vertex_shader, uint32_t index_count,
@@ -5367,19 +5470,31 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
 
     CountWatchedDraw(vertex_shader->ucode_data_hash());
     // Update dynamic graphics pipeline state. The game's 2D layer may be drawn narrower (wide pictures).
-    float place_a = 1.0f, place_b = 0.0f;
+    float place_a = 1.0f, place_b = 0.0f, place_ay = 1.0f, place_by = 0.0f;
     char ui_mode = 'c';
-    if (const double ui_squeeze = REXCVAR_GET(ui_squeeze_x);
-        ui_squeeze > 0.0 && ui_squeeze < 1.0 &&
+    const double ui_squeeze_raw = REXCVAR_GET(ui_squeeze_x);
+    const double ui_squeeze_y_raw = REXCVAR_GET(ui_squeeze_y);
+    const bool ui_squeeze_on = ui_squeeze_raw > 0.0 && ui_squeeze_raw < 1.0;
+    const bool ui_squeeze_y_on = ui_squeeze_y_raw > 0.0 && ui_squeeze_y_raw < 1.0;
+    if ((ui_squeeze_on || ui_squeeze_y_on) &&
         UiSqueezeMode(vertex_shader->ucode_data_hash(), pixel_shader ? pixel_shader->ucode_data_hash() : 0,
                       &ui_mode)) {
-      PlaceUiDraw(*vertex_shader, ui_mode, float(ui_squeeze), index_count, index_buffer_info, place_a,
-                  place_b);
+      const double ui_squeeze = ui_squeeze_on ? ui_squeeze_raw : 1.0;
+      if (ui_squeeze_on) {
+        PlaceUiDraw(*vertex_shader, ui_mode, float(ui_squeeze), index_count, index_buffer_info, place_a,
+                    place_b);
+      }
+      if (ui_squeeze_y_on) {
+        PlaceUiDrawY(*vertex_shader, ui_mode, float(ui_squeeze_y_raw), index_count, index_buffer_info,
+                     place_ay, place_by);
+      }
       static bool logged = false;
       if (!logged) {
         logged = true;
-        REXGPU_INFO("2D layer drawn at {:.3f} of its width (ui_squeeze_x), fill {}, HUD to the sides {}",
-                    ui_squeeze, REXCVAR_GET(ui_wide_fill), REXCVAR_GET(ui_wide_hud));
+        REXGPU_INFO("2D layer drawn at {:.3f} of its width (ui_squeeze_x), {:.3f} of its height "
+                    "(ui_squeeze_y), fill {}, HUD to the sides {}",
+                    ui_squeeze, ui_squeeze_y_on ? ui_squeeze_y_raw : 1.0, REXCVAR_GET(ui_wide_fill),
+                    REXCVAR_GET(ui_wide_hud));
       }
     }
     if (int32_t left = REXCVAR_GET(debug_log_ui_extents);
@@ -5388,7 +5503,8 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
       REXCVAR_SET(debug_log_ui_extents, left - 1);
       LogUiExtents(*vertex_shader, index_count, index_buffer_info);
     }
-    UpdateDynamicState(viewport_info, primitive_polygonal, normalized_depth_control, place_a, place_b);
+    UpdateDynamicState(viewport_info, primitive_polygonal, normalized_depth_control, place_a, place_b,
+                       place_ay, place_by);
   }
 
   if (debug_team_profile_bg_draw) {
@@ -8590,7 +8706,8 @@ void VulkanCommandProcessor::DestroySwapFxaaSourceImage() {
 void VulkanCommandProcessor::UpdateDynamicState(const draw_util::ViewportInfo& viewport_info,
                                                 bool primitive_polygonal,
                                                 reg::RB_DEPTHCONTROL normalized_depth_control,
-                                                float place_a, float place_b) {
+                                                float place_a, float place_b, float place_ay,
+                                                float place_by) {
 #if XE_GPU_FINE_GRAINED_DRAW_SCOPES
   SCOPE_profile_cpu_f("gpu");
 #endif  // XE_GPU_FINE_GRAINED_DRAW_SCOPES
@@ -8648,6 +8765,20 @@ void VulkanCommandProcessor::UpdateDynamicState(const draw_util::ViewportInfo& v
     const float right = map(float(scissor_rect.offset.x) + float(scissor_rect.extent.width));
     scissor_rect.offset.x = std::max(int32_t(0), int32_t(std::floor(left)));
     scissor_rect.extent.width = uint32_t(std::max(0.0f, std::ceil(right) - float(scissor_rect.offset.x)));
+  }
+  if ((place_ay != 1.0f || place_by != 0.0f) && viewport.height > 1.0f) {
+    // ui_squeeze_y: clip y -> a * y + b, the scissor with it. Clip y goes up or down the target as the
+    // translated vertex shader's y scale (ndc_scale[1]) says.
+    const float center = viewport.y + viewport.height * 0.5f;
+    const float half = viewport.height * 0.5f * (viewport_info.ndc_scale[1] < 0.0f ? -1.0f : 1.0f);
+    auto map = [&](float py) { return center + (py - center) * place_ay + place_by * half; };
+    viewport.height *= place_ay;
+    viewport.y = center + place_by * half - viewport.height * 0.5f;
+    const float y0 = map(float(scissor_rect.offset.y));
+    const float y1 = map(float(scissor_rect.offset.y) + float(scissor_rect.extent.height));
+    const float top = std::min(y0, y1), bottom = std::max(y0, y1);
+    scissor_rect.offset.y = std::max(int32_t(0), int32_t(std::floor(top)));
+    scissor_rect.extent.height = uint32_t(std::max(0.0f, std::ceil(bottom) - float(scissor_rect.offset.y)));
   }
   SetViewport(viewport);
   SetScissor(scissor_rect);
