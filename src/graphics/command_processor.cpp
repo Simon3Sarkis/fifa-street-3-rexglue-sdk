@@ -66,6 +66,9 @@ REXCVAR_DEFINE_INT32(frame_interpolation_min_match, 80, "GPU",
 REXCVAR_DEFINE_INT32(frame_interpolation_max_cut, 60, "GPU",
                      "Frame interpolation: share of matched draws (%) whose constants jump (a camera "
                      "cut) above which no in-between frame is drawn");
+REXCVAR_DEFINE_BOOL(frame_interpolation_frozen_draw_data, true, "GPU",
+                    "Frame interpolation: replays draw the frame's own vertex and index data (the host copy as "
+                    "the frame left it), not what the CPU has written there since (long thin triangles)");
 REXCVAR_DEFINE_BOOL(frame_interpolation_exact, false, "GPU/Debug",
                     "Frame interpolation check: the in-between frame is the frame itself (no blend), to "
                     "check that a replay draws the same picture");
@@ -2263,6 +2266,7 @@ void CommandProcessor::InterpReplay(const InterpFrame& frame, const std::vector<
   interp_table_pos_ = 0;
   interp_replay_frame_ = &frame;
   interp_xps_pos_ = 0;
+  OnInterpReplay(true);
   if (frame.stream.size() > 1) {
     // The stream ends with one pad dword (InterpSwap): the write offset must stay below the
     // capacity, which RingBuffer would wrap to 0.
@@ -2277,6 +2281,7 @@ void CommandProcessor::InterpReplay(const InterpFrame& frame, const std::vector<
       }
     }
   }
+  OnInterpReplay(false);
   interp_replaying_ = false;
   interp_table_ = nullptr;
   interp_replay_frame_ = nullptr;

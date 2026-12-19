@@ -63,6 +63,8 @@
 #include <rex/ui/vulkan/presenter.h>
 #include <rex/ui/vulkan/util.h>
 
+REXCVAR_DECLARE(bool, frame_interpolation_frozen_draw_data);
+
 namespace {
 // Physical memory the guest can also reach through the 0x7F000000 window (GPU writeback, XPS).
 constexpr uint32_t kXpsWindowSize = 0x01000000;
@@ -2686,6 +2688,15 @@ void VulkanCommandProcessor::WriteRegister(uint32_t index, uint32_t value) {
     }
     InvalidateVertexBufferResidency((index - XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0) / 2);
   }
+}
+
+void VulkanCommandProcessor::OnInterpReplay(bool active) {
+  if (shared_memory_) {
+    shared_memory_->SetDrawDataFrozen(active && REXCVAR_GET(frame_interpolation_frozen_draw_data));
+  }
+  // Vertex buffers marked in sync during a replay (with the frame's data) must be requested again by
+  // the next real draw.
+  InvalidateAllVertexBufferResidency();
 }
 
 void VulkanCommandProcessor::OnRegisterFileRestored() {
@@ -5760,7 +5771,8 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
             }
           }
         }
-        if (!shared_memory_->RequestRange(vfetch_constant.address << 2, vfetch_constant.size << 2)) {
+        if (!shared_memory_->RequestRangeForDraw(vfetch_constant.address << 2,
+                                                 vfetch_constant.size << 2)) {
           REXGPU_ERROR(
               "Failed to request vertex buffer at 0x{:08X} (size {}) in the shared "
               "memory",

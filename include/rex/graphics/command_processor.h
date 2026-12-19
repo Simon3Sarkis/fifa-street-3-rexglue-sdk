@@ -312,6 +312,8 @@ class CommandProcessor {
   // After the register file was restored wholesale (frame interpolation): the backend's state
   // derived from register writes is out of date.
   virtual void OnRegisterFileRestored() {}
+  // Frame interpolation: a replay starts (true) or ends (false).
+  virtual void OnInterpReplay(bool active) {}
   bool InterpSwap(uint32_t frontbuffer_ptr, uint32_t frontbuffer_width,
                   uint32_t frontbuffer_height);
   // Around a backend's upload of rewritten vertex data (the XPS window): recording keeps a copy of
