@@ -219,6 +219,14 @@ std::unique_ptr<InputScript> InputScript::Load(const std::filesystem::path& path
       script->events_.push_back(std::move(ev));
       script->events_.push_back(std::move(up));
       continue;
+    } else if (cmd == "POINTER") {
+      // "<t> pointer X Y": the mouse pointer at X, Y (0..1 of the window), as a mouse move (mnk_mode).
+      if (!(ss >> ev.x >> ev.y)) {
+        bad("pointer needs X Y (0..1 of the window)");
+        continue;
+      }
+      ev.kind = Kind::kPointer;
+      ev.end_ms = time;
     } else {
       bad("unknown command");
       continue;
@@ -365,6 +373,10 @@ uint32_t InputScript::ApplyLocked(uint32_t user_index, X_INPUT_GAMEPAD& pad,
                       ev.value == "1" ? "down" : "up", ok ? "" : " (FAILED: unknown key)");
           break;
         }
+        case Kind::kPointer:
+          rex::input::mnk::InjectPointer(ev.x, ev.y);
+          REXSYS_INFO("input_script: t={} ms (line {}): pointer {:.3f} {:.3f}", now, ev.line, ev.x, ev.y);
+          break;
         case Kind::kQuit:
           REXSYS_INFO("input_script: t={} ms (line {}): quit", now, ev.line);
           snaps.push_back(kQuitMarker);  // after any snap of the same tick
