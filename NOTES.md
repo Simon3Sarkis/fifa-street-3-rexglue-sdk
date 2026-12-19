@@ -25,7 +25,13 @@ Queue: `run_locked.ps1` (wait file `_shared\locks\wait\sdk.txt`, one waiter at a
      `.\run_locked.ps1 -Both -Game graw -Exe graw_campaign -Script camp_wide2 -Name cwB4 -Timeout 150 -GameArgs $w
      -Name2 cwA4 -GameArgs2 ($w + @('--wide_projection_vs=4','--wide_projection_x=0.75'))`
      (rebuild first, for 5a266e60: `.\run_locked.ps1 -Both -BuildOnly -BuildCmd '"<work>\build_graw.bat"' -Name grBuild3`).
-     Then python gpu_buckets.py runs/cwB4.log runs/cwA4.log. GRAW 2 wants it too (its projection not found yet).
+     Then python gpu_buckets.py runs/cwB4.log runs/cwA4.log.
+   - GRAW 2 (its answer, 18:4x; GRAW 2 paused too): the same pure projection in c4-c7 of every 3D draw, rows z-up
+     (1.33044 / 2.36522 = 16:9, near 0.1), c0-c3 the world matrix; so `--wide_projection_vs=4` with x =
+     (16/9) / aspect. Its 2D layer (VS BC85A0722BC60F1F, 5E86638787777C19) has c4-c7 (1.125 / 2 / w row 0 0 0 1):
+     rejected by the w-row test. Not checked: the 512x512 passes' c4-c7 (VS 75BADCA4 / A8FE38D6 / 4ED348AA), weapon
+     view, scopes, map. One frame's constants: GRAW2\work\runs\hud2_m00.log ("frame=6284"). Its ready command is at
+     the top of GRAW2\PLAN.md; its aspect comes from `graw2_wide_aspect` (campaign\src\graw2_campaign_app.h).
 3. **GRAW 2 mission 4, command processor ~3.3 us a draw (its NOTES 37):** test copy graw2-bin (its 16:02 campaign exe
    + AI DLL, game junction), graw2-cache (its shader store copy), SDK worktree `_shared\sdk-graw2-cp` branch graw2-cp
    = origin/graw2 438acce7 (local, nothing changed yet), built (g2Build0). Profile run: `.\prof_graw2.ps1 -Name g2P1`
