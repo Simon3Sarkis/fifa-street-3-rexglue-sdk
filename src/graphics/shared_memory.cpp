@@ -105,6 +105,13 @@ void SharedMemory::SetSystemPageBlocksValidWithGpuDataWritten() {
   system_page_flags_valid_ = system_page_flags_valid_and_gpu_written_;
 }
 
+void SharedMemory::DebugCopyPageFlags(std::vector<uint64_t>& valid,
+                                      std::vector<uint64_t>& valid_and_gpu_written) {
+  auto global_lock = global_critical_region_.Acquire();
+  valid = system_page_flags_valid_;
+  valid_and_gpu_written = system_page_flags_valid_and_gpu_written_;
+}
+
 void SharedMemory::ClearCache() {
   // Keeping GPU-written data, so "invalidated by GPU".
   FireWatches(0, (kBufferSize - 1) >> page_size_log2_, true);

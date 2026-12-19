@@ -152,6 +152,10 @@ class VulkanCommandProcessor : public CommandProcessor {
                           uint32_t dword_count) override;
   void InitializeShaderStorage(const std::filesystem::path& cache_root, uint32_t title_id,
                                bool blocking) override;
+  bool RequestContextReset() override {
+    context_reset_requested_ = true;
+    return true;
+  }
 
   ui::vulkan::VulkanDevice* GetVulkanDevice() const {
     return static_cast<const ui::vulkan::VulkanProvider*>(graphics_system_->provider())
@@ -268,6 +272,11 @@ class VulkanCommandProcessor : public CommandProcessor {
  protected:
   bool SetupContext() override;
   void ShutdownContext() override;
+  // RequestContextReset, at the end of a swap.
+  void ResetContext();
+  std::atomic<bool> context_reset_requested_{false};
+  std::filesystem::path shader_storage_root_;
+  uint32_t shader_storage_title_id_ = 0;
 
   void WriteRegister(uint32_t index, uint32_t value) override;
   void WriteRegistersFromMem(uint32_t start_index, uint32_t* base, uint32_t num_registers) override;
