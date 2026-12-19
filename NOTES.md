@@ -317,3 +317,11 @@ Main color passes only (us/frame, `gpu_buckets.py`: gpu_phases split by pass), i
   (same switch, next hold) repeats them. Next (queued after a build): this switch
   together with `vulkan_offline_param_gen_variants` (brought back in 5d437948, off), so that draws without pixel
   parameters also lose the FragCoord / FrontFacing / point coordinate inputs.
+- With `vulkan_offline_param_gen_variants` as well (KC, 4090 at 3x, one hold on both slots after a build in the
+  hold; pcA1 both switches, then piA3 ps_inputs_from_vs alone), main pass us/frame piA3 / pcA1: title 1,161 / 1,101
+  (-5.2 %), menu 770 / 710 (-7.8 %), movie 815 / 805, cutscene 809 / 800. Stock stS5 was 1,079 / 719 / 753 / 747,
+  so the title and menu are near stock with both. Cost: 8,427 libraries at boot instead of 5,223 (3.2 s instead of
+  1.8 s); pcA1 made one library while playing in 170 ms (piA3: at most 3.8 ms). pcA1 ran first (idle GPU before it),
+  so the reverse order (piA4, then pcA2) is queued before this counts.
+- piA3, the clean repeat of ps_inputs_from_vs alone against piB2 (off): title 1,173 / 1,161 (-1 %), menu 771 / 770:
+  alone it is within noise.
