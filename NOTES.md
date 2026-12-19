@@ -240,3 +240,22 @@ Main color passes only (us/frame, `gpu_buckets.py`: gpu_phases split by pass), i
   pre-rasterization libraries per pixel shader input count (more libraries, or links made while playing).
 - `--dump_shaders` ends this build at start (exit 0xC0000409, stock and offline both, right after "Initializing
   shader storage"), so the SPIR-V of the two paths wasn't compared. Not looked into.
+
+### Stored centroid masks (2026-12-19, Top Spin 3 and GRAW's misses)
+
+- Top Spin 3 offc1 (its NOTES 33): 39 libraries made while playing, 35 of them pixel shader libraries with a
+  "centers and centroids" pattern (SQ_INTERPOLATOR_CNTL), 190-436 ms each. GRAW cold3_mp (its NOTES 48, mask
+  list "1"): 50, 45 of them with a mixed pattern. The offline preparation predicted none / all at the centroid and
+  the `vulkan_offline_centroid_patterns` list for every pixel shader, and read nothing from the stored pipeline
+  descriptions, though both ports' recipes list the exact pipelines.
+- `vulkan_offline_stored_centroid_masks` (05aba247, default on, offline only): each pixel shader also gets a
+  library for each mixed pattern its stored pipelines had. From a stock description it takes the pattern's
+  center interpolators and puts the rest (the inputs the vertex shader doesn't write) at the centroid.
+- Checked on the two games' storage after those runs, read-only (`tools`: a 68-byte record parse of the .xpso):
+  Top Spin 3: 794 stored pipelines, 353 pixel shaders with a mixed pattern; covers 34 of the 35 (the other,
+  A8D1E41B, has no centroid input and is one of the shaders the game creates while it runs). GRAW: 299 stored
+  pipelines, 123 pixel shaders with a mixed pattern; covers 41 of the 45 mixed misses.
+- So a port can keep the pattern list short (GRAW multiplayer's "1": 8.9 s at start instead of 22 s) and still
+  get its recipe's patterns. Not yet measured in a game run: for the ports' cold pairs.
+- The offline path still writes no pipeline descriptions of its own to the storage, so a game without a recipe
+  only learns these from stock runs.
