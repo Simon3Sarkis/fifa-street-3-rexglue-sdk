@@ -41,6 +41,14 @@ bool KeyDown(std::string_view name);
 bool PointerInWindow(float* x, float* y, float* aspect = nullptr);  // aspect: window width / height
 // Tests (input scripts' `pointer` command): the pointer as if the mouse moved there (0..1 of the window).
 void InjectPointer(float x, float y);
+/// Native mouse aim: the mouse movement since the last call, in pixels of raw relative motion (no
+/// acceleration), while the pointer is captured for mouse look; a game hook adds it to the camera's
+/// yaw / pitch. Returns false (and 0, 0) while the mouse isn't captured. Any thread. A game that does
+/// this sets mnk_mouse_to_stick = false so the mouse doesn't also move the right stick.
+bool TakeMouseLook(float* dx, float* dy);
+
+/// True while the pointer is locked for mouse look (cursor hidden).
+bool IsMouseCaptured();
 
 class MnkInputDriver final : public InputDriver,
                              public rex::ui::WindowInputListener,
@@ -98,10 +106,6 @@ class MnkInputDriver final : public InputDriver,
 
   std::mutex state_mutex_;
   bool key_down_[256] = {};
-  // Wheel notches not yet given as presses (up, down), and the press / gap in progress.
-  int wheel_pending_[2] = {};
-  int64_t wheel_until_ms_[2] = {};
-  bool wheel_down_[2] = {};
 
   // Mouse delta tracking. Fractional because relative motion arrives in
   // fractions of a pixel, and truncating each event drops slow movement.
@@ -125,6 +129,26 @@ class MnkInputDriver final : public InputDriver,
   std::atomic<bool> mouse_capture_update_queued_{false};
 
   std::atomic<bool> has_focus_{true};
+
+  // Mouse wheel binds ("WheelUp" / "WheelDown"): each notch is a press of kWheelPressMs, then a
+  // release of the same length, so the game sees every notch as one press.
+  int wheel_pending_[2] = {};
+  uint64_t wheel_phase_until_ms_[2] = {};
+  bool wheel_down_[2] = {};
+  void UpdateWheelLocked();
+
+  // Automatic device switching: cursor position of the last "mouse used" note (UI thread).
+  int32_t noted_mouse_x_ = 0;
+  int32_t noted_mouse_y_ = 0;
+  // A controller press hides the cursor (input_hide_cursor_with_pad); mouse or key use brings it back.
+  // UI thread only.
+  bool pad_hid_cursor_ = false;
+  rex::ui::Window::CursorVisibility pad_saved_visibility_ = rex::ui::Window::CursorVisibility::kVisible;
+  int family_listener_id_ = 0;
+  void HideCursorForPadFromUIThread();
+  void RestoreCursorAfterPadFromUIThread();
+  // Mouse moved / clicked / key pressed: prompts to keyboard (when enabled) and the cursor back.
+  void NoteMouseOrKeyFromUIThread(bool enabled);
 
   // Keystroke queue
   std::queue<X_INPUT_KEYSTROKE> keystroke_queue_;

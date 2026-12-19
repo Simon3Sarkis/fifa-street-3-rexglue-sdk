@@ -11,6 +11,7 @@
 #include <rex/input/mnk/mnk_input_driver.h>
 
 #include <rex/cvar.h>
+#include <rex/input/active_device.h>
 #include <rex/input/input.h>
 #include <rex/logging.h>
 #include <rex/ui/keybinds.h>
@@ -30,6 +31,16 @@ REXCVAR_DEFINE_BOOL(mnk_mouse, false, "Input",
                     "from the keybind_rstick_* keys only");
 REXCVAR_DEFINE_DOUBLE(mnk_sensitivity, 1.0, "Input", "Mouse sensitivity for right stick")
     .range(0.01, 10.0);
+REXCVAR_DEFINE_BOOL(mnk_mouse_to_stick, true, "Input",
+                    "Mouse look moves the right stick. Off for games whose camera takes the mouse "
+                    "movement itself (native mouse aim through rex::input::mnk::TakeMouseLook)");
+REXCVAR_DEFINE_BOOL(input_hide_cursor_with_pad, true, "Input",
+                    "Hide the mouse cursor while a controller is in use; moving the mouse or pressing a "
+                    "key brings it back");
+REXCVAR_DEFINE_BOOL(mnk_modifiers_exact, true, "Input",
+                    "Binds match Shift / Ctrl / Alt exactly (\"Up\" stays silent while Shift is held, so "
+                    "\"Shift+Up\" can be another bind). Off for PC-style layouts where Shift and Ctrl are keys "
+                    "of their own (run, crouch) and must not block the other keys held with them");
 
 REXCVAR_DEFINE_STRING(keybind_a, "Semicolon,Space", "Input/Keybinds/Controller", "A button");
 REXCVAR_DEFINE_STRING(keybind_b, "Quote,Backspace", "Input/Keybinds/Controller", "B button");
@@ -123,10 +134,21 @@ std::string_view TrimSpaces(std::string_view s) {
   return s;
 }
 
+// The wheel as two pseudo keys (unused Windows virtual-key codes).
+constexpr uint16_t kWheelUpVk = 0x0E;
+constexpr uint16_t kWheelDownVk = 0x0F;
+constexpr uint64_t kWheelPressMs = 50;
+
 bool TokenPressed(const bool (&key_down)[256], std::string_view token, uint8_t live_mods) {
   uint8_t want = TakeModifiers(token);
-  if (want != live_mods) {
+  if (REXCVAR_GET(mnk_modifiers_exact) ? want != live_mods : (want & live_mods) != want) {
     return false;
+  }
+  if (token == "WheelUp") {
+    return key_down[kWheelUpVk];
+  }
+  if (token == "WheelDown") {
+    return key_down[kWheelDownVk];
   }
   rex::ui::VirtualKey vk = rex::ui::ParseVirtualKey(token);
   if (vk == rex::ui::VirtualKey::kNone) {
@@ -151,6 +173,16 @@ std::atomic<float> pointer_x{0.0f}, pointer_y{0.0f}, pointer_aspect{16.0f / 9.0f
 uint16_t KeyIndex(std::string_view name) {
   const uint16_t idx = static_cast<uint16_t>(rex::ui::ParseVirtualKey(name));
   return idx < 256 ? idx : 0;
+// Native mouse aim (TakeMouseLook): filled on the UI thread while captured, drained by the game.
+std::mutex g_look_mutex;
+float g_look_dx = 0.0f;
+float g_look_dy = 0.0f;
+std::atomic<bool> g_mouse_captured{false};
+
+uint64_t NowMs() {
+  return uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(
+                      std::chrono::steady_clock::now().time_since_epoch())
+                      .count());
 }
 
 }  // namespace
@@ -201,6 +233,16 @@ bool InjectKey(std::string_view name, bool down) {
   }
   return true;
 }
+bool TakeMouseLook(float* dx, float* dy) {
+  std::lock_guard lock(g_look_mutex);
+  const bool captured = g_mouse_captured.load(std::memory_order_relaxed);
+  *dx = captured ? g_look_dx : 0.0f;
+  *dy = captured ? g_look_dy : 0.0f;
+  g_look_dx = g_look_dy = 0.0f;
+  return captured;
+}
+
+bool IsMouseCaptured() { return g_mouse_captured.load(std::memory_order_relaxed); }
 
 void SetMouseLookActive(bool active) {
   mouse_look_active.store(active, std::memory_order_relaxed);
@@ -232,7 +274,52 @@ void MnkInputDriver::OnWindowAvailable(rex::ui::Window* window) {
     }
     window->AddInputListener(this, window_z_order());
     window->AddListener(this);
+    if (!family_listener_id_) {
+      family_listener_id_ = AddInputFamilyListener([this](InputFamily family) {
+        if (!IsController(family) || !REXCVAR_GET(input_hide_cursor_with_pad)) {
+          return;
+        }
+        std::lock_guard lock(state_mutex_);
+        if (attached_window_) {
+          attached_window_->app_context().CallInUIThreadDeferred(
+              [this] { HideCursorForPadFromUIThread(); });
+        }
+      });
+    }
   }
+}
+
+void MnkInputDriver::HideCursorForPadFromUIThread() {
+  rex::ui::Window* window = attached_window_;
+  if (!window || mouse_captured_ || pad_hid_cursor_ || !IsController(LastUsedInput())) {
+    return;
+  }
+  pad_saved_visibility_ = window->GetCursorVisibility();
+  window->SetCursorVisibility(rex::ui::Window::CursorVisibility::kHidden);
+  pad_hid_cursor_ = true;
+  REXLOG_INFO("Input: cursor hidden (controller in use)");
+}
+
+void MnkInputDriver::RestoreCursorAfterPadFromUIThread() {
+  if (!pad_hid_cursor_) {
+    return;
+  }
+  pad_hid_cursor_ = false;
+  REXLOG_INFO("Input: cursor back (mouse or keyboard used)");
+  if (mouse_captured_) {
+    precapture_cursor_visibility_ = pad_saved_visibility_;  // shown again when the capture ends
+    return;
+  }
+  if (rex::ui::Window* window = attached_window_) {
+    window->SetCursorVisibility(pad_saved_visibility_);
+  }
+}
+
+void MnkInputDriver::NoteMouseOrKeyFromUIThread(bool enabled) {
+  if (enabled) {
+    NoteInputUsed(InputFamily::kKeyboardMouse);
+  }
+  RestoreCursorAfterPadFromUIThread();
 }
 
 void MnkInputDriver::OnClosing(rex::ui::UIEvent&) {
@@ -252,6 +339,14 @@ void MnkInputDriver::DetachFromWindow() {
     }
     if (mouse_capture_update_queued_.load(std::memory_order_relaxed)) {
       window->app_context().ExecutePendingFunctionsFromUIThread();
+    }
+    if (family_listener_id_) {
+      RemoveInputFamilyListener(family_listener_id_);
+      family_listener_id_ = 0;
+    }
+    if (pad_hid_cursor_) {
+      pad_hid_cursor_ = false;
+      window->SetCursorVisibility(pad_saved_visibility_);
     }
     ReleaseMouseCaptureFromUIThread(window);
     window->RemoveInputListener(this);
@@ -291,6 +386,7 @@ void MnkInputDriver::EnumerateDevices(std::vector<DeviceInfo>& out) {
   info.id = kMnkDevice;
   info.name = "Keyboard and Mouse";
   info.synthetic = true;
+  info.family = InputFamily::kKeyboardMouse;
   out.push_back(info);
 }
 
@@ -338,6 +434,7 @@ X_RESULT MnkInputDriver::GetDeviceState(DeviceId id, X_INPUT_STATE* out_state) {
   }
 
   std::lock_guard lock(state_mutex_);
+  UpdateWheelLocked();
   // Typed keys plus any a test holds (InjectKey).
   bool keys[256];
   for (int i = 0; i < 256; ++i) {
@@ -346,23 +443,6 @@ X_RESULT MnkInputDriver::GetDeviceState(DeviceId id, X_INPUT_STATE* out_state) {
     if (taken_keys[i].load(std::memory_order_relaxed)) {
       keys[i] = false;
     }
-  }
-  // Wheel notches: each one a 70 ms press of WheelUp / WheelDown, then a 70 ms gap.
-  const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                             std::chrono::steady_clock::now().time_since_epoch())
-                             .count();
-  for (int d = 0; d < 2; ++d) {
-    if (now_ms >= wheel_until_ms_[d]) {
-      if (wheel_down_[d]) {
-        wheel_down_[d] = false;
-        wheel_until_ms_[d] = now_ms + 70;
-      } else if (wheel_pending_[d] > 0) {
-        --wheel_pending_[d];
-        wheel_down_[d] = true;
-        wheel_until_ms_[d] = now_ms + 70;
-      }
-    }
-    keys[0x0E + d] = keys[0x0E + d] || wheel_down_[d];
   }
 
   uint16_t buttons = held_buttons.load(std::memory_order_relaxed);
@@ -422,7 +502,7 @@ X_RESULT MnkInputDriver::GetDeviceState(DeviceId id, X_INPUT_STATE* out_state) {
   if (IsBindPressed(keys, REXCVAR_GET(keybind_rstick_down)))
     ry -= INT16_MAX;
 
-  if (REXCVAR_GET(mnk_mouse) && IsMouseLookActive()) {
+  if (REXCVAR_GET(mnk_mouse) && REXCVAR_GET(mnk_mouse_to_stick) && IsMouseLookActive()) {
     double sensitivity = REXCVAR_GET(mnk_sensitivity);
     constexpr double kBaseScale = 200.0;
     rx += static_cast<int32_t>(double(mouse_dx_) * sensitivity * kBaseScale);
@@ -519,7 +599,16 @@ void MnkInputDriver::ApplyMouseCaptureFromUIThread() {
     return;
   }
   mouse_captured_ = true;
-  precapture_cursor_visibility_ = window->GetCursorVisibility();
+  // The capture hides the cursor from here on; when it ends, the cursor goes back to what it was
+  // before a controller hid it.
+  const bool pad_hidden = pad_hid_cursor_;
+  pad_hid_cursor_ = false;
+  {
+    std::lock_guard look_lock(g_look_mutex);
+    g_look_dx = g_look_dy = 0.0f;
+    g_mouse_captured.store(true, std::memory_order_relaxed);
+  }
+  precapture_cursor_visibility_ = pad_hidden ? pad_saved_visibility_ : window->GetCursorVisibility();
   window->SetCursorVisibility(rex::ui::Window::CursorVisibility::kHidden);
   window->CaptureMouse();
   relative_mouse_mode_ = window->SetRelativeMouseMode(true);
@@ -537,6 +626,7 @@ void MnkInputDriver::ReleaseMouseCaptureFromUIThread(rex::ui::Window* window) {
     return;
   }
   mouse_captured_ = false;
+  g_mouse_captured.store(false, std::memory_order_relaxed);
   window->SetCursorVisibility(precapture_cursor_visibility_);
   window->SetRelativeMouseMode(false);
   relative_mouse_mode_ = false;
@@ -565,6 +655,25 @@ void MnkInputDriver::RecenterCursorFromUIThread(int32_t x, int32_t y) {
   }
 }
 
+void MnkInputDriver::UpdateWheelLocked() {
+  const uint64_t now = NowMs();
+  const uint16_t vks[2] = {kWheelUpVk, kWheelDownVk};
+  for (int i = 0; i < 2; ++i) {
+    if (now < wheel_phase_until_ms_[i]) {
+      continue;
+    }
+    if (wheel_down_[i]) {
+      wheel_down_[i] = false;  // released for one phase between notches
+      wheel_phase_until_ms_[i] = now + kWheelPressMs;
+    } else if (wheel_pending_[i] > 0) {
+      --wheel_pending_[i];
+      wheel_down_[i] = true;
+      wheel_phase_until_ms_[i] = now + kWheelPressMs;
+    }
+    key_down_[vks[i]] = wheel_down_[i];
+  }
+}
+
 void MnkInputDriver::SetKeyState(uint16_t vk, bool down) {
   if (vk < 256) {
     key_down_[vk] = down;
@@ -572,6 +681,7 @@ void MnkInputDriver::SetKeyState(uint16_t vk, bool down) {
 }
 
 void MnkInputDriver::OnKeyDown(rex::ui::KeyEvent& e) {
+  NoteMouseOrKeyFromUIThread(IsEnabled() && has_focus_);
   if (!IsEnabled() || !has_focus_)
     return;
   std::lock_guard lock(state_mutex_);
@@ -587,16 +697,8 @@ void MnkInputDriver::OnKeyUp(rex::ui::KeyEvent& e) {
   SetKeyState(vk, false);
 }
 
-void MnkInputDriver::OnMouseWheel(rex::ui::MouseEvent& e) {
-  if (!IsEnabled() || !has_focus_ || e.scroll_y() == 0) {
-    return;
-  }
-  std::lock_guard lock(state_mutex_);
-  int& pending = wheel_pending_[e.scroll_y() > 0 ? 0 : 1];
-  pending = std::min(pending + 1, 8);
-}
-
 void MnkInputDriver::OnMouseDown(rex::ui::MouseEvent& e) {
+  NoteMouseOrKeyFromUIThread(IsEnabled() && has_focus_);
   if (!IsEnabled() || !has_focus_)
     return;
   std::lock_guard lock(state_mutex_);
@@ -647,20 +749,43 @@ void MnkInputDriver::OnMouseUp(rex::ui::MouseEvent& e) {
 }
 
 void MnkInputDriver::OnMouseMove(rex::ui::MouseEvent& e) {
-  if (!IsEnabled() || !has_focus_)
-    return;
   int32_t x = e.x();
   int32_t y = e.y();
+  if (!IsEnabled() || !has_focus_) {
+    // Keyboard and mouse aren't played with, but a moved mouse still gets its cursor back.
+    if (std::abs(x - noted_mouse_x_) + std::abs(y - noted_mouse_y_) >= 8) {
+      noted_mouse_x_ = x;
+      noted_mouse_y_ = y;
+      NoteMouseOrKeyFromUIThread(false);
+    }
+    return;
+  }
+  float dx, dy;
   {
     std::lock_guard lock(state_mutex_);
     if (relative_mouse_mode_) {
       // The pointer is locked, so the absolute position no longer moves.
-      mouse_dx_ += e.dx();
-      mouse_dy_ += e.dy();
+      dx = e.dx();
+      dy = e.dy();
     } else {
-      mouse_dx_ += float(x - prev_mouse_x_);
-      mouse_dy_ += float(y - prev_mouse_y_);
+      dx = float(x - prev_mouse_x_);
+      dy = float(y - prev_mouse_y_);
     }
+    mouse_dx_ += dx;
+    mouse_dy_ += dy;
+  }
+  if (mouse_captured_) {
+    std::lock_guard look_lock(g_look_mutex);
+    g_look_dx += dx;
+    g_look_dy += dy;
+  }
+  // Moving the mouse switches to keyboard/mouse prompts: any motion while captured, else a few
+  // pixels away from where it was last noted (a bumped desk doesn't count).
+  if (mouse_captured_ ? (dx != 0.0f || dy != 0.0f)
+                      : std::abs(x - noted_mouse_x_) + std::abs(y - noted_mouse_y_) >= 8) {
+    noted_mouse_x_ = x;
+    noted_mouse_y_ = y;
+    NoteMouseOrKeyFromUIThread(true);
   }
   prev_mouse_x_ = x;
   prev_mouse_y_ = y;
@@ -678,6 +803,18 @@ void MnkInputDriver::OnMouseMove(rex::ui::MouseEvent& e) {
   if (mouse_captured_ && !relative_mouse_mode_) {
     RecenterCursorFromUIThread(x, y);
   }
+}
+
+void MnkInputDriver::OnMouseWheel(rex::ui::MouseEvent& e) {
+  if (!IsEnabled() || !has_focus_ || e.scroll_y() == 0)
+    return;
+  NoteMouseOrKeyFromUIThread(true);
+  std::lock_guard lock(state_mutex_);
+  // scroll_y is in kScrollPerDetent units per notch; one press per notch (a smooth-scroll step counts as
+  // one), a few at most.
+  const int notches = std::abs(e.scroll_y()) / int(rex::ui::MouseEvent::kScrollPerDetent);
+  int& pending = wheel_pending_[e.scroll_y() > 0 ? 0 : 1];
+  pending = std::min(pending + std::max(notches, 1), 4);
 }
 
 void MnkInputDriver::OnLostFocus(rex::ui::UISetupEvent&) {
