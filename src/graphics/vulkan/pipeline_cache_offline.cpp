@@ -569,6 +569,34 @@ VkPipeline VulkanPipelineCache::GetOrCreateOfflineLibrary(
                   full_description.vertex_shader_modification, full_description.pixel_shader_hash,
                   full_description.pixel_shader_modification,
                   uint32_t(full_description.geometry_shader), full_description.render_pass_key.key);
+      // What this shader had (prepared or made before), to tell a variant the prediction missed
+      // from a shader it never reached.
+      if (type == OfflineLibraryType::kPreRasterization ||
+          type == OfflineLibraryType::kFragmentShader) {
+        const bool vertex = type == OfflineLibraryType::kPreRasterization;
+        const uint64_t hash = vertex ? key.vertex_shader_hash : key.pixel_shader_hash;
+        std::string others;
+        uint32_t other_count = 0;
+        {
+          std::lock_guard<std::mutex> lock(offline_libraries_mutex_);
+          for (const auto& entry : offline_libraries_[size_t(type)]) {
+            const PipelineDescription& other = entry.first;
+            if ((vertex ? other.vertex_shader_hash : other.pixel_shader_hash) != hash ||
+                entry.second.get() == library) {
+              continue;
+            }
+            if (++other_count <= 24) {
+              others += vertex ? fmt::format(" {:016X}/gs{}", other.vertex_shader_modification,
+                                             uint32_t(other.geometry_shader))
+                               : fmt::format(" {:016X}{}", other.pixel_shader_modification,
+                                             other.sample_rate_shading ? "/ssr" : "");
+            }
+          }
+        }
+        REXGPU_INFO("[offline]   this shader's other {} libraries ({}):{}",
+                    vertex ? "pre-rasterization" : "fragment shader", other_count,
+                    other_count ? others : std::string(" none"));
+      }
     } else {
       offline_stats_.prepared_libraries.fetch_add(1, std::memory_order_relaxed);
       if (REXCVAR_GET(vulkan_offline_log)) {
