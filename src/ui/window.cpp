@@ -59,6 +59,10 @@ REXCVAR_DEFINE_STRING(video_driver, "", "UI/Window",
                       "SDL's default for the session")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
+REXCVAR_DEFINE_BOOL(video_mode_follows_window, true, "Display",
+                    "Without video_mode_width / _height: the guest's video mode takes the window's size when "
+                    "window_width / _height are set (false: the resolution preset's, so a window of another "
+                    "shape shows the picture with bars instead of stretching it)");
 REXCVAR_DEFINE_INT32(video_mode_width, 1280, "Display", "Guest video mode width in pixels")
     .range(640, 0x0FFF)
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
