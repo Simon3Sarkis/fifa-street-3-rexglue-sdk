@@ -251,10 +251,11 @@ Main color passes only (us/frame, `gpu_buckets.py`: gpu_phases split by pass), i
 - `vulkan_offline_stored_centroid_masks` (05aba247, default on, offline only): each pixel shader also gets a
   library for each mixed pattern its stored pipelines had. From a stock description it takes the pattern's
   center interpolators and puts the rest (the inputs the vertex shader doesn't write) at the centroid.
-- Checked on the two games' storage after those runs, read-only (`tools`: a 68-byte record parse of the .xpso):
-  Top Spin 3: 794 stored pipelines, 353 pixel shaders with a mixed pattern; covers 34 of the 35 (the other,
-  A8D1E41B, has no centroid input and is one of the shaders the game creates while it runs). GRAW: 299 stored
-  pipelines, 123 pixel shaders with a mixed pattern; covers 41 of the 45 mixed misses.
+- Checked on the two games' storage after those runs, read-only (`tools/stored_centroid_check.py <xpso> <log>`):
+  Top Spin 3 (cache_offc1, offc1.log): 794 stored pipelines, 353 pixel shaders with a mixed pattern; covers all
+  34 of the in-play libraries with a mixed pattern (the 35th, A8D1E41B, has none at the centroid and is a shader
+  the game creates while it runs). GRAW (cold/cold3_mp, cold3_mp.log): 299 stored pipelines, 123 pixel shaders
+  with a mixed pattern; covers 41 of the 45 (4 pixel shaders the recipe has no pipeline for).
 - So a port can keep the pattern list short (GRAW multiplayer's "1": 8.9 s at start instead of 22 s) and still
   get its recipe's patterns. Not yet measured in a game run: for the ports' cold pairs.
 - The offline path still writes no pipeline descriptions of its own to the storage, so a game without a recipe
