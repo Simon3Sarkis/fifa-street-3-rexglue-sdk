@@ -136,6 +136,8 @@ class MnkInputDriver final : public InputDriver,
   int wheel_pending_[2] = {};
   uint64_t wheel_phase_until_ms_[2] = {};
   bool wheel_down_[2] = {};
+  float steer_x_ = 0.0f;       // mnk_steer_ramp_ms: the stick X given last
+  int64_t steer_last_ms_ = 0;  // when
   void UpdateWheelLocked();
 
   // Automatic device switching: cursor position of the last "mouse used" note (UI thread).

@@ -31,6 +31,11 @@ REXCVAR_DEFINE_BOOL(mnk_mouse, false, "Input",
                     "from the keybind_rstick_* keys only");
 REXCVAR_DEFINE_DOUBLE(mnk_sensitivity, 1.0, "Input", "Mouse sensitivity for right stick")
     .range(0.01, 10.0);
+REXCVAR_DEFINE_INT32(mnk_steer_ramp_ms, 0, "Input",
+                     "Keys on the left stick's left / right move it to full over this many ms (and back to "
+                     "the centre as fast), as a driving game's keyboard steering; 0 = at once, as a key is "
+                     "on or off")
+    .range(0, 1000);
 REXCVAR_DEFINE_BOOL(mnk_invert_y, false, "Input",
                     "Invert the mouse's up / down (mouse forward looks down); the stick and native mouse aim both")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
@@ -243,6 +248,18 @@ bool InjectKey(std::string_view name, bool down) {
   const uint16_t idx = static_cast<uint16_t>(vk);
   if (vk == rex::ui::VirtualKey::kNone || idx >= 256) {
     return false;
+  }
+  // A bindings page waits for a key (CaptureNextKey): a test's press goes to it, as a typed one does
+  // (here on the script's thread, not the UI thread).
+  if (down && rex::input::IsCapturingKey()) {
+    if (auto done = rex::input::TakeKeyCapture()) {
+      const std::string bind = vk == rex::ui::VirtualKey::kEscape   ? std::string()
+                               : vk == rex::ui::VirtualKey::kReturn ? std::string("Return")
+                                                           : rex::ui::VirtualKeyToString(vk);
+      REXLOG_INFO("Input: key capture (test key): '{}'", bind);
+      done(bind);
+      return true;
+    }
   }
   if (injected_keys[idx].exchange(down) != down) {
     injected_count += down ? 1 : -1;
@@ -496,6 +513,24 @@ X_RESULT MnkInputDriver::GetDeviceState(DeviceId id, X_INPUT_STATE* out_state) {
     ly += INT16_MAX;
   if (IsBindPressed(keys, REXCVAR_GET(keybind_lstick_down)))
     ly -= INT16_MAX;
+
+  // Keyboard steering: the stick's X follows the keys over mnk_steer_ramp_ms instead of jumping.
+  {
+    const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                               std::chrono::steady_clock::now().time_since_epoch())
+                               .count();
+    const int32_t ramp_ms = REXCVAR_GET(mnk_steer_ramp_ms);
+    const int64_t dt = std::clamp<int64_t>(now_ms - steer_last_ms_, 0, 100);
+    steer_last_ms_ = now_ms;
+    if (ramp_ms <= 0) {
+      steer_x_ = float(lx);
+    } else {
+      const float step = float(INT16_MAX) * float(dt) / float(ramp_ms);
+      const float target = float(lx);
+      steer_x_ = target > steer_x_ ? std::min(target, steer_x_ + step) : std::max(target, steer_x_ - step);
+      lx = int32_t(steer_x_);
+    }
+  }
 
   int32_t rx = 0;
   int32_t ry = 0;
