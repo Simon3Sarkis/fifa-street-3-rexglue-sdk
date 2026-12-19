@@ -67,6 +67,7 @@ class ImGuiDrawer : public WindowInputListener, public UIDrawer {
   void RemoveDialog(ImGuiDialog* dialog);
 
   Presenter* presenter() const { return presenter_; }
+  ImmediateDrawer* immediate_drawer() const { return immediate_drawer_; }
 
   // Whether Draw would render anything, so a caller that has to marshal to the
   // UI thread can skip the round trip entirely.
