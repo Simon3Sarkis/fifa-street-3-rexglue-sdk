@@ -27,6 +27,8 @@
 #include <rex/logging.h>
 #include <rex/ui/virtual_key.h>
 
+REXCVAR_DECLARE(std::string, hid_virtual_pad);
+
 REXCVAR_DEFINE_STRING(hid_mappings_file, "gamecontrollerdb.txt", "Input",
                       "Path to SDL gamecontroller mappings file");
 REXCVAR_DEFINE_BOOL(hid_hide_steam_input_duplicates, true, "Input",
@@ -231,6 +233,12 @@ void SDLInputDriver::OnWindowAvailable(rex::ui::Window* window) {
           },
           this);
 
+      // A test run's virtual pad (hid_virtual_pad) plays in the background too: SDL drops pad events
+      // while no window of ours has keyboard focus, and a test started from a script has none. Real
+      // pads keep SDL's default (no input while the game is in the background).
+      if (!REXCVAR_GET(hid_virtual_pad).empty()) {
+        SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
+      }
       // Initialize game controller subsystem
       if (!SDL_InitSubSystem(SDL_INIT_GAMEPAD)) {
         REXLOG_ERROR("SDL: Failed to init gamecontroller subsystem: {}", SDL_GetError());
