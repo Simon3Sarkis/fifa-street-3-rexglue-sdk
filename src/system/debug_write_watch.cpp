@@ -31,7 +31,8 @@ REXCVAR_DEFINE_STRING(debug_watch_guest_pattern, "", "Memory/Debug",
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 REXCVAR_DEFINE_STRING(debug_watch_guest_file, "", "Memory/Debug",
-                      "File polled every 250 ms for 'ADDR[:LEN][:rw]' (hex guest address; rw = reads too); "
+                      "File polled every 250 ms for 'ADDR[:LEN][:rw][=VALUE]' (hex guest address; rw = reads too; "
+                      "=VALUE: only writes leaving that hex word); "
                       "a new value moves the watch there (debug only)")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
@@ -56,6 +57,8 @@ Memory* memory_ = nullptr;
 uint32_t watch_guest_ = 0;
 uint32_t watch_len_ = 4;
 std::atomic<bool> watch_rw_{false};  // also break on reads
+std::atomic<bool> watch_value_on_{false};  // only hits that leave this value ("=XXXXXXXX" in the file)
+std::atomic<uint32_t> watch_value_{0};
 uintptr_t exe_base_ = 0;
 std::mutex hits_mutex_;
 std::unordered_map<uintptr_t, uint64_t>* hits_ = nullptr;
@@ -74,11 +77,11 @@ std::string Where(uintptr_t addr) {
   return fmt::format("{}+{:X}", base ? base + 1 : name, addr - reinterpret_cast<uintptr_t>(mod));
 }
 
-// The writer and up to five callers, unwound from the faulting context.
+// The writer and up to eight callers, unwound from the faulting context.
 std::string Stack(const CONTEXT* start) {
   CONTEXT c = *start;
   std::string out = Where(c.Rip);
-  for (int i = 0; i < 5; ++i) {
+  for (int i = 0; i < 8; ++i) {
     DWORD64 image = 0;
     auto* fn = RtlLookupFunctionEntry(c.Rip, &image, nullptr);
     if (!fn) {
@@ -102,6 +105,11 @@ LONG CALLBACK WatchHandler(PEXCEPTION_POINTERS ex) {
   }
   uintptr_t rip = ex->ContextRecord->Rip;
   ex->ContextRecord->Dr6 = 0;
+  if (watch_value_on_.load()) {
+    uint32_t now = 0;
+    std::memcpy(&now, reinterpret_cast<const void*>(watch_host_.load()), 4);
+    if (_byteswap_ulong(now) != watch_value_.load()) return EXCEPTION_CONTINUE_EXECUTION;
+  }
   uint64_t n;
   {
     std::lock_guard<std::mutex> lock(hits_mutex_);
@@ -139,6 +147,9 @@ void PollWatchFile() {
   if (len != 1 && len != 2 && len != 8) len = 4;
   if (!guest) return;
   watch_rw_.store(text.find("rw") != std::string::npos);
+  const auto eq = text.find('=');
+  watch_value_.store(eq == std::string::npos ? 0 : uint32_t(std::strtoul(text.c_str() + eq + 1, nullptr, 16)));
+  watch_value_on_.store(eq != std::string::npos);
   watch_len_ = len;
   watch_guest_ = guest;
   watch_host_.store(reinterpret_cast<uintptr_t>(memory_->TranslateVirtual(guest)) & ~uintptr_t(len - 1));
