@@ -13,6 +13,7 @@
 #include <sstream>
 
 #include <rex/cvar.h>
+#include <rex/input/mnk/mnk_input_driver.h>
 #include <rex/logging.h>
 
 namespace rex::input {
@@ -209,6 +210,24 @@ std::unique_ptr<InputScript> InputScript::Load(const std::filesystem::path& path
     } else if (cmd == "QUIT") {
       ev.kind = Kind::kQuit;
       ev.end_ms = time;
+    } else if (cmd == "KEY") {
+      // "<t> key <Name> <ms>": a keyboard key (keybind names, e.g. S, Up, Escape) held for ms, through
+      // the keyboard driver's bindings (mnk_mode).
+      int64_t ms = 120;
+      if (!(ss >> ev.text)) {
+        bad("key needs a key name");
+        continue;
+      }
+      ss >> ms;
+      ev.kind = Kind::kKey;
+      ev.value = "1";
+      ev.end_ms = time;
+      Event up = ev;
+      up.start_ms = up.end_ms = time + std::max<int64_t>(ms, 1);
+      up.value = "0";
+      script->events_.push_back(std::move(ev));
+      script->events_.push_back(std::move(up));
+      continue;
     } else {
       bad("unknown command");
       continue;
@@ -399,6 +418,12 @@ uint32_t InputScript::ApplyLocked(uint32_t user_index, X_INPUT_GAMEPAD& pad,
           REXSYS_INFO("input_script: t={} ms (line {}): snap {}", real, ev.line, ev.text);
           snaps.push_back(ev.text);
           break;
+        case Kind::kKey: {
+          const bool ok = rex::input::mnk::InjectKey(ev.text, ev.value == "1");
+          REXSYS_INFO("input_script: t={} ms (line {}): key {} {}{}", now, ev.line, ev.text,
+                      ev.value == "1" ? "down" : "up", ok ? "" : " (FAILED: unknown key)");
+          break;
+        }
         case Kind::kQuit:
           REXSYS_INFO("input_script: t={} ms (line {}): quit", now, ev.line);
           snaps.push_back(kQuitMarker);  // after any snap of the same tick
