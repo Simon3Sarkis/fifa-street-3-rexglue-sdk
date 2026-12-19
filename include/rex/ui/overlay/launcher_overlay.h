@@ -239,6 +239,15 @@ class LauncherDialog final : public ImGuiDialog, public SettingsModel {
     // picture shape now. Unset: those rows apply at the next start.
     std::function<bool()> reset_gpu_context;
     std::function<void()> apply_aspect_ratio;
+    // Controls tab, "Keyboard and mouse" (with mnk_mode on): the game's actions in the order the
+    // player reads them, each with the bind setting it uses (keybind_*: the pad button it presses).
+    // Click a key, then press the new key or mouse button (Esc keeps it, Delete clears it).
+    // Empty = the controller's buttons, generic.
+    struct KeyBinding {
+      std::string action;  // "Fire"
+      std::string cvar;    // "keybind_right_trigger"
+    };
+    std::vector<KeyBinding> key_bindings;
   };
   using CheckGameCallback = std::function<GameCheck(const std::filesystem::path&)>;
   using PlayCallback = std::function<void(const std::filesystem::path& game_path)>;
@@ -320,6 +329,9 @@ class LauncherDialog final : public ImGuiDialog, public SettingsModel {
   int first_tab_row_ = 0;
   ImFont* display_font_ = nullptr;
   int focus_frames_ = 3;  // options_menu_focus_row (testing) is applied over the first frames
+  // Key binding being changed (Controls tab): its index, and when the capture started.
+  int binding_capture_ = -1;
+  double binding_capture_since_ = 0.0;
 };
 
 }  // namespace rex::ui

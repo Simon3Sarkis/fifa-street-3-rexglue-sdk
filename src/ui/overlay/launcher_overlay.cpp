@@ -24,6 +24,7 @@
 #include <imgui.h>
 
 #include <rex/cvar.h>
+#include <rex/input/active_device.h>
 #include <rex/filesystem.h>
 #include <rex/logging.h>
 #include <rex/ui/imgui_drawer.h>
@@ -244,7 +245,15 @@ const std::vector<std::string_view> kLiveCvars = {
     "show_fps_counter_detail", "hid_rumble_enabled",            "hid_rumble_strength",
     "hid_trigger_effect",     "hid_light_bar",                   "hid_nintendo_button_labels",
     "hid_stick_deadzone",     "audio_volume",                    "present_variable_refresh",
-    "smooth_frame_pacing"};
+    "smooth_frame_pacing",
+    // Input: prompts, back paddles, keyboard and mouse (Controls tab).
+    "input_prompts", "hid_paddle_right1", "hid_paddle_left1", "hid_paddle_right2", "hid_paddle_left2",
+    "mnk_sensitivity", "mnk_invert_y", "keybind_a", "keybind_b", "keybind_x", "keybind_y",
+    "keybind_left_trigger", "keybind_right_trigger", "keybind_left_shoulder", "keybind_right_shoulder",
+    "keybind_lstick_up", "keybind_lstick_down", "keybind_lstick_left", "keybind_lstick_right",
+    "keybind_lstick_press", "keybind_rstick_up", "keybind_rstick_down", "keybind_rstick_left",
+    "keybind_rstick_right", "keybind_rstick_press", "keybind_dpad_up", "keybind_dpad_down",
+    "keybind_dpad_left", "keybind_dpad_right", "keybind_back", "keybind_start"};
 
 // Colours (0-1 RGBA), after FIFA Street 3's own menus: a parchment panel with ragged paint edges,
 // dark ink, the selected row in a red pill. Drawn with shapes only (no game art).
@@ -2526,6 +2535,202 @@ void LauncherDialog::OnDraw(ImGuiIO& io) {
     row_label("Stick deadzone", Applies::kNow);
     if (DrawCombo("##deadzone", deadzone_index_, deadzones, true, field_w)) {
       ApplyLive();
+    }
+
+    // ---- Input: prompts, back paddles, keyboard and mouse ----
+    // A combo over a string setting: the index of its value in `values`, written back on change.
+    auto string_combo = [&](const char* id, const char* cvar, const std::vector<Choice>& choices,
+                            const std::vector<const char*>& values) {
+      const std::string now = rex::cvar::GetFlagByName(cvar);
+      int index = 0;
+      for (size_t i = 0; i < values.size(); ++i) {
+        if (now == values[i]) index = int(i);
+      }
+      if (DrawCombo(id, index, choices, true, field_w)) {
+        rex::cvar::SetFlagByName(cvar, values[size_t(index)]);
+      }
+    };
+    row_label("Prompts", Applies::kNow);
+    string_combo("##prompts", "input_prompts",
+                 {{"Automatic", "The buttons of the controller used last, or the keys after a key "
+                                "press or mouse use. Touching a controller also hides the mouse "
+                                "cursor."},
+                  {"Keyboard", "Always the keys."},
+                  {"Xbox", "Always Xbox buttons."},
+                  {"PlayStation", "Always PlayStation buttons."},
+                  {"Nintendo", "Always Nintendo buttons."}},
+                 {"auto", "keyboard", "xbox", "playstation", "nintendo"});
+    {
+      static const std::vector<const char*> kPaddleValues = {
+          "none", "a", "b", "x", "y", "lb", "rb", "lt", "rt", "ls", "rs", "back", "start",
+          "up", "down", "left", "right"};
+      std::vector<Choice> targets;
+      for (const char* v : kPaddleValues) {
+        static const std::pair<const char*, const char*> kNames[] = {
+            {"none", "Nothing"}, {"a", "A"}, {"b", "B"}, {"x", "X"}, {"y", "Y"},
+            {"lb", "Left bumper"}, {"rb", "Right bumper"}, {"lt", "Left trigger"},
+            {"rt", "Right trigger"}, {"ls", "Left stick press"}, {"rs", "Right stick press"},
+            {"back", "Back"}, {"start", "Start"}, {"up", "D-pad up"}, {"down", "D-pad down"},
+            {"left", "D-pad left"}, {"right", "D-pad right"}};
+        for (const auto& [value, name] : kNames) {
+          if (std::string_view(value) == v) {
+            targets.push_back({name, "The button this paddle presses (Xbox names)."});
+          }
+        }
+      }
+      row_label("Paddle upper right", Applies::kNow);
+      string_combo("##paddle_r1", "hid_paddle_right1", targets, kPaddleValues);
+      row_label("Paddle upper left", Applies::kNow);
+      string_combo("##paddle_l1", "hid_paddle_left1", targets, kPaddleValues);
+      row_label("Paddle lower right", Applies::kNow);
+      string_combo("##paddle_r2", "hid_paddle_right2", targets, kPaddleValues);
+      row_label("Paddle lower left", Applies::kNow);
+      string_combo("##paddle_l2", "hid_paddle_left2", targets, kPaddleValues);
+      note("Back paddles and grips: Xbox Elite P1-P4, DualSense Edge, Steam Deck R4 / L4 / R5 / L5, "
+           "Steam Controller grips.");
+    }
+    if (rex::cvar::GetFlagByName("mnk_mode") == "true") {
+      row_label("Mouse sensitivity", Applies::kNow);
+      string_combo("##mousesens", "mnk_sensitivity",
+                   {{"0.25", ""}, {"0.5", ""}, {"0.75", ""}, {"1 (default)", ""}, {"1.25", ""},
+                    {"1.5", ""}, {"2", ""}, {"3", ""}},
+                   {"0.250000", "0.500000", "0.750000", "1.000000", "1.250000", "1.500000",
+                    "2.000000", "3.000000"});
+      row_label("Invert mouse", Applies::kNow);
+      string_combo("##mouseinvert", "mnk_invert_y",
+                   {{"Off", "Mouse forward looks up."}, {"On", "Mouse forward looks down."}},
+                   {"false", "true"});
+      // Bindings: the game's actions, or the pad's buttons.
+      std::vector<LauncherDialog::Options::KeyBinding> bindings = options_.key_bindings;
+      if (bindings.empty()) {
+        bindings = {{"A", "keybind_a"},
+                    {"B", "keybind_b"},
+                    {"X", "keybind_x"},
+                    {"Y", "keybind_y"},
+                    {"Left trigger", "keybind_left_trigger"},
+                    {"Right trigger", "keybind_right_trigger"},
+                    {"Left bumper", "keybind_left_shoulder"},
+                    {"Right bumper", "keybind_right_shoulder"},
+                    {"Move forward", "keybind_lstick_up"},
+                    {"Move back", "keybind_lstick_down"},
+                    {"Move left", "keybind_lstick_left"},
+                    {"Move right", "keybind_lstick_right"},
+                    {"Back", "keybind_back"},
+                    {"Start", "keybind_start"}};
+      }
+      // Keys the capture knows, by the names binds use.
+      static const std::pair<ImGuiKey, const char*> kCaptureKeys[] = {
+          {ImGuiKey_A, "A"}, {ImGuiKey_B, "B"}, {ImGuiKey_C, "C"}, {ImGuiKey_D, "D"},
+          {ImGuiKey_E, "E"}, {ImGuiKey_F, "F"}, {ImGuiKey_G, "G"}, {ImGuiKey_H, "H"},
+          {ImGuiKey_I, "I"}, {ImGuiKey_J, "J"}, {ImGuiKey_K, "K"}, {ImGuiKey_L, "L"},
+          {ImGuiKey_M, "M"}, {ImGuiKey_N, "N"}, {ImGuiKey_O, "O"}, {ImGuiKey_P, "P"},
+          {ImGuiKey_Q, "Q"}, {ImGuiKey_R, "R"}, {ImGuiKey_S, "S"}, {ImGuiKey_T, "T"},
+          {ImGuiKey_U, "U"}, {ImGuiKey_V, "V"}, {ImGuiKey_W, "W"}, {ImGuiKey_X, "X"},
+          {ImGuiKey_Y, "Y"}, {ImGuiKey_Z, "Z"}, {ImGuiKey_0, "0"}, {ImGuiKey_1, "1"},
+          {ImGuiKey_2, "2"}, {ImGuiKey_3, "3"}, {ImGuiKey_4, "4"}, {ImGuiKey_5, "5"},
+          {ImGuiKey_6, "6"}, {ImGuiKey_7, "7"}, {ImGuiKey_8, "8"}, {ImGuiKey_9, "9"},
+          {ImGuiKey_F1, "F1"}, {ImGuiKey_F2, "F2"}, {ImGuiKey_F3, "F3"}, {ImGuiKey_F4, "F4"},
+          {ImGuiKey_F5, "F5"}, {ImGuiKey_F6, "F6"}, {ImGuiKey_F7, "F7"}, {ImGuiKey_F8, "F8"},
+          {ImGuiKey_F9, "F9"}, {ImGuiKey_F10, "F10"}, {ImGuiKey_F11, "F11"}, {ImGuiKey_F12, "F12"},
+          {ImGuiKey_Space, "Space"}, {ImGuiKey_Tab, "Tab"}, {ImGuiKey_Enter, "Return"},
+          {ImGuiKey_Backspace, "Backspace"}, {ImGuiKey_LeftShift, "Shift"},
+          {ImGuiKey_RightShift, "Shift"}, {ImGuiKey_LeftCtrl, "Control"},
+          {ImGuiKey_RightCtrl, "Control"}, {ImGuiKey_LeftAlt, "Alt"}, {ImGuiKey_RightAlt, "Alt"},
+          {ImGuiKey_UpArrow, "Up"}, {ImGuiKey_DownArrow, "Down"}, {ImGuiKey_LeftArrow, "Left"},
+          {ImGuiKey_RightArrow, "Right"}, {ImGuiKey_Insert, "Insert"}, {ImGuiKey_Home, "Home"},
+          {ImGuiKey_End, "End"}, {ImGuiKey_PageUp, "PageUp"}, {ImGuiKey_PageDown, "PageDown"},
+          {ImGuiKey_Semicolon, "Semicolon"}, {ImGuiKey_Apostrophe, "Quote"},
+          {ImGuiKey_Comma, "Comma"}, {ImGuiKey_Period, "Period"}, {ImGuiKey_Slash, "Slash"},
+          {ImGuiKey_Backslash, "Backslash"}, {ImGuiKey_LeftBracket, "LBracket"},
+          {ImGuiKey_RightBracket, "RBracket"}, {ImGuiKey_Minus, "Minus"},
+          {ImGuiKey_Equal, "Plus"}, {ImGuiKey_GraveAccent, "Backtick"},
+          {ImGuiKey_CapsLock, "CapsLock"}, {ImGuiKey_Keypad0, "Numpad0"},
+          {ImGuiKey_Keypad1, "Numpad1"}, {ImGuiKey_Keypad2, "Numpad2"},
+          {ImGuiKey_Keypad3, "Numpad3"}, {ImGuiKey_Keypad4, "Numpad4"},
+          {ImGuiKey_Keypad5, "Numpad5"}, {ImGuiKey_Keypad6, "Numpad6"},
+          {ImGuiKey_Keypad7, "Numpad7"}, {ImGuiKey_Keypad8, "Numpad8"},
+          {ImGuiKey_Keypad9, "Numpad9"}};
+      const double now = ImGui::GetTime();
+      if (binding_capture_ >= int(bindings.size())) {
+        binding_capture_ = -1;
+      }
+      if (binding_capture_ >= 0 && now - binding_capture_since_ > 0.15) {
+        const std::string& cvar = bindings[size_t(binding_capture_)].cvar;
+        std::string picked;
+        bool done = false;
+        if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
+          done = true;  // keeps the old key
+        } else if (ImGui::IsKeyPressed(ImGuiKey_Delete, false)) {
+          done = true;
+          rex::cvar::SetFlagByName(cvar, "");
+        } else {
+          for (const auto& [key, name] : kCaptureKeys) {
+            if (ImGui::IsKeyPressed(key, false)) {
+              picked = name;
+              break;
+            }
+          }
+          if (picked.empty()) {
+            if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) picked = "LMB";
+            else if (ImGui::IsMouseClicked(ImGuiMouseButton_Right)) picked = "RMB";
+            else if (ImGui::IsMouseClicked(ImGuiMouseButton_Middle)) picked = "MMB";
+            else if (ImGui::GetIO().MouseWheel > 0.0f) picked = "WheelUp";
+            else if (ImGui::GetIO().MouseWheel < 0.0f) picked = "WheelDown";
+          }
+          if (!picked.empty()) {
+            rex::cvar::SetFlagByName(cvar, picked);
+            REXLOG_INFO("Settings: {} = {}", cvar, picked);
+            done = true;
+          }
+        }
+        if (done) {
+          binding_capture_ = -1;
+        }
+      }
+      ImGui::Dummy(ImVec2(0, 4.0f * s));
+      note("Keyboard and mouse: click a key, then press the new key or mouse button. Esc keeps "
+           "the old one, Delete clears it.");
+      for (size_t i = 0; i < bindings.size(); ++i) {
+        row_label(bindings[i].action.c_str(), Applies::kNow);
+        const std::string value = rex::cvar::GetFlagByName(bindings[i].cvar);
+        const bool capturing = binding_capture_ == int(i);
+        // The first key, then the others the setting also has ("R  (+ Z)"); a new key replaces them all.
+        std::string label;
+        if (capturing) {
+          label = "Press a key...";
+        } else if (value.empty()) {
+          label = "(none)";
+        } else {
+          size_t start = 0;
+          std::string extra;
+          while (true) {
+            const size_t comma = value.find(',', start);
+            const std::string key =
+                value.substr(start, comma == std::string::npos ? std::string::npos : comma - start);
+            if (!key.empty()) {
+              const std::string pretty = rex::input::KeyLabel(key);
+              if (label.empty()) {
+                label = pretty;
+              } else {
+                extra += (extra.empty() ? "" : ", ") + pretty;
+              }
+            }
+            if (comma == std::string::npos) break;
+            start = comma + 1;
+          }
+          if (!extra.empty()) {
+            label += "  (+ " + extra + ")";
+          }
+        }
+        label += "##bind" + std::to_string(i);
+        if (ImGui::Button(label.c_str(), ImVec2(field_w, 0)) && !capturing) {
+          binding_capture_ = int(i);
+          binding_capture_since_ = now;
+        }
+        if (ImGui::GetIO().NavVisible ? ImGui::IsItemFocused() : ImGui::IsItemHovered()) {
+          hot_row_next_ = current_row_;
+        }
+      }
     }
     const std::string haptics_now = "Now: " + rex::input::sdl::HapticsStatus();
     row_label("HD haptics", Applies::kNow);

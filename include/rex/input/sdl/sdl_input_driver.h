@@ -77,6 +77,9 @@ class SDLInputDriver final : public InputDriver, public rex::ui::WindowListener 
     uint16_t rumble_left = 0;
     uint16_t rumble_right = 0;
     uint64_t rumble_sent_ms = 0;
+    // Back paddles / grips held (bit 0 right 1, 1 left 1, 2 right 2, 3 left 2), given to the game as
+    // the buttons hid_paddle_* name.
+    uint8_t paddles = 0;
   };
 
   // WindowListener
