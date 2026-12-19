@@ -31,6 +31,9 @@ REXCVAR_DEFINE_BOOL(mnk_mouse, false, "Input",
                     "from the keybind_rstick_* keys only");
 REXCVAR_DEFINE_DOUBLE(mnk_sensitivity, 1.0, "Input", "Mouse sensitivity for right stick")
     .range(0.01, 10.0);
+REXCVAR_DEFINE_BOOL(mnk_invert_y, false, "Input",
+                    "Invert the mouse's up / down (mouse forward looks down); the stick and native mouse aim both")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_BOOL(mnk_mouse_to_stick, true, "Input",
                     "Mouse look moves the right stick. Off for games whose camera takes the mouse "
                     "movement itself (native mouse aim through rex::input::mnk::TakeMouseLook)");
@@ -719,6 +722,9 @@ void MnkInputDriver::OnMouseMove(rex::ui::MouseEvent& e) {
     } else {
       dx = float(x - prev_mouse_x_);
       dy = float(y - prev_mouse_y_);
+    }
+    if (REXCVAR_GET(mnk_invert_y)) {
+      dy = -dy;  // mouse forward looks down
     }
     mouse_dx_ += dx;
     mouse_dy_ += dy;
