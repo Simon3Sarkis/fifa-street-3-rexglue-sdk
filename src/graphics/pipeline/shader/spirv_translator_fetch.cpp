@@ -562,11 +562,16 @@ void SpirvShaderTranslator::ProcessVertexFetchInstructionRuntime(
   spv::Id fetch_constant_word_0 = load_fetch_constant_word(0);
   spv::Id fetch_constant_word_1 = load_fetch_constant_word(1);
 
-  // The address of the vertex, from the index (a mini fetch uses its full fetch's).
+  // The address of the vertex, from the index (a mini fetch uses its full fetch's). The base is
+  // a 29-bit physical byte address, as the console's GPU decodes it: some games store a CPU
+  // address of physical memory (0xA0000000+, 0xC0000000+) there (Top Spin 3's
+  // gpu_vfetch_physical_address). Shared memory is 512 MB, so higher bits could only read past it.
   spv::Id address_full = builder_->createUnaryOp(
       spv::OpBitcast, type_int_,
-      builder_->createBinOp(spv::OpShiftRightLogical, type_uint_, fetch_constant_word_0,
-                            uint_const(2)));
+      builder_->createBinOp(spv::OpBitwiseAnd, type_uint_,
+                            builder_->createBinOp(spv::OpShiftRightLogical, type_uint_,
+                                                  fetch_constant_word_0, uint_const(2)),
+                            uint_const(0x07FFFFFF)));
   {
     spv::Id index =
         GetOperandComponents(LoadOperandStorage(instr.operands[0]), instr.operands[0], 0b0001);
