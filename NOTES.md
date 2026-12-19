@@ -194,3 +194,19 @@ Draw passes (Main+Depth+NoPS, us/frame, average of 120-frame samples). Repeatabl
   (blend states in libraries made while playing). So EDS3 isn't the cost and stays on.
 - Left: about +9% on the title and menu, +7% on the movie. Not split further (candidates: the vertex shader writes
   every interpolator up to its last instead of only those the pixel shader reads; the param-gen inputs declared).
+
+### Plan as it stands (2026-12-19, owner's 4090-only rule)
+
+- No runs on the Radeon 780M. All game runs, shader builds, tours and measurements on the RTX 4090; each log must
+  name it (`run_locked.ps1` writes it).
+- Item 1 (vertex fetch limit) and item 2 (code and switch for AMD's optimised links) are done. Item 3: 4090 frame
+  times only (done above).
+- For the owner / the Steam Deck test with the owner (AMD only, not on the 780M):
+  1. Does AMD's driver still drop the discard of fast-linked depth-only pipelines? Run a port with
+     `--vulkan_offline_pipelines=true --vulkan_offline_lto=0` where alpha-tested shadows or foliage are drawn
+     (Super Odyssey's case: shadow casters); look for solid squares in shadows.
+  2. With `--vulkan_offline_lto_background=true`: no 100-250 ms stalls at new alpha-tested shadow casters, and no
+     wrong shadows for more than a few frames after one appears.
+  3. RADV (Deck): the start log line "[offline] Pipelines from shader libraries" (fast linking, which dynamic
+     states the driver has); 0 pipelines built during a tour; GPU time against stock in the same scenes.
+- Open: the remaining +7-10% GPU cost in light scenes (4090).
