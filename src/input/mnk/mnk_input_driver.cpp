@@ -192,13 +192,25 @@ uint16_t KeyIndex(std::string_view name) {
 
 }  // namespace
 
+// Motion from InjectMouseLook (tests), given out even while the pointer isn't captured.
+static float g_injected_look_dx = 0.0f;
+static float g_injected_look_dy = 0.0f;
+
 bool TakeMouseLook(float* dx, float* dy) {
   std::lock_guard lock(g_look_mutex);
   const bool captured = g_mouse_captured.load(std::memory_order_relaxed);
-  *dx = captured ? g_look_dx : 0.0f;
-  *dy = captured ? g_look_dy : 0.0f;
+  const bool injected = g_injected_look_dx != 0.0f || g_injected_look_dy != 0.0f;
+  *dx = (captured ? g_look_dx : 0.0f) + g_injected_look_dx;
+  *dy = (captured ? g_look_dy : 0.0f) + g_injected_look_dy;
   g_look_dx = g_look_dy = 0.0f;
-  return captured;
+  g_injected_look_dx = g_injected_look_dy = 0.0f;
+  return captured || injected;
+}
+
+void InjectMouseLook(float dx, float dy) {
+  std::lock_guard lock(g_look_mutex);
+  g_injected_look_dx += dx;
+  g_injected_look_dy += REXCVAR_GET(mnk_invert_y) ? -dy : dy;
 }
 
 bool IsMouseCaptured() { return g_mouse_captured.load(std::memory_order_relaxed); }

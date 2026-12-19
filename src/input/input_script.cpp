@@ -233,6 +233,15 @@ std::unique_ptr<InputScript> InputScript::Load(const std::filesystem::path& path
       }
       ev.kind = Kind::kPointer;
       ev.end_ms = time;
+    } else if (cmd == "LOOK") {
+      // "<t> look DX DY": raw mouse motion for native mouse aim (TakeMouseLook), in pixels, as if the
+      // pointer were captured.
+      if (!(ss >> ev.x >> ev.y)) {
+        bad("look needs DX DY (pixels)");
+        continue;
+      }
+      ev.kind = Kind::kLook;
+      ev.end_ms = time;
     } else {
       bad("unknown command");
       continue;
@@ -401,6 +410,10 @@ uint32_t InputScript::ApplyLocked(uint32_t user_index, X_INPUT_GAMEPAD& pad,
         case Kind::kPointer:
           rex::input::mnk::InjectPointer(ev.x, ev.y);
           REXSYS_INFO("input_script: t={} ms (line {}): pointer {:.3f} {:.3f}", now, ev.line, ev.x, ev.y);
+          break;
+        case Kind::kLook:
+          rex::input::mnk::InjectMouseLook(ev.x, ev.y);
+          REXSYS_INFO("input_script: t={} ms (line {}): look {:.1f} {:.1f}", now, ev.line, ev.x, ev.y);
           break;
         case Kind::kQuit:
           REXSYS_INFO("input_script: t={} ms (line {}): quit", now, ev.line);

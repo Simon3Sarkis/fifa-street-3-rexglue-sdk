@@ -68,7 +68,7 @@ class InputScript {
   void SetPixelProbe(PixelProbe probe) { pixel_probe_ = std::move(probe); }
 
  private:
-  enum class Kind { kButtons, kStick, kTrigger, kLog, kSet, kSnap, kWait, kQuit, kKey, kPointer };
+  enum class Kind { kButtons, kStick, kTrigger, kLog, kSet, kSnap, kWait, kQuit, kKey, kPointer, kLook };
   struct Event {
     int64_t start_ms = 0;
     int64_t end_ms = 0;
