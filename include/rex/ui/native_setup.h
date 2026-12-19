@@ -36,11 +36,13 @@ struct DiscSlot {
   std::string recommended_sha1;  // its SHA-1 (empty = not shown)
   bool optional = false;
   std::string missing_note;      // shown for an optional disc that isn't given
+  bool allow_folder = false;     // also "Folder...": a game folder already extracted from a disc
 };
 
 struct DiscCheck {
   bool ok = false;
   std::string message;
+  bool warn = false;  // accepted with a note (e.g. not the tested dump): shown with the caution sign
 };
 
 // What a step sees while it runs (on the install thread).
@@ -75,6 +77,10 @@ struct Options {
   std::function<DiscCheck(size_t, const std::filesystem::path&)> check_disc;
   // Optional: once a disc is picked, other slots' discs found next to it (empty = none).
   std::function<std::filesystem::path(size_t, const std::filesystem::path&)> find_disc;
+  // Optional: once a disc passes its check, an .ico made from it (the game's own icon) for the window's title
+  // bar and taskbar ("" = keep the current one).
+  std::function<std::filesystem::path(size_t, const std::filesystem::path&)> disc_icon;
+  std::filesystem::path window_icon;  // .ico for the window from the start (e.g. an installed copy's)
   std::filesystem::path default_install_dir;  // default: %LOCALAPPDATA%\Programs\<game_name>
   // Bytes the install needs (shown and checked against the free space); 0 = unknown.
   std::function<uint64_t(const Choices&)> space_needed;
@@ -105,8 +111,8 @@ uint64_t DiscImageBytes(const std::filesystem::path& image);
 std::string ExtractDiscImage(const std::filesystem::path& image, const std::filesystem::path& dest,
                              StepContext& ctx);
 
-// Copies the files of from (top level, plus the folders named in dirs) into to, skipping names in
-// skip (case-insensitive; "*.ext" matches an extension). Returns an error message or "".
+// Copies the files of from (top level, plus the folders named in dirs; "*" = every folder) into to, skipping
+// names in skip (case-insensitive; "*.ext" matches an extension). Returns an error message or "".
 std::string CopyFolder(const std::filesystem::path& from, const std::filesystem::path& to,
                        const std::vector<std::string>& dirs, const std::vector<std::string>& skip,
                        StepContext& ctx);

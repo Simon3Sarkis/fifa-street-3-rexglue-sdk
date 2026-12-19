@@ -1380,6 +1380,9 @@ int SettingsModel::DisplayHz() const {
 }
 
 std::string SettingsModel::FrameRateLabel(int rate) const {
+  if (rate == 60) {
+    return "60 FPS (Recommended)";  // the console's rate (games where 60 isn't right hide the row)
+  }
   if (rate > 0) {
     return fmt::format("{} FPS", rate);
   }
@@ -2138,7 +2141,7 @@ void LauncherDialog::OnDraw(ImGuiIO& io) {
     for (const int rate : rates) {
       const float refreshes = rate > 0 ? display_hz / float(rate) : 0.0f;
       const bool even = refreshes > 0.97f && std::abs(refreshes - std::round(refreshes)) < 0.03f;
-      std::string label = rate == 60 ? "60 FPS (as on the console)" : FrameRateLabel(rate);
+      std::string label = FrameRateLabel(rate);
       std::string tip;
       if (rate == kAutomaticFrameRate) {
         tip = "60 as on the console if your display can show that evenly. If not, the nearest rate "

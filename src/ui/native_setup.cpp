@@ -279,7 +279,7 @@ std::string CopyFolder(const fs::path& from, const fs::path& to, const std::vect
       total += items.back().size;
     } else if (entry.is_directory(ec) &&
                std::any_of(dirs.begin(), dirs.end(),
-                           [&](const std::string& d) { return Lower(d) == Lower(name); })) {
+                           [&](const std::string& d) { return d == "*" || Lower(d) == Lower(name); })) {
       for (const auto& sub : fs::recursive_directory_iterator(entry.path(), ec)) {
         if (sub.is_regular_file(ec)) {
           items.push_back({sub.path(), to / fs::relative(sub.path(), from, ec), sub.file_size(ec)});
@@ -829,7 +829,8 @@ enum class Page { kChoose, kInstalling, kDone, kFailed };
 
 enum Hot : int {
   kNone = 0,
-  kBrowse = 100,  // + slot
+  kBrowse = 100,        // + slot
+  kBrowseFolder = 150,  // + slot
   kChangeDir = 200,
   kToggleDesktop = 210,
   kToggleStartMenu = 211,
@@ -873,7 +874,7 @@ class SetupWindow : public StepContext {
   void FitWindow();
   void Snap(const std::string& name);
   void OnClick(int id);
-  void PickDisc(size_t slot);
+  void PickDisc(size_t slot, bool folder_pick);
   void PickFolder();
   void CheckSlot(size_t slot);
   void UpdateSpace();
@@ -1104,18 +1105,27 @@ float SetupWindow::Draw(ID2D1RenderTarget* rt, bool measure) {
       const float text_w = inner_w - kButtonW - 12.0f;
       Text(rt, measure, slot.label + (slot.optional ? "  (optional)" : ""), f_body_.Get(), x0, cy, text_w,
            theme_.text, true);
+      const float slot_text_w = slot.allow_folder ? text_w - kButtonW - 8.0f : text_w;
       Button(rt, measure, kBrowse + int(i),
              D2D1::RectF(kWidth - kMargin - kPad - kButtonW, cy + 2.0f, kWidth - kMargin - kPad, cy + 2.0f + kButtonH),
              "Browse...", false, true);
+      if (slot.allow_folder) {
+        const float right = kWidth - kMargin - kPad - kButtonW - 8.0f;
+        Button(rt, measure, kBrowseFolder + int(i),
+               D2D1::RectF(right - kButtonW, cy + 2.0f, right, cy + 2.0f + kButtonH), "Folder...", false, true);
+      }
       const fs::path& path = choices_.discs[i];
-      Text(rt, measure, path.empty() ? std::string("No disc image selected") : rex::path_to_utf8(path),
-           f_small_.Get(), x0, cy + 21.0f, text_w, theme_.text2, true);
+      Text(rt, measure,
+           path.empty() ? std::string(slot.allow_folder ? "No disc image or game folder selected"
+                                                        : "No disc image selected")
+                        : rex::path_to_utf8(path),
+           f_small_.Get(), x0, cy + 21.0f, slot_text_w, theme_.text2, true);
       cy += 44.0f;
       if (!path.empty() && checked_[i]) {
         cy += 6.0f;
-        cy += Status(rt, measure, x0, cy, inner_w, checks_[i].ok, false, checks_[i].message);
+        cy += Status(rt, measure, x0, cy, inner_w, checks_[i].ok, checks_[i].warn, checks_[i].message);
       }
-      if ((path.empty() || !checks_[i].ok) && !slot.recommended.empty()) {
+      if ((path.empty() || !checks_[i].ok || checks_[i].warn) && !slot.recommended.empty()) {
         cy += 8.0f;
         std::string rec = "Recommended: " + slot.recommended;
         if (slot.recommended_size) {
@@ -1383,6 +1393,13 @@ void SetupWindow::CheckSlot(size_t slot) {
   if (!p.empty()) {
     REXLOG_INFO("Setup: {} {} - {}", options_.discs[slot].label, rex::path_to_utf8(p), checks_[slot].message);
   }
+  // The game's own icon on the window once its disc is known.
+  if (checks_[slot].ok && options_.disc_icon && hwnd_) {
+    const fs::path ico = options_.disc_icon(slot, p);
+    if (!ico.empty()) {
+      ApplyWindowIcon(hwnd_, ico);
+    }
+  }
 }
 
 void SetupWindow::UpdateSpace() {
@@ -1403,14 +1420,21 @@ bool SetupWindow::CanInstall() const {
   return !choices_.install_dir.empty() && (!needed_ || free_ >= needed_);
 }
 
-void SetupWindow::PickDisc(size_t slot) {
+void SetupWindow::PickDisc(size_t slot, bool folder_pick) {
   ComPtr<IFileOpenDialog> dialog;
   if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dialog)))) {
     return;
   }
-  const COMDLG_FILTERSPEC filters[] = {{L"Disc images (*.iso)", L"*.iso"}, {L"All files", L"*.*"}};
-  dialog->SetFileTypes(2, filters);
-  dialog->SetTitle(Wide("Select " + options_.discs[slot].label).c_str());
+  if (folder_pick) {
+    DWORD flags = 0;
+    dialog->GetOptions(&flags);
+    dialog->SetOptions(flags | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM);
+    dialog->SetTitle(Wide("Select the extracted game folder (" + options_.discs[slot].label + ")").c_str());
+  } else {
+    const COMDLG_FILTERSPEC filters[] = {{L"Disc images (*.iso)", L"*.iso"}, {L"All files", L"*.*"}};
+    dialog->SetFileTypes(2, filters);
+    dialog->SetTitle(Wide("Select " + options_.discs[slot].label).c_str());
+  }
   if (!choices_.discs[slot].empty()) {
     ComPtr<IShellItem> folder;
     if (SUCCEEDED(SHCreateItemFromParsingName(choices_.discs[slot].parent_path().c_str(), nullptr,
@@ -1590,8 +1614,10 @@ void SetupWindow::Close(Outcome outcome) {
 }
 
 void SetupWindow::OnClick(int id) {
-  if (id >= kBrowse && id < kBrowse + int(options_.discs.size())) {
-    PickDisc(size_t(id - kBrowse));
+  if (id >= kBrowseFolder && id < kBrowseFolder + int(options_.discs.size())) {
+    PickDisc(size_t(id - kBrowseFolder), true);
+  } else if (id >= kBrowse && id < kBrowse + int(options_.discs.size())) {
+    PickDisc(size_t(id - kBrowse), false);
     return;
   }
   switch (id) {
@@ -1873,6 +1899,20 @@ Outcome SetupWindow::Run(Choices* chosen) {
     return Outcome::kUnavailable;
   }
   dpi_ = GetDpiForWindow(hwnd_);
+  std::error_code icon_ec;
+  if (!options_.window_icon.empty() && fs::exists(options_.window_icon, icon_ec)) {
+    ApplyWindowIcon(hwnd_, options_.window_icon);
+  }
+  // Discs given before the window existed (a disc found next to the program, test choices).
+  for (size_t i = 0; options_.disc_icon && i < options_.discs.size(); ++i) {
+    if (checks_[i].ok && !choices_.discs[i].empty()) {
+      const fs::path ico = options_.disc_icon(i, choices_.discs[i]);
+      if (!ico.empty()) {
+        ApplyWindowIcon(hwnd_, ico);
+        break;
+      }
+    }
+  }
   BOOL dark = theme_.dark;
   DwmSetWindowAttribute(hwnd_, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &dark, sizeof(dark));
   const COLORREF caption = RGB(BYTE(theme_.bg.r * 255), BYTE(theme_.bg.g * 255), BYTE(theme_.bg.b * 255));
