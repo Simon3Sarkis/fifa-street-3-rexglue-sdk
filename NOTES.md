@@ -129,3 +129,51 @@ The owner asked for these two to be on the plan:
 
 Then the four frame-time runs above, and the next port (Top Spin 3 first: it already has the shader-creation
 hook).
+
+## 2026-12-19 night (resumed by the owner: "Look like it's your turn now")
+
+### Owner's rule found late: no testing on the Radeon 780M
+
+RECOMP_BRIEF.md got "No testing on the integrated GPU (Radeon 780M), from 2026-12-19 on" at 03:45. This
+session ran KC on the 780M from 01:26 to 03:46 (amdB7, amdS7, amdN7, amdS8, amdB8, amdB9, amdB11, amdL11)
+before reading it; the last (amdL11) was stopped at 03:46:26 by someone else (exit code -1). From then on: RTX 4090
+only (`run_locked.ps1` refuses a device choice and writes the GPU the log names). AMD questions go to the
+owner / the Steam Deck.
+
+### Vertex fetch limit (owner's item 1)
+
+- Counted in every stored shader file of the four ports (`.xsh`, read only): 2,080 distinct vertex shaders, most
+  fetches in one 16 (KC; GRAW 2 and Top Spin 3 14, GRAW 8), none with a relative destination. So no shader of
+  the four games fell back; the limit is now 64 anyway (432b1fac), with a log line and a count for any that does.
+- The system constants upload stops after the draw's shader's slots (was 512 bytes of slots for every draw).
+
+### AMD optimised links (owner's item 2), measured on the 780M before the rule
+
+- `vulkan_offline_lto_background=true`: 0 pipelines built in 14,203 and 14,399 frames (amdB7, amdB8, no other game);
+  the optimised links (6 a run, 19-269 ms each) ran on the background threads. The cutscene that had four
+  128-226 ms stalls (amdoff1) had none.
+- Super Odyssey's own case not rerun (another project, and the 780M rule). Its fix (ff16ec6) skips the draws
+  until the optimised pipeline exists; here the fast link draws meanwhile.
+
+### GPU cost, Knights Contract, `gpu_play` (this folder: fps_phases to the tutorial popup, START, 2 min of
+### tour_play's seeded play), stock = `--vulkan_offline_pipelines=false --kc_prepare_all_shaders=false
+### --kc_prepare_created_shaders=false`, new = offline + all file shaders + created shaders. No other game.
+
+Draw passes (Main+Depth+NoPS, us/frame, average of 120-frame samples). Repeatable phases repeat within ~1-2%;
+"play" goes a different way each run (the enemies) and is left out.
+
+| phase | 780M stock (S7, S8) | 780M new (B7, B8) | 4090 3x stock (S9, S10) | 4090 3x new (B9, B10) |
+|---|---|---|---|---|
+| title | 15,366 / 15,423 | 17,950 / 17,696 (+16%) | 1,138 / 1,139 | 1,342 / 1,352 (+18%) |
+| menu | 9,984 / 9,804 | 10,800 / 10,923 (+10%) | 709 / 720 | 840 / 852 (+18%) |
+| movie | 9,645 / 9,503 | 9,861 / 9,955 (+3.5%) | 797 / 809 | 873 / 877 (+9%) |
+| cutscene | 10,313 / 10,538 | 10,454 / 10,961 (+2.7%) | 891 / 999 | 912 / 1,069 (+4%) |
+| popup (frozen 3D scene) | 31,852 / 31,978 | 34,961 / 34,821 (+9.3%) | 4,109 / 1,798 | 7,593 / 3,899 (~2x) |
+
+- GPU busy (all passes) in the popup scene: 780M 82.5 -> 86.1 ms (+4%); 4090 13.7/11.6 -> 18.0/13.4 ms.
+- Without the draw-time vertex fetch (780M amdN7): popup +2.1%, title +16%: the fetch costs ~7 points in 3D,
+  nothing on the title.
+- Every pipeline link-time optimised (4090 nvL11, `vulkan_offline_lto=1`): title 1,348, popup 3,810 - the same as
+  fast links. So the cost is in the translated shaders, not in GPL linking.
+- Loading only the format's words in the fetch (305c72c1): no gain (780M popup 35,356), cold preparation 398 s
+  instead of 144 s (780M) and 75 s instead of 49 s (4090). Reverted (6d32c5a6).
