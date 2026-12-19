@@ -82,6 +82,8 @@ REXCVAR_DEFINE_STRING(shader_build_progress_file, "", "GPU/Vulkan",
 REXCVAR_DECLARE(bool, vulkan_offline_pipelines);
 REXCVAR_DECLARE(bool, vulkan_dynamic_rendering);
 REXCVAR_DECLARE(bool, vulkan_offline_vertex_fetch);
+REXCVAR_DECLARE(bool, vulkan_offline_lto_background);
+REXCVAR_DECLARE(int32_t, vulkan_offline_dynamic_state3);
 
 REXCVAR_DEFINE_BOOL(vulkan_tessellation_wireframe, false, "GPU/Vulkan",
                     "Render tessellation as wireframe")
@@ -405,22 +407,28 @@ bool VulkanPipelineCache::Initialize() {
           "depth_float24_convert_in_pixel_shader: using stock pipelines");
     } else {
       offline_ = true;
-      offline_dynamic_polygon_mode_ = properties.extendedDynamicState3PolygonMode;
-      offline_dynamic_depth_clamp_ = properties.extendedDynamicState3DepthClampEnable;
-      offline_dynamic_samples_ = properties.extendedDynamicState3RasterizationSamples;
-      offline_dynamic_sample_mask_ = properties.extendedDynamicState3SampleMask;
-      offline_dynamic_blend_ = properties.extendedDynamicState3ColorBlendEnable &&
+      // vulkan_offline_dynamic_state3: groups to use where the device has them.
+      const uint32_t eds3 = uint32_t(REXCVAR_GET(vulkan_offline_dynamic_state3));
+      offline_dynamic_polygon_mode_ = (eds3 & 1) && properties.extendedDynamicState3PolygonMode;
+      offline_dynamic_depth_clamp_ =
+          (eds3 & 2) && properties.extendedDynamicState3DepthClampEnable;
+      offline_dynamic_samples_ =
+          (eds3 & 4) && properties.extendedDynamicState3RasterizationSamples;
+      offline_dynamic_sample_mask_ = (eds3 & 8) && properties.extendedDynamicState3SampleMask;
+      offline_dynamic_blend_ = (eds3 & 16) && properties.extendedDynamicState3ColorBlendEnable &&
                                properties.extendedDynamicState3ColorBlendEquation &&
                                properties.extendedDynamicState3ColorWriteMask;
       offline_amd_lto_ = properties.driverID == VK_DRIVER_ID_AMD_PROPRIETARY;
+      offline_lto_background_ = REXCVAR_GET(vulkan_offline_lto_background);
       offline_vertex_fetch_ = REXCVAR_GET(vulkan_offline_vertex_fetch);
       REXGPU_INFO(
           "[offline] Pipelines from shader libraries: fast linking {}, dynamic polygon mode {}, "
-          "depth clamp {}, samples {}, sample mask {}, blending {}, AMD depth-only LTO {}, "
+          "depth clamp {}, samples {}, sample mask {}, blending {}, AMD depth-only LTO {} (background {}), "
           "shader objects supported {} (not used), vertex fetch from system constants {}",
           properties.graphicsPipelineLibraryFastLinking, offline_dynamic_polygon_mode_,
           offline_dynamic_depth_clamp_, offline_dynamic_samples_, offline_dynamic_sample_mask_,
-          offline_dynamic_blend_, offline_amd_lto_, properties.shaderObjectSupported,
+          offline_dynamic_blend_, offline_amd_lto_, offline_lto_background_,
+          properties.shaderObjectSupported,
           offline_vertex_fetch_);
     }
   }
@@ -1075,12 +1083,16 @@ void VulkanPipelineCache::Shutdown() {
     REXGPU_INFO(
         "[offline] Session: {} libraries prepared, {} made while playing ({:.1f} ms), {} fast "
         "links ({:.1f} ms, longest {:.2f} ms), {} optimized links ({:.1f} ms), {} shaders "
-        "translated while playing, {} waits for background libraries, {} vertex fetch templates",
+        "translated while playing, {} waits for background libraries, {} vertex fetch templates, "
+        "{} vertex shaders with a translation per layout, {} optimized links in the background "
+        "({:.1f} ms)",
         stats.prepared_libraries.load(), stats.runtime_libraries.load(),
         stats.runtime_library_us.load() / 1000.0, stats.links.load(), stats.link_us.load() / 1000.0,
         stats.link_max_us.load() / 1000.0, stats.optimized_links.load(),
         stats.optimized_link_us.load() / 1000.0, stats.runtime_translations.load(),
-        stats.background_waits.load(), offline_vertex_fetch_template_count_);
+        stats.background_waits.load(), offline_vertex_fetch_template_count_,
+        offline_vertex_fetch_fallback_count_, stats.background_optimized_links.load(),
+        stats.background_optimized_link_us.load() / 1000.0);
   }
   for (auto& library_map : offline_libraries_) {
     for (const auto& library_pair : library_map) {

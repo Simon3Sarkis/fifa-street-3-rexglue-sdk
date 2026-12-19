@@ -671,6 +671,10 @@ class VulkanCommandProcessor : public CommandProcessor {
   // vulkan_offline_vertex_fetch: the real vertex shader of the draw whose vertex fetch words go to
   // the system constants (nullptr if the vertex shader is translated as it is).
   const VulkanShader* offline_vertex_fetch_shader_ = nullptr;
+  // vulkan_offline_vertex_fetch: vertex fetch slots the draw's shader reads, and how many the last
+  // system constant upload had (a draw needing more uploads again).
+  uint32_t offline_vertex_fetch_slot_count_ = 0;
+  uint32_t offline_vertex_fetch_uploaded_slot_count_ = 0;
   // vulkan_offline_pipelines: the extended dynamic state set in the command buffer, and the groups
   // to set again regardless of their values.
   DeferredCommandBuffer::ExtendedDynamicState offline_dynamic_state_current_{};
