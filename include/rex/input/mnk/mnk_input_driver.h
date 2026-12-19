@@ -150,6 +150,8 @@ class MnkInputDriver final : public InputDriver,
   void RestoreCursorAfterPadFromUIThread();
   // Mouse moved / clicked / key pressed: prompts to keyboard (when enabled) and the cursor back.
   void NoteMouseOrKeyFromUIThread(bool enabled);
+  // A bindings page's key capture (rex::input::CaptureNextKey) gets this press; false if none waits.
+  bool DeliverCapture(const std::string& bind);
 
   // Keystroke queue
   std::queue<X_INPUT_KEYSTROKE> keystroke_queue_;

@@ -683,7 +683,29 @@ void MnkInputDriver::SetKeyState(uint16_t vk, bool down) {
   }
 }
 
+// A bindings page waits for a key (rex::input::CaptureNextKey): the press is its, not the game's.
+bool MnkInputDriver::DeliverCapture(const std::string& bind) {
+  auto done = rex::input::TakeKeyCapture();
+  if (!done) {
+    return false;
+  }
+  REXLOG_INFO("Input: key capture: '{}'", bind);
+  done(bind);
+  return true;
+}
+
 void MnkInputDriver::OnKeyDown(rex::ui::KeyEvent& e) {
+  if (has_focus_ && !e.prev_state() && rex::input::IsCapturingKey()) {
+    const VirtualKey vk = e.virtual_key();
+    std::string name = vk == VirtualKey::kEscape   ? std::string()
+                       : vk == VirtualKey::kReturn ? std::string("Return")
+                                                   : rex::ui::VirtualKeyToString(vk);
+    if (vk == VirtualKey::kEscape || !name.empty()) {
+      DeliverCapture(name);
+      e.set_handled(true);
+      return;
+    }
+  }
   NoteMouseOrKeyFromUIThread(IsEnabled() && has_focus_);
   if (!IsEnabled() || !has_focus_)
     return;
@@ -701,6 +723,15 @@ void MnkInputDriver::OnKeyUp(rex::ui::KeyEvent& e) {
 }
 
 void MnkInputDriver::OnMouseDown(rex::ui::MouseEvent& e) {
+  if (has_focus_ && rex::input::IsCapturingKey()) {
+    const char* name = e.button() == rex::ui::MouseEvent::Button::kLeft     ? "LMB"
+                       : e.button() == rex::ui::MouseEvent::Button::kRight  ? "RMB"
+                       : e.button() == rex::ui::MouseEvent::Button::kMiddle ? "MMB"
+                                                                            : nullptr;
+    if (name && DeliverCapture(name)) {
+      return;
+    }
+  }
   NoteMouseOrKeyFromUIThread(IsEnabled() && has_focus_);
   if (!IsEnabled() || !has_focus_)
     return;
@@ -809,6 +840,10 @@ void MnkInputDriver::OnMouseMove(rex::ui::MouseEvent& e) {
 }
 
 void MnkInputDriver::OnMouseWheel(rex::ui::MouseEvent& e) {
+  if (has_focus_ && e.scroll_y() != 0 && rex::input::IsCapturingKey() &&
+      DeliverCapture(e.scroll_y() > 0 ? "WheelUp" : "WheelDown")) {
+    return;
+  }
   if (!IsEnabled() || !has_focus_ || e.scroll_y() == 0)
     return;
   NoteMouseOrKeyFromUIThread(true);
