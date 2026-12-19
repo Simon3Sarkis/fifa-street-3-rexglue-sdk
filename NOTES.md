@@ -303,3 +303,10 @@ Main color passes only (us/frame, `gpu_buckets.py`: gpu_phases split by pass), i
   FragCoord / FrontFacing / point coordinate inputs when the draw has no pixel parameters together with this switch
   (the earlier variants test kept the full input list), and the libraries' pipeline layouts. Repeat piA / piB
   before trusting the menu number.
+
+### Stored centroid masks: GRAW confirmed (2026-12-19, GRAW's run)
+
+- GRAW cold4_mp (both slots, RTX 4090, graw 54f87b1e = 05aba247 + 870a7a2a / da0c6063, `graw_mp_centroid_patterns=1`):
+  start 976 libraries / 154 shaders in 11.6 s; first match load's longest frame 365 ms (17.5 s with all masks,
+  9.1 s with "1" before 05aba247); the last library is made at the loading screen; nothing made in play, worst
+  frame about 31 ms. GRAW now defaults to "1" (GRAW main 4d2313c, its NOTES 48).
