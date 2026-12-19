@@ -670,6 +670,7 @@ void VulkanPipelineCache::InitializeShaderStorage(const std::filesystem::path& c
       fmt::format("{:08X}.{}.vkpc", title_id, edram_fragment_shader_interlock ? "fsi" : "fbo"));
 
   if (offline_) {
+    CollectOfflineStoredCentroidMasks(pipeline_stored_descriptions);
     PrepareOfflineLibraries();
     SaveDriverPipelineCache();
   }

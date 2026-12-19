@@ -210,3 +210,52 @@ Draw passes (Main+Depth+NoPS, us/frame, average of 120-frame samples). Repeatabl
   3. RADV (Deck): the start log line "[offline] Pipelines from shader libraries" (fast linking, which dynamic
      states the driver has); 0 pipelines built during a tour; GPU time against stock in the same scenes.
 - Open: the remaining +7-10% GPU cost in light scenes (4090).
+
+### The remaining GPU cost (night 2026-12-19, RTX 4090 at 3x, KC test copy, `overlay_cost` script)
+
+Main color passes only (us/frame, `gpu_buckets.py`: gpu_phases split by pass), input clock from the first poll.
+
+| phase | stock stS5 | offline pgA3 | offline, no draw-time vertex fetch vfV5 | offline + param gen variants pgB3 |
+|---|---|---|---|---|
+| title | 1,079 | 1,179 (+9.3%) | 1,153 (+6.9%) | 1,147 |
+| menu | 719 | 775 (+7.8%) | 751 (+4.5%) | 777 |
+| movie | 753 | 817 (+8.5%) | 783 (+4.0%) | 817 |
+| cutscene | 747 | 810 (+8.4%) | 779 (+4.3%) | 808 |
+
+- Depth-only and no-pixel-shader passes cost the same as stock; only draws with a pixel shader cost more.
+- The draw-time vertex fetch (`vulkan_offline_vertex_fetch`) is about 30-35 us of it (3-5 points). Off, the
+  menu had a 3.5 s pipeline hitch (a translation per vertex layout), so it stays on.
+  vfV5 shared the GPU with another session's KC run started at 10:01 during this lock hold, which can only make
+  vfV5 slower: the vertex fetch's share is at least this.
+- Tried and measured, no gain: `vulkan_offline_param_gen_variants` (58252812, reverted in 2dfc248c), every
+  pixel shader also prepared without the per-draw pixel parameter and input count branches, taken by draws that
+  need neither (5,223 -> 8,427 libraries, 21 s more cold preparation): pgB3 against pgA3 in the same lock hold,
+  inside the run-to-run spread (title 1,138-1,179 over three offline runs). An earlier pair (pgB2 / pgA2) seemed
+  to show -8% / -10%, but every copy and upload bucket of that run was +20-60% too (something else on the GPU);
+  `run_locked.ps1` now logs the GPU's load and clocks before each run and waits for the last game process.
+- The other 4-7 points, candidates not measured: the offline vertex shader and its geometry shader pass on every
+  interpolator up to the last the vertex shader writes (stock: only those the pixel shader reads), so
+  rectangle-list sprites, expanded by the geometry shader, write more per vertex; the libraries' pipeline layouts
+  with independent sets. Neither has a switch to measure it with; trimming the interpolators would need the
+  pre-rasterization libraries per pixel shader input count (more libraries, or links made while playing).
+- `--dump_shaders` ends this build at start (exit 0xC0000409, stock and offline both, right after "Initializing
+  shader storage"), so the SPIR-V of the two paths wasn't compared. Not looked into.
+
+### Stored centroid masks (2026-12-19, Top Spin 3 and GRAW's misses)
+
+- Top Spin 3 offc1 (its NOTES 33): 39 libraries made while playing, 35 of them pixel shader libraries with a
+  "centers and centroids" pattern (SQ_INTERPOLATOR_CNTL), 190-436 ms each. GRAW cold3_mp (its NOTES 48, mask
+  list "1"): 50, 45 of them with a mixed pattern. The offline preparation predicted none / all at the centroid and
+  the `vulkan_offline_centroid_patterns` list for every pixel shader, and read nothing from the stored pipeline
+  descriptions, though both ports' recipes list the exact pipelines.
+- `vulkan_offline_stored_centroid_masks` (05aba247, default on, offline only): each pixel shader also gets a
+  library for each mixed pattern its stored pipelines had. From a stock description it takes the pattern's
+  center interpolators and puts the rest (the inputs the vertex shader doesn't write) at the centroid.
+- Checked on the two games' storage after those runs, read-only (`tools`: a 68-byte record parse of the .xpso):
+  Top Spin 3: 794 stored pipelines, 353 pixel shaders with a mixed pattern; covers 34 of the 35 (the other,
+  A8D1E41B, has no centroid input and is one of the shaders the game creates while it runs). GRAW: 299 stored
+  pipelines, 123 pixel shaders with a mixed pattern; covers 41 of the 45 mixed misses.
+- So a port can keep the pattern list short (GRAW multiplayer's "1": 8.9 s at start instead of 22 s) and still
+  get its recipe's patterns. Not yet measured in a game run: for the ports' cold pairs.
+- The offline path still writes no pipeline descriptions of its own to the storage, so a game without a recipe
+  only learns these from stock runs.
