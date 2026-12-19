@@ -35,6 +35,9 @@
 #include <ffx_api/ffx_upscale.h>
 #endif
 
+REXCVAR_DEFINE_BOOL(guest_frame_stats_presented, true, "UI/Presenter",
+                    "FPS counters count the guest frames taken for painting (presented), not every "
+                    "guest output (false = every output, also those replaced before a paint)");
 REXCVAR_DEFINE_BOOL(guest_frame_rate_bounded, true, "UI/Presenter",
                     "FPS counters: a burst of frames after a stall can't read as more frames per "
                     "second than came in the last second (false = the frame intervals alone)");
@@ -744,11 +747,9 @@ bool Presenter::RefreshGuestOutput(
     }
     if (GuestFrameStatsEnabled()) {
       std::lock_guard<std::mutex> stats_lock(guest_frame_stats_mutex_);
-      guest_frame_timestamps_[guest_frame_timestamp_next_] = std::chrono::steady_clock::now();
-      guest_frame_timestamp_next_ = (guest_frame_timestamp_next_ + 1) % kGuestFrameTimestampCount;
-      guest_frame_timestamp_count_ =
-          std::min(guest_frame_timestamp_count_ + 1, kGuestFrameTimestampCount);
-      ++guest_frame_total_count_;
+      if (!REXCVAR_GET(guest_frame_stats_presented)) {
+        RecordGuestFrameLocked();
+      }
       guest_frame_last_wait_us_ =
           guest_frame_wait_accumulator_us_.exchange(0, std::memory_order_relaxed);
     }
@@ -852,6 +853,13 @@ bool Presenter::RefreshGuestOutput(
   }
 
   return is_active;
+}
+
+void Presenter::RecordGuestFrameLocked() {
+  guest_frame_timestamps_[guest_frame_timestamp_next_] = std::chrono::steady_clock::now();
+  guest_frame_timestamp_next_ = (guest_frame_timestamp_next_ + 1) % kGuestFrameTimestampCount;
+  guest_frame_timestamp_count_ = std::min(guest_frame_timestamp_count_ + 1, kGuestFrameTimestampCount);
+  ++guest_frame_total_count_;
 }
 
 void Presenter::SetGuestFrameStatsEnabled(bool enabled) {
@@ -1193,6 +1201,11 @@ std::unique_lock<std::mutex> Presenter::ConsumeGuestOutput(
         (old_acquired_and_ready & ~uint32_t(3)) | (old_acquired_and_ready >> 2);
   }
   if (old_acquired_and_ready != desired_acquired_and_ready) {
+    // guest_frame_stats_presented: a new guest frame taken for painting.
+    if (GuestFrameStatsEnabled() && REXCVAR_GET(guest_frame_stats_presented)) {
+      std::lock_guard<std::mutex> stats_lock(guest_frame_stats_mutex_);
+      RecordGuestFrameLocked();
+    }
     g_shown_frame_since_ns.store(now_ns, std::memory_order_relaxed);
     guest_output_mailbox_producer_wait_condition_.notify_all();
     g_cadence_new_guest_frame.store(true, std::memory_order_relaxed);
