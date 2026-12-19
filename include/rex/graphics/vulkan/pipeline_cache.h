@@ -101,6 +101,88 @@ class VulkanPipelineCache {
   // whose shaders were not in the shader storage yet) is translated there and built on the
   // creation threads, so its first draw finds it ready.
   void PrepareGuestShader(xenos::ShaderType type, const uint32_t* ucode, uint32_t dword_count);
+
+  // vulkan_offline_pipelines: guest pipelines depend only on the shaders and the render target
+  // formats. Render state is dynamic (VK_EXT_extended_dynamic_state 1, 2, 3), and each pipeline
+  // is fast-linked from graphics pipeline libraries (VK_EXT_graphics_pipeline_library) made per
+  // shader, which are prepared for every stored shader at start. See NOTES.md of the
+  // offline-shaders SDK branch.
+  bool IsOffline() const { return offline_; }
+  // vulkan_offline_vertex_fetch (with vulkan_offline_pipelines): vertex shaders are translated
+  // with their vertex fetch fields cleared, the real fields read per draw from the system
+  // constants, so one translation serves every vertex layout a title rewrites its vertex shaders
+  // for.
+  bool IsOfflineVertexFetch() const { return offline_vertex_fetch_; }
+  // The shader translated in place of a vertex shader (analyzed), or nullptr to translate it as
+  // it is (no vertex fetches, too many, or relative destinations). Processor thread, or start.
+  VulkanShader* GetOfflineVertexFetchTemplate(VulkanShader& vertex_shader,
+                                              bool analyze_template = true);
+  // The dynamic part of the state of the pipeline last returned by ConfigurePipeline, for the
+  // command processor to set (only when IsOffline()).
+  struct OfflineDynamicState {
+    VkCullModeFlags cull_mode = VK_CULL_MODE_NONE;
+    VkFrontFace front_face = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    VkPrimitiveTopology primitive_topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    VkBool32 primitive_restart = VK_FALSE;
+    VkBool32 rasterizer_discard = VK_FALSE;
+    VkBool32 depth_bias_enable = VK_FALSE;
+    VkBool32 depth_test = VK_FALSE;
+    VkBool32 depth_write = VK_FALSE;
+    VkCompareOp depth_compare = VK_COMPARE_OP_ALWAYS;
+    VkBool32 stencil_test = VK_FALSE;
+    // Front, back: fail, pass, depth fail, compare.
+    uint32_t stencil_ops[2][4] = {};
+    // Only used where the device has them as dynamic state.
+    VkPolygonMode polygon_mode = VK_POLYGON_MODE_FILL;
+    VkBool32 depth_clamp = VK_FALSE;
+    VkSampleCountFlagBits rasterization_samples = VK_SAMPLE_COUNT_1_BIT;
+    VkSampleMask sample_mask = UINT32_MAX;
+    uint32_t color_attachment_count = 0;
+    VkBool32 blend_enable[xenos::kMaxColorRenderTargets] = {};
+    VkColorBlendEquationEXT blend_equation[xenos::kMaxColorRenderTargets] = {};
+    VkColorComponentFlags color_write_mask[xenos::kMaxColorRenderTargets] = {};
+  };
+  const OfflineDynamicState& offline_dynamic_state() const { return offline_dynamic_state_; }
+  bool offline_dynamic_polygon_mode() const { return offline_dynamic_polygon_mode_; }
+  bool offline_dynamic_depth_clamp() const { return offline_dynamic_depth_clamp_; }
+  bool offline_dynamic_samples() const { return offline_dynamic_samples_; }
+  bool offline_dynamic_sample_mask() const { return offline_dynamic_sample_mask_; }
+  bool offline_dynamic_blend() const { return offline_dynamic_blend_; }
+  // Interpolators a vertex shader passes on in the offline mode (all it writes, 0...N-1).
+  static uint32_t GetOfflineVertexShaderInterpolatorCount(const Shader& vertex_shader) {
+    uint32_t written = vertex_shader.writes_interpolators();
+    return written ? 32 - rex::lzcnt(written) : 0;
+  }
+  // Counters for the "pipeline builds during play" measurement (offline mode).
+  struct OfflineStats {
+    std::atomic<uint64_t> prepared_libraries{0};
+    std::atomic<uint64_t> runtime_libraries{0};
+    std::atomic<uint64_t> runtime_library_us{0};
+    std::atomic<uint64_t> links{0};
+    std::atomic<uint64_t> link_us{0};
+    std::atomic<uint64_t> link_max_us{0};
+    std::atomic<uint64_t> optimized_links{0};
+    std::atomic<uint64_t> optimized_link_us{0};
+    std::atomic<uint64_t> runtime_translations{0};
+    std::atomic<uint64_t> background_waits{0};
+    // vulkan_offline_lto_background: optimised links made on a background thread.
+    std::atomic<uint64_t> background_optimized_links{0};
+    std::atomic<uint64_t> background_optimized_link_us{0};
+  };
+  const OfflineStats& offline_stats() const { return offline_stats_; }
+  // Offline mode: make the libraries of a shader the game hands over while running (see
+  // IGraphicsSystem shader preparation), on the calling thread. Returns the number made.
+  uint32_t PrepareOfflineShaderNow(VulkanShader& shader);
+  // vulkan_offline_pipelines: makes the pipeline libraries of a shader the game created on the
+  // background thread (vulkan_offline_background), or now. Processor thread.
+  void PrepareOfflineShaderInBackground(VulkanShader& shader);
+  // Waits until the background thread is done with the shader, if it's working on it. Before
+  // the processor thread touches the shader's translations.
+  void WaitForOfflineShaderPrepared(VulkanShader& shader) {
+    if (shader.offline_preparing().load(std::memory_order_acquire)) {
+      WaitForOfflineShaderPreparedSlow(shader);
+    }
+  }
   void GetPipelineAndLayoutByHandle(void* handle, VkPipeline& pipeline_out,
                                     const PipelineLayoutProvider*& pipeline_layout_out,
                                     bool* is_placeholder_out = nullptr) const;
@@ -324,6 +406,8 @@ class VulkanPipelineCache {
       uint32_t has_point_coordinates : 1;
       // PA_CL_CLIP_CNTL::ps_ucp_mode for point primitives.
       uint32_t point_ps_ucp_mode : 2;
+      // vulkan_offline_pipelines: point parameters at location xenos::kMaxInterpolators.
+      uint32_t offline : 1;
     };
 
     GeometryShaderKey() : key(0) { static_assert_size(*this, sizeof(key)); }
@@ -372,6 +456,124 @@ class VulkanPipelineCache {
       const PipelineDescription& description,
       std::pair<const PipelineDescription, Pipeline>* pipeline,
       PipelineCreationArguments& creation_arguments, bool for_placeholder = false);
+
+  // All the structures of a graphics pipeline creation, so its parts can also make the
+  // vulkan_offline_pipelines libraries.
+  struct PipelineCreateState {
+    std::array<VkPipelineShaderStageCreateInfo, 5> shader_stages;
+    uint32_t shader_stage_count = 0;
+    VkPipelineVertexInputStateCreateInfo vertex_input_state = {};
+    VkPipelineInputAssemblyStateCreateInfo input_assembly_state = {};
+    VkPipelineViewportStateCreateInfo viewport_state = {};
+    VkPipelineRasterizationStateCreateInfo rasterization_state = {};
+    VkSampleMask sample_mask = UINT32_MAX;
+    VkPipelineMultisampleStateCreateInfo multisample_state = {};
+    VkPipelineDepthStencilStateCreateInfo depth_stencil_state = {};
+    VkPipelineColorBlendStateCreateInfo color_blend_state = {};
+    VkPipelineColorBlendAttachmentState color_blend_attachments[xenos::kMaxColorRenderTargets] = {};
+    std::array<VkDynamicState, 40> dynamic_states;
+    VkPipelineDynamicStateCreateInfo dynamic_state = {};
+    VkPipelineTessellationStateCreateInfo tessellation_state = {};
+    VkPipelineRenderingCreateInfo pipeline_rendering_create_info = {};
+    VkFormat color_attachment_formats[xenos::kMaxColorRenderTargets] = {};
+    VkGraphicsPipelineCreateInfo pipeline_create_info = {};
+    bool use_dynamic_rendering = false;
+  };
+  bool BuildPipelineCreateState(const PipelineDescription& description,
+                                const PipelineCreationArguments& creation_arguments,
+                                VkShaderModule fragment_shader_override, PipelineCreateState& st);
+
+  // vulkan_offline_pipelines.
+  enum class OfflineLibraryType : uint32_t {
+    kVertexInput,
+    kPreRasterization,
+    kFragmentShader,
+    kFragmentOutput,
+    kCount,
+  };
+  struct OfflineLibrary {
+    std::once_flag once;
+    VkPipeline pipeline = VK_NULL_HANDLE;
+  };
+  void AppendOfflineDynamicStates(VkDynamicState* states, uint32_t& count) const;
+  void StripOfflineDescription(PipelineDescription& description) const;
+  void FillOfflineDynamicState(const PipelineDescription& full_description);
+  // The key of a library: the full description with everything that library doesn't use cleared.
+  PipelineDescription GetOfflineLibraryKey(OfflineLibraryType type,
+                                           const PipelineDescription& full_description) const;
+  // Thread-safe: creates the library if not done yet (waits if another thread is creating it).
+  VkPipeline GetOrCreateOfflineLibrary(OfflineLibraryType type,
+                                       const PipelineDescription& full_description,
+                                       const PipelineCreationArguments& creation_arguments,
+                                       bool during_play);
+  bool LinkOfflinePipeline(const PipelineDescription& full_description,
+                           std::pair<const PipelineDescription, Pipeline>& pipeline);
+  bool ConfigureOfflinePipeline(
+      VulkanShader::VulkanTranslation* vertex_shader, VulkanShader::VulkanTranslation* pixel_shader,
+      const PrimitiveProcessor::ProcessingResult& primitive_processing_result,
+      reg::RB_DEPTHCONTROL normalized_depth_control, uint32_t normalized_color_mask,
+      VulkanRenderTargetCache::RenderPassKey render_pass_key, VkPipeline& pipeline_out,
+      const PipelineLayoutProvider*& pipeline_layout_out, void** pipeline_handle_out);
+  // Predicted modifications of a shader for the offline preparation.
+  void GetOfflinePredictedModifications(const Shader& shader,
+                                        std::vector<uint64_t>& modifications_out) const;
+  // Prepares the libraries of every loaded shader, on several threads (blocking).
+  void PrepareOfflineLibraries();
+  uint32_t PrepareOfflineShader(VulkanShader& shader, SpirvShaderTranslator& translator,
+                                string::StringBuffer& disasm_buffer, bool during_play);
+  VkPipelineLayout GetOfflineLibraryLayout(bool is_vertex, size_t texture_count,
+                                           size_t sampler_count);
+  bool offline_ = false;
+  bool offline_vertex_fetch_ = false;
+  void WaitForOfflineShaderPreparedSlow(VulkanShader& shader);
+  void OfflineBackgroundThread();
+  void ShutdownOfflineBackground();
+  std::vector<std::unique_ptr<rex::thread::Thread>> offline_background_threads_;
+  std::mutex offline_background_mutex_;
+  std::condition_variable offline_background_cond_;
+  std::deque<VulkanShader*> offline_background_queue_;
+  bool offline_background_shutdown_ = false;
+  // vulkan_offline_lto_background: optimised links waiting for a background thread, and the ones
+  // made, for the GPU thread to swap in (the fast link they replace is destroyed after its last
+  // submission).
+  struct OfflineOptimizedLink {
+    Pipeline* pipeline;
+    VkPipeline libraries[size_t(OfflineLibraryType::kCount)];
+    VkPipelineLayout layout;
+    uint64_t vertex_shader_hash;
+    uint64_t pixel_shader_hash;
+    uint32_t render_pass_key;
+    VkPipeline linked;
+  };
+  std::deque<OfflineOptimizedLink> offline_optimized_link_queue_;
+  std::vector<OfflineOptimizedLink> offline_optimized_links_done_;
+  std::atomic<bool> offline_optimized_links_done_pending_{false};
+  bool offline_lto_background_ = false;
+  // With offline_background_mutex_ held.
+  void StartOfflineBackgroundThreadsLocked();
+  void MakeOfflineOptimizedLink(OfflineOptimizedLink& link);
+  // GPU thread.
+  void SwapInOfflineOptimizedLinks();
+  uint64_t offline_vertex_fetch_template_count_ = 0;
+  // Vertex shaders with vertex fetches that keep a translation per vertex layout (more than
+  // kMaxRuntimeVertexFetchSlots fetches, or a relative destination register).
+  uint64_t offline_vertex_fetch_fallback_count_ = 0;
+  bool offline_dynamic_polygon_mode_ = false;
+  bool offline_dynamic_depth_clamp_ = false;
+  bool offline_dynamic_samples_ = false;
+  bool offline_dynamic_sample_mask_ = false;
+  bool offline_dynamic_blend_ = false;
+  bool offline_amd_lto_ = false;
+  OfflineDynamicState offline_dynamic_state_;
+  OfflineStats offline_stats_;
+  std::mutex offline_libraries_mutex_;
+  std::unordered_map<PipelineDescription, std::unique_ptr<OfflineLibrary>,
+                     PipelineDescription::Hasher>
+      offline_libraries_[size_t(OfflineLibraryType::kCount)];
+  // Serializes the caches shared with the command processor (descriptor set and pipeline layouts,
+  // geometry shaders) while several threads prepare libraries.
+  std::recursive_mutex offline_shared_caches_mutex_;
+  std::unordered_map<uint64_t, VkPipelineLayout> offline_library_layouts_;
 
   // Can be called from creation threads - all needed data must be fully set up
   // at the point of the call: shaders must be translated, and the pipeline

@@ -112,6 +112,7 @@ class InputScript {
   bool probe_matched_ = false;
   int64_t probe_matched_ms_ = 0;
   int64_t epoch_ms_ = 0;
+  bool first_tick_done_ = false;
   std::mutex mutex_;
   struct UserState {
     uint64_t last_signature = 0;
