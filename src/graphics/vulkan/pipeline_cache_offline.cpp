@@ -122,6 +122,16 @@ REXCVAR_DEFINE_BOOL(vulkan_offline_background, true, "GPU/Vulkan",
                     "creates while running on a background thread (a draw that needs one waits "
                     "for it); off = on the GPU thread when the shader is given")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_BOOL(vulkan_offline_draw_needed_only, false, "GPU/Vulkan",
+                    "vulkan_offline_background: a draw that needs a game-made shader the background "
+                    "hasn't reached yet makes only the libraries it uses (the rest as later draws "
+                    "use them), not every predicted one on the GPU thread")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(vulkan_offline_background_vertex_first, false, "GPU/Vulkan",
+                    "vulkan_offline_background: game-made vertex shaders go before the queued pixel "
+                    "shaders (a few cheap libraries each, and every draw needs one), instead of in the "
+                    "order the game made them")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
 REXCVAR_DEFINE_BOOL(vulkan_offline_log, false, "GPU/Vulkan",
                     "vulkan_offline_pipelines: log every link and every library made while "
@@ -1133,7 +1143,17 @@ void VulkanPipelineCache::PrepareOfflineShaderInBackground(VulkanShader& shader)
   prepared.offline_preparing().store(true, std::memory_order_release);
   {
     std::lock_guard<std::mutex> lock(offline_background_mutex_);
-    offline_background_queue_.push_back(&prepared);
+    if (prepared.type() == xenos::ShaderType::kVertex &&
+        REXCVAR_GET(vulkan_offline_background_vertex_first)) {
+      // Before the first queued pixel shader, after the vertex shaders already queued.
+      auto it = std::find_if(offline_background_queue_.begin(), offline_background_queue_.end(),
+                             [](const VulkanShader* queued) {
+                               return queued->type() != xenos::ShaderType::kVertex;
+                             });
+      offline_background_queue_.insert(it, &prepared);
+    } else {
+      offline_background_queue_.push_back(&prepared);
+    }
     StartOfflineBackgroundThreadsLocked();
   }
   offline_background_cond_.notify_all();
@@ -1227,6 +1247,20 @@ void VulkanPipelineCache::WaitForOfflineShaderPreparedSlow(VulkanShader& shader)
       offline_background_queue_.erase(it);
       taken = true;
     }
+  }
+  if (taken && REXCVAR_GET(vulkan_offline_draw_needed_only)) {
+    // The draw makes the libraries it uses itself (made while playing), the others are made as
+    // draws use them.
+    {
+      std::lock_guard<std::mutex> lock(offline_background_mutex_);
+      shader.offline_preparing().store(false, std::memory_order_release);
+    }
+    offline_background_cond_.notify_all();
+    ++offline_stats_.background_waits;
+    REXGPU_INFO("[offline] A draw needed shader {:016X} before the background reached it: only "
+                "the libraries draws use are made (vulkan_offline_draw_needed_only)",
+                shader.ucode_data_hash());
+    return;
   }
   if (taken) {
     const uint32_t libraries =
