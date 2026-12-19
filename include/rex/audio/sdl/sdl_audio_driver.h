@@ -32,8 +32,11 @@ class SDLAudioDriver : public AudioDriver {
   bool Initialize();
   void SubmitFrame(uint32_t frame_ptr) override;
   void Shutdown();
+  // The output opened again (the speakers setting changed while the game runs).
+  void ReopenStream();
 
  protected:
+  bool OpenStream();
   static void SDLCallback(void* userdata, SDL_AudioStream* stream, int additional_amount,
                           int total_amount);
 

@@ -7,6 +7,7 @@
 #include <atomic>
 #include <cstdarg>
 #include <cstdio>
+#include <mutex>
 #include <string>
 
 #include <rex/cvar.h>
@@ -56,6 +57,8 @@ enum class State {
 
 std::atomic<SDL_Gamepad*> g_pad{nullptr};
 std::atomic<State> g_state{State::kNoPad};
+// The DualSense connected last (haptics on or off), for switching them while the game runs.
+std::atomic<SDL_Gamepad*> g_dualsense{nullptr};
 
 bool IsDualSense(SDL_Gamepad* pad) {
   const uint16_t vendor = SDL_GetGamepadVendor(pad);
@@ -70,6 +73,28 @@ void HapticsPadAdded(SDL_Gamepad* pad) {
       (SDL_IsJoystickVirtual(SDL_GetGamepadID(pad)) && !REXCVAR_GET(hid_haptics_test_virtual))) {
     return;
   }
+  g_dualsense = pad;
+  // hid_dualsense_hd_haptics applies while the game runs: off detaches the haptics (standard
+  // rumble), on sets them up again for the connected DualSense.
+  static std::once_flag registered;
+  std::call_once(registered, []() {
+    rex::cvar::RegisterChangeCallback(
+        "hid_dualsense_hd_haptics", [](std::string_view, std::string_view) {
+          if (!REXCVAR_GET(hid_dualsense_hd_haptics)) {
+            if (SDL_Gamepad* active = g_pad.exchange(nullptr)) {
+              rh_detach(active);
+            }
+            rh_set_enabled(0);
+            if (g_dualsense.load()) {
+              g_state = State::kOff;
+            }
+            REXLOG_INFO("[haptics] HD haptics off (setting changed)");
+          } else if (SDL_Gamepad* pad = g_dualsense.load(); pad && !g_pad.load()) {
+            HapticsPadAdded(pad);
+            REXLOG_INFO("[haptics] HD haptics on (setting changed): {}", HapticsStatus());
+          }
+        });
+  });
   if (!REXCVAR_GET(hid_dualsense_hd_haptics)) {
     rh_set_enabled(0);
     g_state = State::kOff;
@@ -101,6 +126,8 @@ void HapticsPadAdded(SDL_Gamepad* pad) {
 }
 
 void HapticsPadRemoved(SDL_Gamepad* pad) {
+  SDL_Gamepad* seen = pad;
+  g_dualsense.compare_exchange_strong(seen, nullptr);
   SDL_Gamepad* expected = pad;
   if (pad && g_pad.compare_exchange_strong(expected, nullptr)) {
     rh_detach(pad);
