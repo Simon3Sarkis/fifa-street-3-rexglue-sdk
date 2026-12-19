@@ -759,6 +759,8 @@ class SpirvShaderTranslator : public ShaderTranslator {
   // (there's a single return from the shader).
   bool edram_fragment_shader_interlock_;
   uint32_t draw_resolution_scale_x_;
+  // draw_resolution_guest_center_ps lists this pixel shader (and the draw is resolution-scaled).
+  bool guest_center_interpolants_ = false;
   uint32_t draw_resolution_scale_y_;
 
   // Is currently writing the empty depth-only pixel shader, such as for depth

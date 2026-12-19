@@ -10,6 +10,7 @@
  */
 
 #include <algorithm>
+#include <cctype>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -2930,6 +2931,31 @@ void SpirvShaderTranslator::StartFragmentShaderBeforeMain() {
     }
   }
 
+  guest_center_interpolants_ = false;
+  if (draw_resolution_scale_x_ > 1 || draw_resolution_scale_y_ > 1) {
+    const std::string& list = REXCVAR_GET(draw_resolution_guest_center_ps);
+    if (!list.empty()) {
+      const std::string hash = fmt::format("{:016X}", current_shader().ucode_data_hash());
+      size_t start = 0;
+      while (start <= list.size()) {
+        size_t end = list.find(',', start);
+        if (end == std::string::npos) {
+          end = list.size();
+        }
+        std::string item = list.substr(start, end - start);
+        for (char& ch : item) {
+          ch = char(std::toupper(uint8_t(ch)));
+        }
+        if (!item.empty() && item.size() <= hash.size() &&
+            hash.compare(hash.size() - item.size(), item.size(), item) == 0) {
+          guest_center_interpolants_ = true;
+          break;
+        }
+        start = end + 1;
+      }
+    }
+  }
+
   bool float24_depth_conversion = IsWritingFloat24Depth();
   bool float24_depth_from_fragment_coordinates =
       float24_depth_conversion && !current_shader().writes_depth();
@@ -2944,7 +2970,8 @@ void SpirvShaderTranslator::StartFragmentShaderBeforeMain() {
   bool memexport_resolution_scaled = current_shader().memexport_eM_written() &&
                                      (draw_resolution_scale_x_ > 1 || draw_resolution_scale_y_ > 1);
   if (edram_fragment_shader_interlock_ || param_gen_needed || memexport_resolution_scaled ||
-      float24_depth_from_fragment_coordinates || alpha_to_coverage_possible) {
+      float24_depth_from_fragment_coordinates || alpha_to_coverage_possible ||
+      guest_center_interpolants_) {
     input_fragment_coordinates_ = builder_->createVariable(spv::NoPrecision, spv::StorageClassInput,
                                                            type_float4_, "gl_FragCoord");
     builder_->addDecoration(input_fragment_coordinates_, spv::DecorationBuiltIn,
@@ -3223,16 +3250,56 @@ void SpirvShaderTranslator::StartFragmentShaderInMain() {
   // references them after only initializing them conditionally, and copy
   // interpolants to GPRs.
   uint32_t interpolator_mask = GetModificationInterpolatorMask();
+  // draw_resolution_guest_center_ps: host pixel offset to the centre of its guest pixel,
+  // (floor(host / scale) + 0.5) * scale - host (host = FragCoord, at the host pixel's centre).
+  spv::Id guest_center_offset_x = spv::NoResult, guest_center_offset_y = spv::NoResult;
+  if (guest_center_interpolants_ && input_fragment_coordinates_ != spv::NoResult) {
+    for (uint32_t c = 0; c < 2; ++c) {
+      const float scale = float(c ? draw_resolution_scale_y_ : draw_resolution_scale_x_);
+      id_vector_temp_.clear();
+      id_vector_temp_.push_back(builder_->makeIntConstant(int(c)));
+      spv::Id host = builder_->createLoad(
+          builder_->createAccessChain(spv::StorageClassInput, input_fragment_coordinates_,
+                                      id_vector_temp_),
+          spv::NoPrecision);
+      spv::Id guest_floor = builder_->createUnaryBuiltinCall(
+          type_float_, ext_inst_glsl_std_450_, GLSLstd450Floor,
+          builder_->createNoContractionBinOp(spv::OpFMul, type_float_, host,
+                                             builder_->makeFloatConstant(1.0f / scale)));
+      spv::Id center = builder_->createNoContractionBinOp(
+          spv::OpFMul, type_float_,
+          builder_->createNoContractionBinOp(spv::OpFAdd, type_float_, guest_floor,
+                                             builder_->makeFloatConstant(0.5f)),
+          builder_->makeFloatConstant(scale));
+      (c ? guest_center_offset_y : guest_center_offset_x) =
+          builder_->createNoContractionBinOp(spv::OpFSub, type_float_, center, host);
+    }
+  }
   for (uint32_t i = 0; i < register_count(); ++i) {
     if (i == param_gen_interpolator) {
       continue;
     }
+    spv::Id interpolant = const_float4_0_;
+    if (i < xenos::kMaxInterpolators && (interpolator_mask & (UINT32_C(1) << i))) {
+      interpolant = builder_->createLoad(input_output_interpolators_[i], spv::NoPrecision);
+      if (guest_center_offset_x != spv::NoResult) {
+        // Interpolants are affine across the pixel quad: value + d/dx * dx + d/dy * dy.
+        spv::Id ddx = builder_->createUnaryOp(spv::OpDPdx, type_float4_, interpolant);
+        spv::Id ddy = builder_->createUnaryOp(spv::OpDPdy, type_float4_, interpolant);
+        interpolant = builder_->createNoContractionBinOp(
+            spv::OpFAdd, type_float4_, interpolant,
+            builder_->createNoContractionBinOp(spv::OpVectorTimesScalar, type_float4_, ddx,
+                                               guest_center_offset_x));
+        interpolant = builder_->createNoContractionBinOp(
+            spv::OpFAdd, type_float4_, interpolant,
+            builder_->createNoContractionBinOp(spv::OpVectorTimesScalar, type_float4_, ddy,
+                                               guest_center_offset_y));
+      }
+    }
     id_vector_temp_.clear();
     id_vector_temp_.push_back(builder_->makeIntConstant(int(i)));
     builder_->createStore(
-        (i < xenos::kMaxInterpolators && (interpolator_mask & (UINT32_C(1) << i)))
-            ? builder_->createLoad(input_output_interpolators_[i], spv::NoPrecision)
-            : const_float4_0_,
+        interpolant,
         builder_->createAccessChain(spv::StorageClassFunction, var_main_registers_,
                                     id_vector_temp_));
   }

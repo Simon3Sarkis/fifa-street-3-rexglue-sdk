@@ -13,6 +13,7 @@
 #include <array>
 #include <cstdint>
 #include <string_view>
+#include <unordered_set>
 #include <utility>
 
 #include <rex/assert.h>
@@ -25,6 +26,7 @@
 #include <rex/graphics/pipeline/texture/util.h>
 #include <rex/graphics/register_file.h>
 #include <rex/graphics/xenos.h>
+#include <rex/hash.h>
 #include <rex/logging.h>
 #include <rex/math.h>
 #include <rex/perf/counter.h>
@@ -114,6 +116,9 @@ REXCVAR_DEFINE_INT32(vulkan_debug_log_team_profile_background_bindings_remaining
     .lifecycle(rex::cvar::Lifecycle::kHotReload)
     .debug_only();
 
+REXCVAR_DEFINE_BOOL(debug_log_unscaled_resolve_textures, false, "GPU/Debug",
+                    "With draw resolution scaling: log (once per key) each texture whose memory holds a scaled "
+                    "resolve but that is loaded at 1x (linear, unsupported format), so it reads stale data");
 REXCVAR_DEFINE_BOOL(pre_mask_resolve_l2_block, true, "GPU",
                     "Pre-mask scaled resolve L2 blocks to the write range before iterating");
 
@@ -1315,6 +1320,23 @@ TextureCache::Texture* TextureCache::FindOrCreateTexture(TextureKey key) {
          IsRangeScaledResolved(key.mip_page << 12,
                                scaled_resolve_guest_layout.mips_total_extent_bytes))) {
       key.scaled_resolve = 1;
+    }
+  }
+  if (IsDrawResolutionScaled() && !key.scaled_resolve &&
+      REXCVAR_GET(debug_log_unscaled_resolve_textures)) {
+    texture_util::TextureGuestLayout layout = key.GetGuestLayout();
+    const bool overlaps =
+        (layout.base.level_data_extent_bytes &&
+         IsRangeScaledResolved(key.base_page << 12, layout.base.level_data_extent_bytes)) ||
+        (layout.mips_total_extent_bytes &&
+         IsRangeScaledResolved(key.mip_page << 12, layout.mips_total_extent_bytes));
+    static std::unordered_set<uint64_t> logged_keys;
+    if (overlaps && logged_keys.insert(XXH3_64bits(&key, sizeof(key))).second) {
+      REXGPU_WARN("[unscaled resolve texture] {} {}x{}x{} {} base {:08X} mips {:08X} pitch {} "
+                  "format supported {}",
+                  key.tiled ? "tiled" : "linear", key.GetWidth(), key.GetHeight(),
+                  key.GetDepthOrArraySize(), FormatInfo::Get(key.format)->name, key.base_page << 12,
+                  key.mip_page << 12, key.pitch << 5, IsScaledResolveSupportedForFormat(key));
     }
   }
 

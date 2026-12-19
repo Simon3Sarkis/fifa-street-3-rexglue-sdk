@@ -27,11 +27,6 @@ uint64_t CpuWriteEpoch();
 // CpuWriteEpoch() when the commands the GPU thread is executing now were submitted (UINT64_MAX: unknown).
 uint64_t CurrentSubmissionCpuEpoch();
 void SetCurrentSubmissionCpuEpoch(uint64_t epoch);
-// Called by the command processor when the game hands commands over (write pointer), after stamping the
-// submission: pages the CPU took back from the GPU since the last hand-over (freed or written over a
-// resolve's data) are watched again, so the CPU's next writes there are dated after this submission
-// (gpu_resolve_yields_to_newer_cpu_writes; without it those writes went unseen).
-void RewatchCpuReclaimedPages();
 
 // Manages memory for unconverted textures, resolve targets, vertex and index
 // buffers that can be accessed from shaders with Xenon physical addresses, with
@@ -197,11 +192,6 @@ class SharedMemory {
   std::vector<uint64_t> system_page_flags_valid_and_gpu_written_;
   // CpuWriteEpoch() of the last CPU write to each page (0: none seen).
   std::vector<uint64_t> page_cpu_write_epoch_;
-  // Pages that held GPU-written data when the CPU invalidated them, to watch again at the next hand-over.
-  std::vector<std::pair<uint32_t, uint32_t>> reclaimed_page_runs_;
- public:
-  void RewatchReclaimedPages();
- protected:
   // debug_log_gpu_written_ranges only: per page, the last GPU write (start, length, ms) and the last CPU
   // invalidation (ms). Read by the debug_page_flags command.
   std::vector<uint32_t> debug_last_gpu_write_start_, debug_last_gpu_write_length_, debug_last_gpu_write_ms_,

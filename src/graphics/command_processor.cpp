@@ -101,6 +101,13 @@ REXCVAR_DEFINE_BOOL(draw_resolution_scaled_pixel_position_center, false, "GPU/Sh
                     "texel under the pixel instead of one (3x) or half a (2x) host row/column further "
                     "down/right, which crosses into the next predicated tile at the tile's last host row "
                     "(GRAW 2: dark line at 4K rows 767/1535). No effect at 1x.");
+REXCVAR_DEFINE_STRING(draw_resolution_guest_center_ps, "", "GPU/Shader",
+                      "With resolution scaling: comma-separated pixel shader ucode hashes (hex) whose "
+                      "interpolants are evaluated at the centre of the guest pixel, so every host pixel of a "
+                      "guest pixel computes what the console computes for it. For reduction passes (one "
+                      "output pixel sums a block of texels at offsets from its texture coordinate), where a "
+                      "host pixel a quarter guest pixel off reads a shifted block (GRAW: the exposure "
+                      "average came out wrong, picture 15% darker above 1x). Empty: stock.");
 
 REXCVAR_DEFINE_BOOL(occlusion_query_enable, true, "GPU", "Enable host occlusion query handling")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
@@ -519,7 +526,6 @@ void CommandProcessor::UpdateWritePointer(uint32_t value) {
     }
     submissions_.emplace_back(value, CpuWriteEpoch());
   }
-  RewatchCpuReclaimedPages();
   write_ptr_index_ = value;
   write_ptr_index_event_->Set();
 }

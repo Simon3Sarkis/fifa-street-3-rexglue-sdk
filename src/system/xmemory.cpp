@@ -34,6 +34,12 @@
 // TODO(benvanik): move xbox.h out
 #include <rex/system/xtypes.h>
 
+REXCVAR_DEFINE_BOOL(invalidate_gpu_caches_on_alloc, true, "Memory",
+                    "Tell the GPU caches that newly allocated physical memory holds new data (from Top "
+                    "Spin 3, a7732d47). Freed pages carry no write watch, so writes after the allocation "
+                    "went unseen: GPU data read while the pages were free stayed valid, and a resolve the "
+                    "GPU thread ran late overwrote the new data (GRAW HUD frame garbage above 60 FPS). "
+                    "Off: stock");
 REXCVAR_DEFINE_BOOL(protect_zero, false, "Memory", "Protect the zero page from reads and writes")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
@@ -1943,6 +1949,7 @@ bool PhysicalHeap::Alloc(uint32_t size, uint32_t alignment, uint32_t allocation_
     return false;
   }
   *out_address = address;
+  InvalidateNewAllocation(address, size);
   return true;
 }
 
@@ -1975,7 +1982,7 @@ bool PhysicalHeap::AllocFixed(uint32_t base_address, uint32_t size, uint32_t ali
     // TODO(benvanik): don't leak parent memory.
     return false;
   }
-
+  InvalidateNewAllocation(address, size);
   return true;
 }
 
@@ -2014,6 +2021,7 @@ bool PhysicalHeap::AllocRange(uint32_t low_address, uint32_t high_address, uint3
     return false;
   }
   *out_address = address;
+  InvalidateNewAllocation(address, size);
   return true;
 }
 
@@ -2078,6 +2086,18 @@ bool PhysicalHeap::Protect(uint32_t address, uint32_t size, uint32_t protect,
   }
 
   return BaseHeap::Protect(address, size, protect);
+}
+
+void PhysicalHeap::InvalidateNewAllocation(uint32_t address, uint32_t size) {
+  // Called with the global critical region locked. Freed pages get no write watch, so the writes that
+  // follow this allocation would go unseen: tell the GPU caches now.
+  if (!REXCVAR_GET(invalidate_gpu_caches_on_alloc) || !size) {
+    return;
+  }
+  const uint32_t physical_address = GetPhysicalAddress(address);
+  for (auto invalidation_callback : memory_->physical_memory_invalidation_callbacks_) {
+    invalidation_callback->first(invalidation_callback->second, physical_address, size, true);
+  }
 }
 
 void PhysicalHeap::EnableAccessCallbacks(uint32_t physical_address, uint32_t length,
