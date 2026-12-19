@@ -187,6 +187,32 @@ REXCVAR_DEFINE_DOUBLE(ui_squeeze_x, 1.0, "GPU",
                       "ui_squeeze_vs around their viewport's centre (1 = as the game draws them; a "
                       "wide picture keeps the 2D layer at its own shape)")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_STRING(wide_projection_vs, "", "GPU",
+                      "Wide pictures (Hor+) for games whose projection exists only in the vertex "
+                      "shader constants: comma-separated first registers of 4-register matrices "
+                      "(e.g. 4 = c4-c7). A matrix there that looks like a perspective projection of "
+                      "wide_projection_base_aspect (rows' y:x length ratio, x and y rows at right "
+                      "angles, a w row with no constant term) has its x row scaled by "
+                      "wide_projection_x in the draw's copy of the constants (the game's registers "
+                      "are untouched). Set by the game's code; empty = off")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_DOUBLE(wide_projection_x, 1.0, "GPU",
+                      "Set by the game's code, not a setting: the x factor for wide_projection_vs, "
+                      "(game aspect) / (picture aspect), e.g. (16/9) / (21/9) = 0.75; 1 = off")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_DOUBLE(wide_projection_base_aspect, 16.0 / 9.0, "GPU",
+                      "wide_projection_vs: the aspect the game builds its projection for (the y:x "
+                      "scale ratio a matrix must have to be widened)")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_STRING(wide_projection_layout, "auto", "GPU",
+                      "wide_projection_vs: rows = each register is a row of the matrix (clip.x = "
+                      "dp4 with the first register), columns = each register's x is the clip x "
+                      "term (mul with a row-vector matrix), auto = whichever looks like a projection "
+                      "(rows first)")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_INT32(debug_log_wide_projection, 0, "GPU/Debug",
+                     "Log this many wide_projection_vs matrices (widened or not, with their values)")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_STRING(debug_log_draws_ps, "", "GPU/Debug",
                       "Comma-separated pixel shader ucode hashes (hex, or * for all) whose draws log "
                       "their render-backend state (targets, formats, depth/stencil, blend)");
@@ -9595,6 +9621,49 @@ void VulkanCommandProcessor::UpdateSystemConstantValues(
   }
 }
 
+namespace {
+// wide_projection_vs: whether the 4 registers m (16 floats, register-major) hold a perspective projection
+// of the expected aspect, and in which layout; scales its clip x terms by factor in place.
+// Returns 0 = not widened, 1 = rows, 2 = columns.
+int WidenProjection(float* m, float factor, float base_aspect, int layout_wanted) {
+  for (int layout = 1; layout <= 2; ++layout) {
+    if (layout_wanted && layout != layout_wanted) {
+      continue;
+    }
+    // row(r, c): the matrix row r (clip component r), column c (input component c).
+    auto at = [&](int r, int c) { return layout == 1 ? m[r * 4 + c] : m[c * 4 + r]; };
+    float x2 = 0.0f, y2 = 0.0f, w2 = 0.0f, xy = 0.0f, xw = 0.0f;
+    for (int c = 0; c < 3; ++c) {
+      x2 += at(0, c) * at(0, c);
+      y2 += at(1, c) * at(1, c);
+      w2 += at(3, c) * at(3, c);
+      xy += at(0, c) * at(1, c);
+      xw += at(0, c) * at(3, c);
+    }
+    if (!(x2 > 1.0e-12f && y2 > 1.0e-12f && w2 > 1.0e-12f)) {
+      continue;
+    }
+    const float x_len = std::sqrt(x2), y_len = std::sqrt(y2), w_len = std::sqrt(w2);
+    // Perspective: the w row has no constant term against its direction.
+    if (std::abs(at(3, 3)) > 1.0e-3f * w_len) {
+      continue;
+    }
+    // Clip x and y at right angles, and x at right angles to the view direction.
+    if (std::abs(xy) > 1.0e-3f * x_len * y_len || std::abs(xw) > 1.0e-3f * x_len * w_len) {
+      continue;
+    }
+    if (std::abs(y_len / x_len - base_aspect) > 0.01f * base_aspect) {
+      continue;
+    }
+    for (int c = 0; c < 4; ++c) {
+      (layout == 1 ? m[c] : m[c * 4]) *= factor;
+    }
+    return layout;
+  }
+  return 0;
+}
+}  // namespace
+
 bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
                                             const VulkanShader* pixel_shader) {
 #if XE_GPU_FINE_GRAINED_DRAW_SCOPES
@@ -9701,6 +9770,7 @@ bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
         return false;
       }
       buffer_info.range = VkDeviceSize(float_constants_size);
+      uint8_t* const mapping_start = mapping;
       for (uint32_t i = 0; i < 4; ++i) {
         uint64_t float_constant_map_entry = current_float_constant_map_vertex_[i];
         uint32_t float_constant_index;
@@ -9711,6 +9781,78 @@ bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
               &regs[XE_GPU_REG_SHADER_CONSTANT_000_X + (i << 8) + (float_constant_index << 2)],
               sizeof(float) * 4);
           mapping += sizeof(float) * 4;
+        }
+      }
+      // wide_projection_vs: widen the projection in this draw's copy.
+      if (const double wide_x = REXCVAR_GET(wide_projection_x); wide_x != 1.0 && wide_x > 0.0) {
+        static std::string parsed_list;
+        static std::vector<uint32_t> first_registers;
+        const std::string& list = REXCVAR_GET(wide_projection_vs);
+        if (list != parsed_list) {
+          parsed_list = list;
+          first_registers.clear();
+          for (size_t start = 0; start < list.size();) {
+            size_t end = list.find(',', start);
+            if (end == std::string::npos) end = list.size();
+            const std::string item = list.substr(start, end - start);
+            start = end + 1;
+            char* item_end = nullptr;
+            const unsigned long reg_index = std::strtoul(item.c_str(), &item_end, 10);
+            if (item_end != item.c_str() && reg_index + 4 <= 256) {
+              first_registers.push_back(uint32_t(reg_index));
+            }
+          }
+        }
+        const std::string& layout_name = REXCVAR_GET(wide_projection_layout);
+        const int layout_wanted = layout_name == "rows" ? 1 : layout_name == "columns" ? 2 : 0;
+        for (uint32_t first : first_registers) {
+          // The 4 registers must all be used by the shader; their place in the packed copy.
+          float* packed[4];
+          bool all_used = true;
+          for (uint32_t r = 0; r < 4 && all_used; ++r) {
+            const uint32_t reg_index = first + r;
+            const uint64_t word = current_float_constant_map_vertex_[reg_index >> 6];
+            if (!(word & (1ull << (reg_index & 63)))) {
+              all_used = false;
+              break;
+            }
+            uint32_t position = 0;
+            for (uint32_t w = 0; w < (reg_index >> 6); ++w) {
+              position += uint32_t(rex::bit_count(current_float_constant_map_vertex_[w]));
+            }
+            position += uint32_t(
+                rex::bit_count(word & ((UINT64_C(1) << (reg_index & 63)) - 1)));
+            packed[r] = reinterpret_cast<float*>(mapping_start) + size_t(position) * 4;
+          }
+          if (!all_used) {
+            continue;
+          }
+          float matrix[16];
+          for (uint32_t r = 0; r < 4; ++r) {
+            std::memcpy(matrix + r * 4, packed[r], sizeof(float) * 4);
+          }
+          float original[16];
+          std::memcpy(original, matrix, sizeof(matrix));
+          const int widened = WidenProjection(matrix, float(wide_x),
+                                              float(REXCVAR_GET(wide_projection_base_aspect)),
+                                              layout_wanted);
+          if (widened) {
+            for (uint32_t r = 0; r < 4; ++r) {
+              std::memcpy(packed[r], matrix + r * 4, sizeof(float) * 4);
+            }
+          }
+          static int32_t logged = 0;
+          if (logged < REXCVAR_GET(debug_log_wide_projection)) {
+            ++logged;
+            REXGPU_INFO(
+                "[wide] vs {:016X} c{}-c{}: {} ({:.4f} {:.4f} {:.4f} {:.4f} | {:.4f} {:.4f} {:.4f} "
+                "{:.4f} | {:.4f} {:.4f} {:.4f} {:.4f} | {:.4f} {:.4f} {:.4f} {:.4f})",
+                vertex_shader->ucode_data_hash(), first, first + 3,
+                widened == 1 ? "widened (rows)" : widened == 2 ? "widened (columns)" : "not a projection",
+                original[0], original[1], original[2], original[3], original[4], original[5],
+                original[6], original[7], original[8], original[9], original[10], original[11],
+                original[12], original[13], original[14], original[15]);
+          }
         }
       }
       current_constant_buffers_up_to_date_ |= UINT32_C(1)
