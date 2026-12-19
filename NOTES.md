@@ -225,6 +225,8 @@ Main color passes only (us/frame, `gpu_buckets.py`: gpu_phases split by pass), i
 - Depth-only and no-pixel-shader passes cost the same as stock; only draws with a pixel shader cost more.
 - The draw-time vertex fetch (`vulkan_offline_vertex_fetch`) is about 30-35 us of it (3-5 points). Off, the
   menu had a 3.5 s pipeline hitch (a translation per vertex layout), so it stays on.
+  vfV5 shared the GPU with another session's KC run started at 10:01 during this lock hold, which can only make
+  vfV5 slower: the vertex fetch's share is at least this.
 - Tried and measured, no gain: `vulkan_offline_param_gen_variants` (58252812, reverted in 2dfc248c), every
   pixel shader also prepared without the per-draw pixel parameter and input count branches, taken by draws that
   need neither (5,223 -> 8,427 libraries, 21 s more cold preparation): pgB3 against pgA3 in the same lock hold,
