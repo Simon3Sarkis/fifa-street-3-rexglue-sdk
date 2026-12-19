@@ -298,6 +298,9 @@ class VulkanCommandProcessor : public CommandProcessor {
                      float& max_y);
   void PlaceUiDraw(const Shader& vertex_shader, char mode, float squeeze, uint32_t index_count,
                    const IndexBufferInfo* index_buffer_info, float& a, float& b);
+  // The vertical twin (ui_squeeze_y): clip y -> a * y + b.
+  void PlaceUiDrawY(const Shader& vertex_shader, char mode, float squeeze, uint32_t index_count,
+                    const IndexBufferInfo* index_buffer_info, float& a, float& b);
   bool IssueDraw(xenos::PrimitiveType prim_type, uint32_t index_count,
                  IndexBufferInfo* index_buffer_info, bool major_mode_explicit) override;
   bool IssueCopy() override;
@@ -542,7 +545,7 @@ class VulkanCommandProcessor : public CommandProcessor {
 
   void UpdateDynamicState(const draw_util::ViewportInfo& viewport_info, bool primitive_polygonal,
                           reg::RB_DEPTHCONTROL normalized_depth_control, float place_a = 1.0f,
-                          float place_b = 0.0f);
+                          float place_b = 0.0f, float place_ay = 1.0f, float place_by = 0.0f);
   void UpdateSystemConstantValues(
       bool primitive_polygonal,
       const PrimitiveProcessor::ProcessingResult& primitive_processing_result,
