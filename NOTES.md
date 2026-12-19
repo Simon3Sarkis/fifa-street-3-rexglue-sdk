@@ -332,3 +332,25 @@ Main color passes only (us/frame, `gpu_buckets.py`: gpu_phases split by pass), i
   -7.8 %, movie / cutscene -1 %); title now ~3 % over stock (1,079), menu at stock (719). Cost: +3,200 libraries
   (60 % more) and ~1 s more boot prep on a warm driver cache. Both stay off by default; a port opts in.
   Left of the offline cost: the title's ~3 % and the movie / cutscene's ~7 % (805 / 800 vs 753 / 747).
+
+### The rest of the gap is the per-draw vertex fetch (2026-12-19 ~15:00, KC, 4090 at 3x, `overlay_cost`)
+Main pass us/frame; all offline runs with ps_inputs_from_vs + param_gen_variants.
+
+| run | title | menu | movie | cutscene |
+|---|---|---|---|---|
+| stock stS5 / stS6 (one build apart) | 1,079 / 1,076 | 719 / 718 | 753 / 752 | 747 / 748 |
+| offline pcA3 | 1,111 | 739 | 809 | 801 |
+| + `vulkan_offline_vertex_fetch_needed_words` nwA1 (1cf824c3) | 1,094 | 729 | 810 | 802 |
+| `vulkan_offline_vertex_fetch=false` vfB1 | 1,069 | 692 | 769 | 762 |
+
+- Stock repeats within 3 us. With the per-draw vertex fetch off, the offline path is under stock on the title
+  and menu and +2 % on movie / cutscene; with it on, +3 / +3 / +7 / +7 %.
+- Reading only the format's words (needed_words) changes nothing on movie / cutscene: the cost is the rest of
+  the per-draw fetch (format and swizzle selects, the register switch, the constant loads), not memory.
+- Off, KC made only 14 libraries while playing (max 3.5 ms): its shader storage has every vertex layout it
+  draws, so the per-draw fetch only matters for vertex shaders a game rewrites before storage has them (a
+  first launch).
+- `vulkan_offline_vertex_fetch_baked` (449baf3c, off): both. Stored vertex shaders are also prepared at start
+  with their own layout and draw with those; a game-made one draws with the shared per-draw-fetch translation
+  until the background has made its own (queued right after its template), then switches (a fast link).
+  Measuring next (pcA4 / vbA1).
