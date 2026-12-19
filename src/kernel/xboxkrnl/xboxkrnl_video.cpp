@@ -52,7 +52,8 @@ bool Skate3UltrawideConfigured() {
 uint32_t GetConfiguredVideoModeWidth() {
   int32_t configured_width = REXCVAR_GET(video_mode_width);
   if (!rex::cvar::HasNonDefaultValue("video_mode_width") && !Skate3UltrawideConfigured()) {
-    if (rex::cvar::HasNonDefaultValue("window_width") && REXCVAR_GET(window_width) > 0) {
+    if (rex::cvar::Query<bool>("video_mode_follows_window") &&
+        rex::cvar::HasNonDefaultValue("window_width") && REXCVAR_GET(window_width) > 0) {
       configured_width = REXCVAR_GET(window_width);
     } else {
       int32_t preset_width = 0;
@@ -69,7 +70,8 @@ uint32_t GetConfiguredVideoModeWidth() {
 uint32_t GetConfiguredVideoModeHeight() {
   int32_t configured_height = REXCVAR_GET(video_mode_height);
   if (!rex::cvar::HasNonDefaultValue("video_mode_height") && !Skate3UltrawideConfigured()) {
-    if (rex::cvar::HasNonDefaultValue("window_height") && REXCVAR_GET(window_height) > 0) {
+    if (rex::cvar::Query<bool>("video_mode_follows_window") &&
+        rex::cvar::HasNonDefaultValue("window_height") && REXCVAR_GET(window_height) > 0) {
       configured_height = REXCVAR_GET(window_height);
     } else {
       int32_t preset_width = 0;
