@@ -152,6 +152,11 @@ REXCVAR_DEFINE_DOUBLE(ui_wide_hud_zone, 0.35, "GPU",
                       "With ui_wide_hud: how far from the centre (clip units, 0-1) a draw's centre must "
                       "be to keep to the side")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(ui_wide_hud_by_origin, false, "GPU",
+                    "Set by the game's code, not a setting: with ui_wide_hud, a draw keeps to the side by "
+                    "its element's origin (the matrix's translation; HASH:e / :t / :s), not its own centre, "
+                    "so the draws of one element (the letters of a text field) move together")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_INT32(debug_log_ui_extents, 0, "GPU",
                      "Debugging: log the position extents of this many ui_squeeze_vs draws (vertex "
                      "binding 0's first attribute, with c0-c3)");
@@ -4653,7 +4658,13 @@ void VulkanCommandProcessor::PlaceUiDraw(const Shader& vertex_shader, char mode,
     }
   }
   if (hud) {
-    const float centre = (x0 + x1) * 0.5f;
+    float centre = (x0 + x1) * 0.5f;
+    if (REXCVAR_GET(ui_wide_hud_by_origin) && mode != 'p') {
+      const float origin = mode == 'e' ? c(15 * 4 + 0) : (mode == 't' ? c(12) : c(3));
+      if (std::isfinite(origin)) {
+        centre = origin;
+      }
+    }
     const float zone = float(REXCVAR_GET(ui_wide_hud_zone));
     if (centre < -zone) {
       b = squeeze - 1.0f;
