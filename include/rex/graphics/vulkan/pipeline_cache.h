@@ -525,6 +525,11 @@ class VulkanPipelineCache {
                                            size_t sampler_count);
   bool offline_ = false;
   bool offline_vertex_fetch_ = false;
+  // vulkan_offline_stored_centroid_masks: per pixel shader, the centroid masks (of the offline
+  // translation's inputs) the stored pipeline descriptions had with SQ_INTERPOLATOR_CNTL
+  // "centers and centroids" patterns. Filled before the preparation, read-only afterwards.
+  std::unordered_map<uint64_t, std::vector<uint32_t>> offline_stored_centroid_masks_;
+  void CollectOfflineStoredCentroidMasks(const std::vector<PipelineStoredDescription>& stored);
   void WaitForOfflineShaderPreparedSlow(VulkanShader& shader);
   void OfflineBackgroundThread();
   void ShutdownOfflineBackground();
