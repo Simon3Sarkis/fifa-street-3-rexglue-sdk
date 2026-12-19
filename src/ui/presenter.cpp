@@ -35,6 +35,9 @@
 #include <ffx_api/ffx_upscale.h>
 #endif
 
+REXCVAR_DEFINE_BOOL(guest_frame_rate_bounded, true, "UI/Presenter",
+                    "FPS counters: a burst of frames after a stall can't read as more frames per "
+                    "second than came in the last second (false = the frame intervals alone)");
 REXCVAR_DEFINE_INT32(ui_tick_rate_hz, 60, "UI/Presenter",
                      "Non-Windows: at most this many UI-thread paints per second while UI drawers "
                      "keep requesting repaints (0 = unlimited, the old behaviour)");
@@ -897,6 +900,8 @@ Presenter::GuestFrameStats Presenter::GetGuestFrameStats() const {
       double(guest_frame_gpu_resolve_us_.load(std::memory_order_relaxed)) / 1000.0;
   stats.gpu_dump_ms = double(guest_frame_gpu_dump_us_.load(std::memory_order_relaxed)) / 1000.0;
   size_t frames_in_window = 0;
+  // The newest frame before the window, if there is one (none: the history doesn't reach it).
+  std::chrono::steady_clock::time_point before_window{};
   std::chrono::steady_clock::time_point oldest_in_window;
   std::chrono::steady_clock::time_point newest_in_window;
   for (size_t i = 0; i < guest_frame_timestamp_count_; ++i) {
@@ -906,6 +911,7 @@ Presenter::GuestFrameStats Presenter::GetGuestFrameStats() const {
         kGuestFrameTimestampCount;
     const std::chrono::steady_clock::time_point timestamp = guest_frame_timestamps_[index];
     if (timestamp < window_start) {
+      before_window = timestamp;
       break;
     }
     if (!frames_in_window) {
@@ -945,6 +951,24 @@ Presenter::GuestFrameStats Presenter::GetGuestFrameStats() const {
     // measure, keep the frame-count estimate.
     stats.fps = double(frames_in_window) / span_to_now_seconds;
     stats.frame_time_ms = 1000.0 / stats.fps;
+  }
+  // After a stall (a pipeline build, a blocked GPU thread), the frames queued behind it come out
+  // a few ms apart: their intervals say thousands of frames per second. No more frames can have
+  // come than the window's frames over the real time it covers: the whole window when an older
+  // frame exists (no rate from a burst after a gap), else from its oldest frame (at the start of
+  // the history, as before). That bounds the rate; the frame time follows.
+  if (stats.fps > 0.0 && REXCVAR_GET(guest_frame_rate_bounded)) {
+    const std::chrono::steady_clock::time_point covered_from =
+        before_window.time_since_epoch().count() != 0 ? window_start : oldest_in_window;
+    const double covered_seconds =
+        std::chrono::duration_cast<std::chrono::duration<double>>(now - covered_from).count();
+    if (covered_seconds > 0.0) {
+      const double bound = double(frames_in_window) / covered_seconds;
+      if (stats.fps > bound) {
+        stats.fps = bound;
+        stats.frame_time_ms = std::max(stats.frame_time_ms, 1000.0 / bound);
+      }
+    }
   }
   return stats;
 }
