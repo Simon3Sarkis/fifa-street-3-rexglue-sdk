@@ -366,6 +366,13 @@ class Presenter {
   bool RefreshGuestOutput(uint32_t frontbuffer_width, uint32_t frontbuffer_height,
                           uint32_t display_aspect_ratio_x, uint32_t display_aspect_ratio_y,
                           std::function<bool(GuestOutputRefreshContext& context)> refresher);
+  // Frame interpolation (the GPU's frame_interpolation): n guest outputs per guest frame (1, or 2
+  // with an in-between frame). With 2, frame pacing counts twice the guest rate, and a refresh
+  // waits (up to a refresh or two) until the presenter has taken the output before it, so the
+  // in-between frame is never replaced unseen.
+  void SetGuestOutputsPerFrame(uint32_t n);
+  // The display's refresh rate from the desktop compositor (Windows), 0 if unknown.
+  static double DisplayRefreshHz();
 
   // Guest frame pacing measured at RefreshGuestOutput - one sample per guest
   // swap, independent of how many times the host paints (UI repaints while a

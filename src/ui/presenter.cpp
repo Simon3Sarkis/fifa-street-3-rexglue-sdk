@@ -146,6 +146,8 @@ REXCVAR_DEFINE_BOOL(present_variable_refresh, false, "UI",
 // When the shown guest frame was acquired (steady clock, ns; 0 = none yet).
 static std::atomic<int64_t> g_shown_frame_since_ns{0};
 static std::atomic<bool> g_presents_every_refresh{false};
+// Guest outputs per guest frame (SetGuestOutputsPerFrame): 2 with frame interpolation.
+static std::atomic<uint32_t> g_outputs_per_frame{1};
 
 // The display's refresh period in microseconds from the desktop compositor (Windows), 0 if unknown.
 static double DisplayRefreshPeriodUs() {
@@ -188,7 +190,8 @@ static int64_t PacingHoldNs() {
   // (video_mode_refresh_rate; it can change while the game runs).
   const double rate = REXCVAR_GET(video_mode_refresh_rate);
   const double guest_period_us =
-      std::abs(rate - 60.0) < 0.5 ? 16683.0 : 1.0e6 / std::clamp(rate, 24.0, 360.0);
+      (std::abs(rate - 60.0) < 0.5 ? 16683.0 : 1.0e6 / std::clamp(rate, 24.0, 360.0)) /
+      double(std::max<uint32_t>(1, g_outputs_per_frame.load(std::memory_order_relaxed)));
   const double n = std::round(guest_period_us / period_us);
   if (n < 2.0 || std::abs(n * period_us - guest_period_us) > 0.03 * guest_period_us) {
     return 0;
@@ -757,9 +760,10 @@ bool Presenter::RefreshGuestOutput(
     guest_output_active_last_refresh_ = false;
   }
 
-  if (REXCVAR_GET(presenter_strict_guest_output_backpressure)) {
+  const bool interpolating = g_outputs_per_frame.load(std::memory_order_relaxed) > 1;
+  if (REXCVAR_GET(presenter_strict_guest_output_backpressure) || interpolating) {
     const int32_t timeout_ms =
-        REXCVAR_GET(presenter_strict_guest_output_backpressure_timeout_ms);
+        interpolating ? 20 : REXCVAR_GET(presenter_strict_guest_output_backpressure_timeout_ms);
     std::unique_lock<std::mutex> producer_wait_lock(
         guest_output_mailbox_producer_wait_mutex_);
     auto ready_consumed = [&]() {
@@ -1835,6 +1839,15 @@ bool Presenter::InSurfaceOnMonitorFromUIThread() const {
 #else
   return true;
 #endif  // XE_PLATFORM
+}
+
+double Presenter::DisplayRefreshHz() {
+  const double period_us = DisplayRefreshPeriodUs();
+  return period_us > 0.0 ? 1.0e6 / period_us : 0.0;
+}
+
+void Presenter::SetGuestOutputsPerFrame(uint32_t n) {
+  g_outputs_per_frame.store(std::max<uint32_t>(1, n), std::memory_order_relaxed);
 }
 
 Presenter::PaintResult Presenter::PaintAndPresent(bool execute_ui_drawers) {

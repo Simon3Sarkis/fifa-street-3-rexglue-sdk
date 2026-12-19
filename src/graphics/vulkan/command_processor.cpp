@@ -2688,6 +2688,17 @@ void VulkanCommandProcessor::WriteRegister(uint32_t index, uint32_t value) {
   }
 }
 
+void VulkanCommandProcessor::OnRegisterFileRestored() {
+  // Frame interpolation restored the register file wholesale: constants, textures and vertex
+  // buffers are bound again from the registers at the next draw.
+  current_constant_buffers_up_to_date_ = 0;
+  if (texture_cache_) {
+    texture_cache_->TextureFetchConstantsWritten(0, 31);
+  }
+  vertex_buffers_in_sync_[0] = 0;
+  vertex_buffers_in_sync_[1] = 0;
+}
+
 void VulkanCommandProcessor::WriteRegistersFromMem(uint32_t start_index, uint32_t* base,
                                                    uint32_t num_registers) {
   if (!num_registers) {
@@ -5719,8 +5730,11 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
           }
           vfetch_length = std::min(vfetch_length, kXpsWindowSize - vfetch_start);
           if (vfetch_length) {
+            InterpXpsBeforeUpload(vfetch_start, vfetch_length);
             shared_memory_->MemoryInvalidationCallback(vfetch_start, vfetch_length, true);
-            if (!shared_memory_->RequestRange(vfetch_start, vfetch_length)) {
+            const bool requested = shared_memory_->RequestRange(vfetch_start, vfetch_length);
+            InterpXpsAfterUpload();
+            if (!requested) {
               REXGPU_ERROR("Failed to request XPS vertex data at 0x{:08X} (size {})",
                            vfetch_start, vfetch_length);
               return false;
