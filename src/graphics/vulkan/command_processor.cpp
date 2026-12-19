@@ -176,6 +176,13 @@ REXCVAR_DEFINE_DOUBLE(ui_wide_hud_zone, 0.35, "GPU",
 REXCVAR_DEFINE_INT32(debug_log_ui_extents, 0, "GPU",
                      "Debugging: log the position extents of this many ui_squeeze_vs draws (vertex "
                      "binding 0's first attribute, with c0-c3)");
+REXCVAR_DEFINE_STRING(draw_watch_vs, "", "GPU",
+                      "Set by the game's code, not a setting: vertex shader ucode hashes (hex, comma-separated) "
+                      "whose draws are counted in draw_watch_count, so the game can tell what is on screen");
+REXCVAR_DEFINE_INT32(draw_watch_count, 0, "GPU",
+                     "Read by the game's code, not a setting: draws so far (wrapping) whose vertex shader is in "
+                     "draw_watch_vs; a game reads it once a frame (rex::cvar::Query) and a change means one "
+                     "was drawn");
 REXCVAR_DEFINE_DOUBLE(ui_squeeze_x, 1.0, "GPU",
                       "Set by the game's code, not a setting: width factor for the draws of "
                       "ui_squeeze_vs around their viewport's centre (1 = as the game draws them; a "
@@ -4392,6 +4399,38 @@ Shader* VulkanCommandProcessor::LoadShader(xenos::ShaderType shader_type, uint32
 
 
 namespace {
+namespace {
+// Counts the draw in draw_watch_count if its vertex shader is watched (the list parsed again only when the setting changes).
+void CountWatchedDraw(uint64_t hash) {
+  const std::string& list = REXCVAR_GET(draw_watch_vs);
+  if (list.empty()) {
+    return;
+  }
+  static std::string parsed_from;
+  static std::vector<uint64_t> hashes;
+  if (list != parsed_from) {
+    parsed_from = list;
+    hashes.clear();
+    for (size_t start = 0; start < list.size();) {
+      size_t end = list.find(',', start);
+      if (end == std::string::npos) {
+        end = list.size();
+      }
+      if (const uint64_t h = std::strtoull(list.substr(start, end - start).c_str(), nullptr, 16)) {
+        hashes.push_back(h);
+      }
+      start = end + 1;
+    }
+  }
+  for (uint64_t h : hashes) {
+    if (h == hash) {
+      REXCVAR_SET(draw_watch_count, int32_t(uint32_t(REXCVAR_GET(draw_watch_count)) + 1u));
+      return;
+    }
+  }
+}
+}  // namespace
+
 // The ui_squeeze_vs hashes and their transform kinds (HASH:m), parsed again only when the setting changes.
 struct UiShaderEntry {
   uint64_t vs;
@@ -5326,6 +5365,7 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
         host_render_targets_used && render_target_cache_->depth_float24_convert_in_pixel_shader(),
         host_render_targets_used, pixel_shader && pixel_shader->writes_depth(), viewport_info);
 
+    CountWatchedDraw(vertex_shader->ucode_data_hash());
     // Update dynamic graphics pipeline state. The game's 2D layer may be drawn narrower (wide pictures).
     float place_a = 1.0f, place_b = 0.0f;
     char ui_mode = 'c';
