@@ -31,6 +31,13 @@ class SettingsModel {
     std::filesystem::path defaults_path;  // the shipped one (Restore defaults)
     std::string update_check_cvar;        // saved with the rest when set
     bool in_game = false;                 // the game runs: restart settings only go to the file
+    // In game: rebuilds the guest GPU's host state (IGraphicsSystem::RequestContextReset). When set
+    // and it succeeds, a new render scale at the same resolution preset applies at once
+    // (draw_resolution_scale_x / _y set now) instead of at the next start.
+    std::function<bool()> reset_gpu_context;
+    // In game: applies the aspect_ratio cvar now (the game's own wide-picture setup). When set, a new
+    // picture shape applies at once instead of at the next start.
+    std::function<void()> apply_aspect_ratio;
   };
   // One setting for a game's own menu: short texts, its choices and the current one.
   struct Row {
@@ -56,6 +63,23 @@ class SettingsModel {
   // Saves the choices to the player's settings file.
   void SaveAll();
 
+  // Pending changes, for a settings page the game draws itself (call from the UI thread):
+  //   HoldChanges(true) when the page opens: from then on Choose() and RestoreDefaults() only change
+  //   the choices (Rows() shows them); nothing is applied or saved.
+  //   HasPendingChanges(): a choice differs from what was applied (ask "Apply these settings?").
+  //   ApplyChanges(): applies every pending choice at once, live where it can be, and saves them.
+  //   RevertChanges(): puts the applied choices back ("No" on leaving the page).
+  //   HoldChanges(false) when the page closes.
+  // NeedsRestart(key): the row's setting takes effect only at the next start (Row::restart).
+  using Snapshot = std::vector<std::pair<std::string, int>>;  // every row's key and choice
+  Snapshot TakeSnapshot() const;
+  void RestoreSnapshot(const Snapshot& snapshot);
+  void HoldChanges(bool hold);
+  bool HasPendingChanges() const;
+  void ApplyChanges();
+  void RevertChanges();
+  bool NeedsRestart(std::string_view key) const;
+
  protected:
   struct Choice {
     std::string label;
@@ -67,6 +91,16 @@ class SettingsModel {
   template <typename T>
   T Setting(std::string_view name) const;
   void ApplyDisplay();
+  // The display cvars' values for the current choices.
+  void DisplayValues(std::string& monitor, std::string& mode, std::string& refresh,
+                     std::string& fullscreen) const;
+  // In game, after SaveForNextStart: what the running game can take now (render scale, frame rate,
+  // picture shape, vsync, new shaders, speakers, DualSense haptics) is set at once.
+  void ApplyNow();
+  // A row's restart flag as it is in game: false for what ApplyNow (or the live cvars) applies.
+  bool RestartInGame(std::string_view key, bool restart) const;
+  bool hold_ = false;   // HoldChanges: ApplyDisplay / ApplyLive do nothing
+  Snapshot applied_;    // the choices last applied (HoldChanges, ApplyChanges)
   // The options that change while the game runs (upscaling filter, sharpening, texture
   // filtering, FXAA, FPS counter, controller, volume): set their cvars now.
   void ApplyLive();
