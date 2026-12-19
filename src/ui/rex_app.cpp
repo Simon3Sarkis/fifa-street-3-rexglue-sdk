@@ -311,7 +311,8 @@ REXCVAR_DEFINE_BOOL(build_shaders, false, "GPU",
                     "starting the game, then exit")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
-REXCVAR_DEFINE_BOOL(show_fps_counter, false, "UI", "Show the guest FPS counter overlay")
+REXCVAR_DEFINE_BOOL(show_fps_counter, false, "UI",
+                    "Show the performance overlay (show_fps_counter_detail: Basic or Advanced)")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 // The achievement pop-ups and the achievements list (F7) are not shown by default: the kernel
 // side (XGI / XAM achievement calls) still answers the game as before.
