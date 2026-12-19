@@ -3,6 +3,7 @@
 
 add_library(rexinput OBJECT
     input_system.cpp
+    active_device.cpp
     input_script.cpp
     device_assignment.cpp
     state_merge.cpp
