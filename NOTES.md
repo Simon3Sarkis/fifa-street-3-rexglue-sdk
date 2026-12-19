@@ -39,6 +39,9 @@ Queue: `run_locked.ps1` (wait file `_shared\locks\wait\sdk.txt`, one waiter at a
      So both sides wait part of the time: look first at when the fence the game spins on gets written back (at the
      EVENT_WRITE / MEM_WRITE as the CP passes it, or only after a submit), then the per-draw costs above.
      Full list: work folder g2P0.prof.txt.
+     g2P0 ran to the end (RTX 4090, Forza in the other slot): 798 `[frame cpu]` lines over the intro and the town
+     view, medians interval 17.1 ms, wait_reg_mem 9.1 ms, submit 2.6 ms, swap 1.4 ms, 3,287 draws, 59 copies
+     (runs\g2P0.log; not split by stretch yet).
    - Not started: the 39 ms vkQueueSubmit (GRAW 2's frame 2234, hitch3_m04).
 4. Branch state: offline-shaders, perf-overlay, forza3-squeeze-y, wide-projection pushed; graw-offline-test,
    kc-offline-test, graw2-cp local test merges only.
