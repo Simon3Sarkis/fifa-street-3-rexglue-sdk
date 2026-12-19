@@ -147,6 +147,11 @@ static const std::unordered_map<std::string, VirtualKey> kKeyNames = {
     {"LMB", VirtualKey::kLButton},
     {"RMB", VirtualKey::kRButton},
     {"MMB", VirtualKey::kMButton},
+    {"Mouse4", VirtualKey::kXButton1},
+    {"Mouse5", VirtualKey::kXButton2},
+    // Mouse wheel notches, each a short press (keyboard driver; codes Windows leaves unassigned).
+    {"WheelUp", static_cast<VirtualKey>(0x0E)},
+    {"WheelDown", static_cast<VirtualKey>(0x0F)},
 };
 
 VirtualKey ParseVirtualKey(std::string_view name) {

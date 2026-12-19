@@ -34,6 +34,10 @@ bool TakeMouseLook(float* dx, float* dy);
 /// True while the pointer is locked for mouse look (cursor hidden).
 bool IsMouseCaptured();
 
+// Tests (input scripts' `key` command): a key held as if typed, with or without window focus. False if
+// the name isn't a key.
+bool InjectKey(std::string_view name, bool down);
+
 class MnkInputDriver final : public InputDriver,
                              public rex::ui::WindowInputListener,
                              public rex::ui::WindowListener {
