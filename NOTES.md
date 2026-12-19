@@ -354,3 +354,11 @@ Main pass us/frame; all offline runs with ps_inputs_from_vs + param_gen_variants
   with their own layout and draw with those; a game-made one draws with the shared per-draw-fetch translation
   until the background has made its own (queued right after its template), then switches (a fast link).
   Measuring next (pcA4 / vbA1).
+- Measured (15:4x, one hold on both slots after a build in it; pcA4 = ps_inputs_from_vs + param_gen_variants,
+  vbA1 = the same + `vulkan_offline_vertex_fetch_baked`): main pass title 1,126 / 1,068, menu 765 / 703, movie
+  812 / 773, cutscene 803 / 766 us/frame (-5 %): the same as vertex fetch off (vfB1), and against stock (stS6
+  1,076 / 718 / 752 / 748) title and menu under it, movie / cutscene +2.5 %. Prepared at start: 1,907 shaders
+  (583 stored vertex shaders with their own layout as well), 10,763 libraries in 3.2 s (2.9 s without). While
+  playing: 14 libraries either way, max 2.7 ms. 26 game-made vertex lines (13 templates, 13 own layouts made
+  in the background). pcA4 ran first (GPU idle before it), vbA1 second; vfB1, which ran first in its hold,
+  gave the same numbers. Picture check queued (vf_pics, vpB1 / vpA1).
