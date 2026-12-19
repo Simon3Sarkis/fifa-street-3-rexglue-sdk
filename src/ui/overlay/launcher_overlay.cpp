@@ -433,7 +433,7 @@ LauncherDialog::LauncherDialog(ImGuiDrawer* drawer, Window* window, Options opti
                                CheckGameCallback check_game, PlayCallback play, QuitCallback quit)
     : ImGuiDialog(drawer),
       SettingsModel(window, Config{options.settings_path, options.defaults_path,
-                                   options.update_check_cvar, options.in_game, {},
+                                   options.update_check_cvar, options.in_game, {}, {},
                                    options.aspect_values, options.aspect_label,
                                    options.aspect_help}),
       options_(std::move(options)),
