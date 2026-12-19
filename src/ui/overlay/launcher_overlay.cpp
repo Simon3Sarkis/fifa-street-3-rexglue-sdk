@@ -642,6 +642,48 @@ void SettingsModel::LoadFromSettings() {
   if (!config_.update_check_cvar.empty()) {
     update_check_index_ = Setting<bool>(config_.update_check_cvar) ? 1 : 0;
   }
+  game_row_index_.assign(config_.game_rows.size(), 0);
+  for (size_t i = 0; i < config_.game_rows.size(); ++i) {
+    game_row_index_[i] = GameRowChoice(config_.game_rows[i]);
+  }
+}
+
+int SettingsModel::GameRowChoice(const Config::GameRow& row) const {
+  if (!rex::cvar::GetFlagInfo(row.cvar)) {
+    return 0;
+  }
+  const std::string value = Setting<std::string>(row.cvar);
+  for (size_t i = 0; i < row.values.size(); ++i) {
+    if (row.values[i] == value) {
+      return int(i);
+    }
+  }
+  // Numbers written another way ("60" and "60.0", "1" and "true").
+  char* end = nullptr;
+  const double number = std::strtod(value.c_str(), &end);
+  if (end != value.c_str()) {
+    for (size_t i = 0; i < row.values.size(); ++i) {
+      if (std::strtod(row.values[i].c_str(), nullptr) == number) {
+        return int(i);
+      }
+    }
+  }
+  return 0;
+}
+
+// Sets the game rows' cvars to their choices: the live ones, or (restart_rows) every one.
+void SettingsModel::SetGameRowCvars(bool restart_rows) {
+  for (size_t i = 0; i < config_.game_rows.size(); ++i) {
+    const auto& row = config_.game_rows[i];
+    if ((row.restart && !restart_rows) || row.values.empty() || !rex::cvar::GetFlagInfo(row.cvar)) {
+      continue;
+    }
+    const std::string& value = row.values[std::clamp(game_row_index_[i], 0, int(row.values.size()) - 1)];
+    if (rex::cvar::Query<std::string>(row.cvar) != value) {
+      rex::cvar::SetFlagByName(row.cvar, value);
+      REXLOG_INFO("Options: {} = {}{}", row.cvar, value, row.restart ? "" : " applied now");
+    }
+  }
 }
 
 template <typename T>
@@ -702,6 +744,9 @@ void SettingsModel::RestoreDefaults() {
       "async_shader_compilation", "resolution", "render_height", "draw_resolution_scale_x",
       "hid_dualsense_hd_haptics", "audio_force_stereo"};
   names.insert(names.end(), kLiveCvars.begin(), kLiveCvars.end());
+  for (const auto& row : config_.game_rows) {
+    names.push_back(row.cvar);
+  }
   for (std::string_view name : names) {
     if (const rex::cvar::FlagEntry* flag = rex::cvar::GetFlagInfo(name)) {
       defaults_[std::string(name)] = from_file(name).value_or(flag->default_value);
@@ -1054,6 +1099,31 @@ void SettingsModel::SaveForNextStart() {
     table.insert_or_assign("aspect_ratio", std::string(kAspects[aspect_index_].value));
   }
   table.insert_or_assign("audio_force_stereo", speakers_index_ == 0);
+  for (size_t i = 0; i < config_.game_rows.size(); ++i) {
+    const auto& row = config_.game_rows[i];
+    const rex::cvar::FlagEntry* flag = rex::cvar::GetFlagInfo(row.cvar);
+    if (!flag || row.values.empty()) {
+      continue;
+    }
+    const std::string& v = row.values[std::clamp(game_row_index_[i], 0, int(row.values.size()) - 1)];
+    switch (flag->type) {
+      case rex::cvar::FlagType::Boolean:
+        table.insert_or_assign(row.cvar, v == "true" || v == "1");
+        break;
+      case rex::cvar::FlagType::Int32:
+      case rex::cvar::FlagType::Int64:
+      case rex::cvar::FlagType::Uint32:
+      case rex::cvar::FlagType::Uint64:
+        table.insert_or_assign(row.cvar, int64_t(std::strtoll(v.c_str(), nullptr, 10)));
+        break;
+      case rex::cvar::FlagType::Double:
+        table.insert_or_assign(row.cvar, std::strtod(v.c_str(), nullptr));
+        break;
+      default:
+        table.insert_or_assign(row.cvar, v);
+        break;
+    }
+  }
   // The display as chosen: ApplyDisplay sets those cvars a moment later, on the UI thread, so their
   // values here may still be the old ones (a new screen mode was applied but not kept).
   {
@@ -1116,6 +1186,7 @@ void SettingsModel::SaveAll() {
     rex::cvar::SetFlagByName("aspect_ratio", kAspects[aspect_index_].value);
   }
   rex::cvar::SetFlagByName("audio_force_stereo", speakers_index_ == 0 ? "true" : "false");
+  SetGameRowCvars(true);
   if (!game_path_.empty()) {
     rex::cvar::SetFlagByName("game_data_root", game_path_.string());
   }
@@ -1152,6 +1223,11 @@ void SettingsModel::SaveAll() {
     names.insert(names.end(), kLiveCvars.begin(), kLiveCvars.end());
     if (!config_.update_check_cvar.empty()) {
       names.push_back(config_.update_check_cvar);
+    }
+    for (const auto& row : config_.game_rows) {
+      if (rex::cvar::GetFlagInfo(row.cvar)) {
+        names.push_back(row.cvar);
+      }
     }
     rex::cvar::SaveConfigValues(config_.settings_path, names);
   }
@@ -1648,6 +1724,11 @@ std::vector<SettingsModel::Row> SettingsModel::Rows() const {
         "Asks GitHub once at start whether a newer version is out.", false, {"Off", "On"},
         update_check_index_);
   }
+  for (size_t i = 0; i < config_.game_rows.size(); ++i) {
+    const auto& row = config_.game_rows[i];
+    add(row.page.c_str(), row.key.c_str(), row.label.c_str(), row.help, row.restart,
+        row.labels.size() == row.values.size() ? row.labels : row.values, game_row_index_[i]);
+  }
   for (Row& row : rows) {
     row.restart = RestartInGame(row.key, row.restart);
   }
@@ -1739,6 +1820,15 @@ bool SettingsModel::Choose(std::string_view key, int index) {
     pick(update_check_index_, 2);
     rex::cvar::SetFlagByName(config_.update_check_cvar, update_check_index_ ? "true" : "false");
   } else {
+    for (size_t i = 0; i < config_.game_rows.size(); ++i) {
+      if (config_.game_rows[i].key == key) {
+        pick(game_row_index_[i], int(config_.game_rows[i].values.size()));
+        if (!hold_) {
+          SetGameRowCvars(false);
+        }
+        return true;
+      }
+    }
     return false;
   }
   return true;
@@ -1829,6 +1919,7 @@ void SettingsModel::ApplyNow() {
       rex::cvar::Query<bool>("hid_dualsense_hd_haptics") != (hd_haptics_index_ == 1)) {
     rex::cvar::SetFlagByName("hid_dualsense_hd_haptics", hd_haptics_index_ == 1 ? "true" : "false");
   }
+  SetGameRowCvars(false);
 }
 
 SettingsModel::Snapshot SettingsModel::TakeSnapshot() const {

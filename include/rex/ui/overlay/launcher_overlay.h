@@ -44,6 +44,20 @@ class SettingsModel {
     // That row's label and help line; empty = the built-in ones.
     std::string aspect_label;
     std::string aspect_help;
+    // The game's own rows, each bound to one of its cvars: choice i sets the cvar to values[i]
+    // (labels[i] is what the row shows). They follow the built-in rows of their page. A saved value
+    // not in the list shows as the first choice.
+    struct GameRow {
+      std::string key;    // stable id, unlike the built-in keys
+      std::string page;   // as Row::page
+      std::string label;
+      std::string help;
+      std::string cvar;
+      std::vector<std::string> values;
+      std::vector<std::string> labels;
+      bool restart = true;  // false: the cvar is set at once (in game, when the changes are applied)
+    };
+    std::vector<GameRow> game_rows;
   };
   // One setting for a game's own menu: short texts, its choices and the current one.
   struct Row {
@@ -180,6 +194,10 @@ class SettingsModel {
   mutable std::vector<ResolutionOption> resolution_rows_;
   mutable std::vector<int> frame_rate_rows_;
   mutable int refresh_rows_ = 1;
+  std::vector<int> game_row_index_;  // Config::game_rows: the choice in each
+  // A game row's value as the cvar has it now (Setting), its choice, and the value of a choice.
+  int GameRowChoice(const Config::GameRow& row) const;
+  void SetGameRowCvars(bool restart_rows);
 };
 
 class LauncherDialog final : public ImGuiDialog, public SettingsModel {
