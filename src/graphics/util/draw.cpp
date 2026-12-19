@@ -10,6 +10,13 @@
  */
 
 #include <algorithm>
+#include <atomic>
+#include <cstdlib>
+#include <string>
+#include <mutex>
+#include <set>
+#include <tuple>
+#include <vector>
 #include <cmath>
 
 #include <rex/assert.h>
@@ -27,6 +34,36 @@
 #include <rex/ui/graphics_util.h>
 
 REXCVAR_DEFINE_BOOL(half_pixel_offset, true, "GPU", "Enable half pixel offset");
+
+REXCVAR_DEFINE_BOOL(resolve_16bpc_number_format, true, "GPU",
+                    "Resolves to 16-bit-per-component destinations (k_16, k_16_16, "
+                    "k_16_16_16_16) follow the destination number format (signed/unsigned, "
+                    "normalized/integer) instead of always packing unsigned normalized. FM3's car "
+                    "shadow height map is resolved as a signed integer.")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
+REXCVAR_DEFINE_BOOL(debug_log_fixed16_resolves, false, "GPU/Debug",
+                    "Log each distinct resolve from a k_16_16 or k_16_16_16_16 render target once "
+                    "(destination format, base, game exponent bias)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
+REXCVAR_DEFINE_STRING(readback_resolve_force_size, "", "GPU",
+                      "Resolves whose destination is exactly one of these sizes, as \"WxH\" "
+                      "(copy destination pitch x height in pixels, several separated by commas), are "
+                      "read back into guest memory at once even when readback_resolve is none. For "
+                      "games whose CPU reads one specific render-to-texture result: Forza Motorsport 3 "
+                      "bakes its road-detail strips at race load as 128 32x512 resolves and builds the "
+                      "textures it draws from the guest copy (32x512). Each match is a synchronous GPU "
+                      "drain, so pick sizes no per-frame resolve shares. Empty disables (default).")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
+REXCVAR_DEFINE_INT32(debug_log_resolves_remaining, 0, "GPU/Debug",
+                     "Log the next N resolves, any destination (can be set while running, e.g. from an "
+                     "input script, to trace one frame together with debug_log_draws_remaining)");
+REXCVAR_DEFINE_STRING(debug_log_resolves_range, "", "GPU/Debug",
+                      "Log every resolve whose destination overlaps this physical range, as "
+                      "\"start-end\" in hex (first 4096)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 REXCVAR_DEFINE_BOOL(draw_resolution_scaled_half_pixel_offset, true, "GPU",
                     "With resolution scaling, apply the Direct3D 9 half-pixel offset as half a "
@@ -784,6 +821,34 @@ const ResolveCopyShaderInfo resolve_copy_shader_info[size_t(ResolveCopyShaderInd
     {"Resolve Copy Full 128bpp", true, 2, 4, 4, 3},
 };
 
+
+bool IsReadbackResolveForcedSize(uint32_t pitch, uint32_t height) {
+  static std::vector<std::pair<uint32_t, uint32_t>> sizes;
+  static std::once_flag sizes_once;
+  std::call_once(sizes_once, [] {
+    const std::string& text = REXCVAR_GET(readback_resolve_force_size);
+    size_t pos = 0;
+    while (pos < text.size()) {
+      size_t end = text.find(',', pos);
+      if (end == std::string::npos) end = text.size();
+      const std::string item = text.substr(pos, end - pos);
+      const size_t x = item.find_first_of("xX");
+      if (x != std::string::npos) {
+        const uint32_t w = uint32_t(std::strtoul(item.substr(0, x).c_str(), nullptr, 10));
+        const uint32_t h = uint32_t(std::strtoul(item.substr(x + 1).c_str(), nullptr, 10));
+        if (w && h) sizes.emplace_back(w, h);
+      }
+      pos = end + 1;
+    }
+  });
+  for (const auto& size : sizes) {
+    if (size.first == pitch && size.second == height) return true;
+  }
+  return false;
+}
+
+bool ReadbackResolveForcedSizesConfigured() { return !REXCVAR_GET(readback_resolve_force_size).empty(); }
+
 bool GetResolveInfo(const RegisterFile& regs, const memory::Memory& memory,
                     uint32_t draw_resolution_scale_x, uint32_t draw_resolution_scale_y,
                     bool fixed_rg16_truncated_to_minus_1_to_1,
@@ -906,7 +971,26 @@ bool GetResolveInfo(const RegisterFile& regs, const memory::Memory& memory,
 
   assert_true(x0 < x1 && y0 < y1);
   if (x0 >= x1 || y0 >= y1) {
-    REXGPU_ERROR("Resolve region is empty");
+    // Report each distinct empty resolve once, with what made it empty (the vertex rectangle, the window offset
+    // and the scissor), instead of one bare line per resolve.
+    static std::mutex empty_mutex;
+    static std::set<std::tuple<int32_t, int32_t, int32_t, int32_t, uint32_t, uint32_t, uint32_t, uint32_t>>
+        empty_seen;
+    std::lock_guard<std::mutex> lock(empty_mutex);
+    auto key = std::make_tuple(x0, y0, x1, y1, scissor.offset[0], scissor.offset[1], scissor.extent[0],
+                               scissor.extent[1]);
+    if (empty_seen.size() < 64 && empty_seen.insert(key).second) {
+      REXGPU_ERROR(
+          "Resolve region is empty: verts ({},{}) ({},{}) ({},{}) -> [{},{})x[{},{}), window offset {} {} "
+          "(enabled {}), scissor {} {} {}x{}, pitch {}",
+          xenos::GpuSwap(vertices_guest[0], fetch.endian), xenos::GpuSwap(vertices_guest[1], fetch.endian),
+          xenos::GpuSwap(vertices_guest[2], fetch.endian), xenos::GpuSwap(vertices_guest[3], fetch.endian),
+          xenos::GpuSwap(vertices_guest[4], fetch.endian), xenos::GpuSwap(vertices_guest[5], fetch.endian), x0,
+          x1, y0, y1, int32_t(pa_sc_window_offset.window_x_offset),
+          int32_t(pa_sc_window_offset.window_y_offset),
+          uint32_t(regs.Get<reg::PA_SU_SC_MODE_CNTL>().vtx_window_offset_enable), scissor.offset[0],
+          scissor.offset[1], scissor.extent[0], scissor.extent[1], uint32_t(rb_surface_info.surface_pitch));
+    }
     return false;
   }
 
@@ -976,6 +1060,8 @@ bool GetResolveInfo(const RegisterFile& regs, const memory::Memory& memory,
   info_out.copy_dest_coordinate_info.height_aligned_div_32 =
       (rb_copy_dest_pitch.copy_dest_height + (xenos::kTextureTileWidthHeight - 1)) >>
       xenos::kTextureTileWidthHeightLog2;
+  info_out.force_readback =
+      IsReadbackResolveForcedSize(rb_copy_dest_pitch.copy_dest_pitch, rb_copy_dest_pitch.copy_dest_height);
   const FormatInfo& dest_format_info = *FormatInfo::Get(dest_format);
   if (is_depth || dest_format_info.type == FormatType::kResolvable) {
     uint32_t bpp_log2 = rex::log2_floor(dest_format_info.bits_per_pixel >> 3);
@@ -1100,6 +1186,24 @@ bool GetResolveInfo(const RegisterFile& regs, const memory::Memory& memory,
       // to create a new copy info structure with one more bit just for this).
       exp_bias = std::min(exp_bias + int32_t(5), int32_t(31));
     }
+    if (REXCVAR_GET(debug_log_fixed16_resolves) &&
+        (color_info.color_format == xenos::ColorRenderTargetFormat::k_16_16 ||
+         color_info.color_format == xenos::ColorRenderTargetFormat::k_16_16_16_16)) {
+      static std::mutex logged_mutex;
+      static std::set<std::tuple<uint32_t, uint32_t, uint32_t, int32_t>> logged;
+      std::lock_guard<std::mutex> lock(logged_mutex);
+      auto key = std::make_tuple(uint32_t(color_info.color_format), uint32_t(dest_format),
+                                 rb_copy_dest_base, int32_t(rb_copy_dest_info.copy_dest_exp_bias));
+      if (logged.size() < 256 && logged.insert(key).second) {
+        REXGPU_WARN(
+            "fixed16 resolve: rt format {} -> dest format {} number {} at {:08X}, game exp bias {}, "
+            "sample select {}, {}x{}",
+            uint32_t(color_info.color_format), uint32_t(dest_format),
+            uint32_t(rb_copy_dest_info.copy_dest_number), rb_copy_dest_base,
+            int32_t(rb_copy_dest_info.copy_dest_exp_bias),
+            uint32_t(sample_select), x1 - x0, y1 - y0);
+      }
+    }
     info_out.color_original_base = color_info.color_base;
   } else {
     info_out.color_original_base = 0;
@@ -1111,6 +1215,11 @@ bool GetResolveInfo(const RegisterFile& regs, const memory::Memory& memory,
   // Override with the depth format to make sure the shader doesn't have any
   // reason to try to do k_8_8_8_8 packing.
   info_out.copy_dest_info.copy_dest_format = xenos::ColorFormat(dest_format);
+  // The resolve shaders read copy_dest_number only for 16-bit-per-component
+  // destinations; 0 (unsigned normalized) is the old behaviour.
+  if (!REXCVAR_GET(resolve_16bpc_number_format)) {
+    info_out.copy_dest_info.copy_dest_number = xenos::SurfaceNumberFormat::kUnsignedRepeatingFraction;
+  }
   // Handle k_16_16 and k_16_16_16_16 range.
   info_out.copy_dest_info.copy_dest_exp_bias = exp_bias;
   if (is_depth) {
@@ -1131,6 +1240,44 @@ bool GetResolveInfo(const RegisterFile& regs, const memory::Memory& memory,
                : xenos::GetColorRenderTargetFormatName(
                      xenos::ColorRenderTargetFormat(color_edram_info.format)),
       dest_format_info.name, rb_copy_dest_base, copy_dest_extent_start, copy_dest_extent_end);
+
+  {
+    static uint32_t log_range_start = 0, log_range_end = 0;
+    static std::once_flag log_range_once;
+    std::call_once(log_range_once, [] {
+      std::string text = REXCVAR_GET(debug_log_resolves_range);
+      size_t dash = text.find('-');
+      if (dash != std::string::npos) {
+        log_range_start = uint32_t(std::strtoul(text.substr(0, dash).c_str(), nullptr, 16));
+        log_range_end = uint32_t(std::strtoul(text.substr(dash + 1).c_str(), nullptr, 16));
+      }
+    });
+    static std::atomic<uint32_t> log_count{0};
+    const int32_t remaining = REXCVAR_GET(debug_log_resolves_remaining);
+    if (remaining > 0) {
+      REXCVAR_SET(debug_log_resolves_remaining, remaining - 1);
+    }
+    if (remaining > 0 ||
+        (log_range_end > log_range_start && copy_dest_extent_end > log_range_start &&
+         copy_dest_extent_start < log_range_end && log_count.fetch_add(1) < 4096)) {
+      REXGPU_WARN(
+          "resolve in debug range: {} fmt {} edram base {} pitch {} msaa {} | {},{}-{},{} -> "
+          "dest {:08X} fmt {} number {} bias {} pitch {} height {} array {} slice {} swap {} | "
+          "extent {:08X}-{:08X}",
+          is_depth ? "depth" : "color",
+          is_depth ? uint32_t(depth_edram_info.format) : uint32_t(color_edram_info.format),
+          is_depth ? uint32_t(depth_edram_info.base_tiles) : uint32_t(color_edram_info.base_tiles),
+          uint32_t(rb_surface_info.surface_pitch), uint32_t(rb_surface_info.msaa_samples), x0, y0,
+          x1, y1, rb_copy_dest_base, uint32_t(dest_format),
+          uint32_t(rb_copy_dest_info.copy_dest_number),
+          int32_t(rb_copy_dest_info.copy_dest_exp_bias),
+          uint32_t(rb_copy_dest_pitch.copy_dest_pitch),
+          uint32_t(rb_copy_dest_pitch.copy_dest_height),
+          uint32_t(rb_copy_dest_info.copy_dest_array), uint32_t(rb_copy_dest_info.copy_dest_slice),
+          uint32_t(rb_copy_dest_info.copy_dest_swap), copy_dest_extent_start,
+          copy_dest_extent_end);
+    }
+  }
 
   return true;
 }

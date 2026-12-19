@@ -677,6 +677,10 @@ void GraphicsSystem::InvalidateGpuMemory() {
   command_processor_->CallInThread([&]() { command_processor_->InvalidateGpuMemory(); });
 }
 
+bool GraphicsSystem::RequestContextReset() {
+  return command_processor_ && command_processor_->RequestContextReset();
+}
+
 void GraphicsSystem::PrepareGuestShader(uint32_t type, const uint32_t* ucode,
                                         uint32_t dword_count) {
   if (command_processor_) {

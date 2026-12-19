@@ -1360,6 +1360,36 @@ void SpirvShaderTranslator::CompleteFragmentShaderInMain() {
           builder_->getBuildPoint()->addInstruction(std::move(color_rgba_shuffle_op));
         }
 
+        // 7e3 targets: keep the output in the range the console can store (see
+        // kSysFlag_ClampColor0To7e3). NClamp turns NaN into the lower bound.
+        spv::Id is_7e3 = builder_->createBinOp(
+            spv::OpINotEqual, type_bool_,
+            builder_->createBinOp(
+                spv::OpBitwiseAnd, type_uint_, main_system_constant_flags_,
+                builder_->makeUintConstant(kSysFlag_ClampColor0To7e3 << color_target_index)),
+            const_uint_0_);
+        SpirvBuilder::IfBuilder if_7e3(is_7e3, spv::SelectionControlDontFlattenMask, *builder_);
+        spv::Id color_7e3;
+        {
+          id_vector_temp_.clear();
+          id_vector_temp_.push_back(const_float_0_);
+          id_vector_temp_.push_back(const_float_0_);
+          id_vector_temp_.push_back(const_float_0_);
+          id_vector_temp_.push_back(const_float_0_);
+          spv::Id low = builder_->makeCompositeConstant(type_float4_, id_vector_temp_);
+          id_vector_temp_.clear();
+          spv::Id max_7e3 = builder_->makeFloatConstant(31.875f);
+          id_vector_temp_.push_back(max_7e3);
+          id_vector_temp_.push_back(max_7e3);
+          id_vector_temp_.push_back(max_7e3);
+          id_vector_temp_.push_back(const_float_1_);
+          spv::Id high = builder_->makeCompositeConstant(type_float4_, id_vector_temp_);
+          color_7e3 = builder_->createTriBuiltinCall(type_float4_, ext_inst_glsl_std_450_,
+                                                     GLSLstd450NClamp, color, low, high);
+        }
+        if_7e3.makeEndIf();
+        color = if_7e3.createMergePhi(color_7e3, color);
+
         builder_->createStore(color, color_variable);
       }
     }

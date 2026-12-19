@@ -326,6 +326,58 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
         dfn.vkCmdSetBlendConstants(command_buffer, args.blend_constants);
       } break;
 
+      case Command::kVkSetExtendedDynamicState: {
+        using Eds = ExtendedDynamicState;
+        auto& args = *reinterpret_cast<const Eds*>(stream);
+        if (args.set_mask & Eds::kRasterization) {
+          dfn.vkCmdSetCullMode(command_buffer, args.cull_mode);
+          dfn.vkCmdSetFrontFace(command_buffer, args.front_face);
+          dfn.vkCmdSetRasterizerDiscardEnable(command_buffer, args.rasterizer_discard);
+          dfn.vkCmdSetDepthBiasEnable(command_buffer, args.depth_bias_enable);
+        }
+        if (args.set_mask & Eds::kTopology) {
+          dfn.vkCmdSetPrimitiveTopology(command_buffer, args.topology);
+          dfn.vkCmdSetPrimitiveRestartEnable(command_buffer, args.primitive_restart);
+        }
+        if (args.set_mask & Eds::kDepth) {
+          dfn.vkCmdSetDepthTestEnable(command_buffer, args.depth_test);
+          dfn.vkCmdSetDepthWriteEnable(command_buffer, args.depth_write);
+          dfn.vkCmdSetDepthCompareOp(command_buffer, args.depth_compare);
+          dfn.vkCmdSetDepthBoundsTestEnable(command_buffer, VK_FALSE);
+        }
+        if (args.set_mask & Eds::kStencil) {
+          dfn.vkCmdSetStencilTestEnable(command_buffer, args.stencil_test);
+          for (uint32_t face = 0; face < 2; ++face) {
+            dfn.vkCmdSetStencilOp(command_buffer,
+                                  face ? VK_STENCIL_FACE_BACK_BIT : VK_STENCIL_FACE_FRONT_BIT,
+                                  VkStencilOp(args.stencil_ops[face][0]),
+                                  VkStencilOp(args.stencil_ops[face][1]),
+                                  VkStencilOp(args.stencil_ops[face][2]),
+                                  VkCompareOp(args.stencil_ops[face][3]));
+          }
+        }
+        if (args.set_mask & Eds::kPolygonMode) {
+          dfn.vkCmdSetPolygonModeEXT(command_buffer, args.polygon_mode);
+        }
+        if (args.set_mask & Eds::kDepthClamp) {
+          dfn.vkCmdSetDepthClampEnableEXT(command_buffer, args.depth_clamp);
+        }
+        if (args.set_mask & Eds::kSamples) {
+          dfn.vkCmdSetRasterizationSamplesEXT(command_buffer, args.samples);
+          if (args.sample_mask_dynamic) {
+            dfn.vkCmdSetSampleMaskEXT(command_buffer, args.samples, &args.sample_mask);
+          }
+        }
+        if (args.set_mask & Eds::kBlend) {
+          dfn.vkCmdSetColorBlendEnableEXT(command_buffer, 0, Eds::kMaxAttachments,
+                                          args.blend_enable);
+          dfn.vkCmdSetColorBlendEquationEXT(command_buffer, 0, Eds::kMaxAttachments,
+                                            args.blend_equation);
+          dfn.vkCmdSetColorWriteMaskEXT(command_buffer, 0, Eds::kMaxAttachments,
+                                        args.write_mask);
+        }
+      } break;
+
       case Command::kVkSetDepthBias: {
         auto& args = *reinterpret_cast<const ArgsVkSetDepthBias*>(stream);
         dfn.vkCmdSetDepthBias(command_buffer, args.depth_bias_constant_factor,

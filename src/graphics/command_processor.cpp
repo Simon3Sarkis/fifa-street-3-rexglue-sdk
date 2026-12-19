@@ -10,6 +10,7 @@
  */
 
 #include <algorithm>
+#include <map>
 #include <atomic>
 #include <cinttypes>
 #include <cmath>
@@ -51,7 +52,10 @@
 #include <rex/system/kernel_state.h>
 #include <rex/system/user_module.h>
 #include <rex/thread.h>
+#include <rex/ui/renderdoc_api.h>
 
+REXCVAR_DEFINE_BOOL(debug_log_wait_reg_mem, false, "GPU",
+                    "Every 5 s, log the WAIT_REG_MEM packets seen (target, compare function, reference)");
 REXCVAR_DEFINE_BOOL(vsync, false, "GPU", "Enable vertical sync");
 
 REXCVAR_DEFINE_INT32(wait_reg_mem_spin_us, 2000, "GPU",
@@ -173,6 +177,11 @@ REXCVAR_DEFINE_INT32(readback_resolve_force_length, 0, "GPU",
                      "so pick a length no framebuffer-sized resolve shares. 0 disables "
                      "(default).")
     .range(0, 16 * 1024 * 1024)
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
+REXCVAR_DEFINE_BOOL(renderdoc_capture_guest_frame, false, "GPU",
+                    "Testing: when started under RenderDoc, capture the next whole guest frame (swap to "
+                    "swap); turns itself off")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
 REXCVAR_DEFINE_BOOL(readback_memexport, false, "GPU",
@@ -1278,6 +1287,30 @@ bool CommandProcessor::ExecutePacketType3_XE_SWAP(memory::RingBuffer* reader, ui
     IssueSwap(frontbuffer_ptr, frontbuffer_width, frontbuffer_height);
   }
 
+  {
+    // Testing: capture one whole guest frame (swap to swap) in RenderDoc. A host-side capture
+    // (F12, TriggerCapture) holds only the presenter's own submission, not the guest's work.
+    static std::unique_ptr<rex::ui::RenderDocAPI> renderdoc;
+    static bool capturing = false;
+    if (capturing) {
+      renderdoc->api_1_0_0()->EndFrameCapture(nullptr, nullptr);
+      capturing = false;
+      REXGPU_INFO("renderdoc_capture_guest_frame: captured guest frame {}", counter_);
+    }
+    if (REXCVAR_GET(renderdoc_capture_guest_frame)) {
+      rex::cvar::SetFlagByName("renderdoc_capture_guest_frame", "false");
+      if (!renderdoc) {
+        renderdoc = rex::ui::RenderDocAPI::CreateIfConnected();
+      }
+      if (renderdoc) {
+        renderdoc->api_1_0_0()->StartFrameCapture(nullptr, nullptr);
+        capturing = true;
+      } else {
+        REXGPU_WARN("renderdoc_capture_guest_frame: RenderDoc is not attached");
+      }
+    }
+  }
+
 #ifdef REXGLUE_ENABLE_PERF_COUNTERS
   CpuProfileOnFrameEnd();
 #endif
@@ -1396,6 +1429,23 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
 
   bool is_memory = (wait_info & 0x10) != 0;
 
+  // Diagnostic (debug_log_wait_reg_mem): every 5 s, the waits seen since the last report, by target.
+  if (REXCVAR_GET(debug_log_wait_reg_mem)) {
+    static std::map<uint64_t, uint32_t> seen;
+    static auto last = std::chrono::steady_clock::now();
+    ++seen[(uint64_t(poll_reg_addr) << 32) | (uint64_t(wait_info & 0x17) << 24) | (ref & 0xFFFFFF)];
+    auto now = std::chrono::steady_clock::now();
+    if (now - last > std::chrono::seconds(5)) {
+      last = now;
+      for (auto& [key, n] : seen) {
+        REXGPU_INFO("WAIT_REG_MEM x{}: {} 0x{:08X} func {} ref(low 24) 0x{:06X}", n,
+                    (key >> 28) & 1 ? "memory" : "register", uint32_t(key >> 32), (key >> 24) & 7,
+                    uint32_t(key & 0xFFFFFF));
+      }
+      seen.clear();
+    }
+  }
+
   bool matched = false;
   do {
     uint32_t value = 0;
@@ -1446,6 +1496,16 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
         wait_reg_mem_start_ = wait_start;
         // Counted once per wait; the polls below add only their time.
         ++wait_stat_n_[uint32_t(WaitStat::kWaitRegMem)];
+      }
+      // A wait this long is a stall: say once what it polls (a guest-side deadlock is otherwise silent).
+      static std::chrono::steady_clock::time_point long_wait_logged_for{};
+      if (long_wait_logged_for != wait_reg_mem_start_ &&
+          wait_start - wait_reg_mem_start_ > std::chrono::seconds(3)) {
+        long_wait_logged_for = wait_reg_mem_start_;
+        REXGPU_WARN(
+            "WAIT_REG_MEM stalled > 3 s: {} 0x{:08X} value 0x{:08X} & mask 0x{:08X}, function {}, ref "
+            "0x{:08X}",
+            is_memory ? "memory" : "register", poll_reg_addr, value, mask, wait_info & 7, ref);
       }
       // The real CP polls continuously and continues within microseconds of the value changing.
       // Sleeping (>= 1 ms per poll) left the GPU idle ~1.35 ms per wait; FIFA Street 3 makes ~5

@@ -10,6 +10,7 @@
  */
 
 #include <cstdlib>
+#include <deque>
 #include <sstream>
 #include <string>
 #include <unordered_map>

@@ -540,6 +540,9 @@ struct ResolveInfo {
   uint32_t copy_dest_extent_start;
   uint32_t copy_dest_extent_length;
 
+  // The destination size matches readback_resolve_force_size: the result must reach guest memory.
+  bool force_readback = false;
+
   // The clear shaders always write to a uint4 view of EDRAM.
   uint32_t rb_depth_clear;
   uint32_t rb_color_clear;
@@ -614,6 +617,11 @@ struct ResolveInfo {
 // color render target formats are properly emulated as -32...32, true if
 // emulated as snorm, with range limited to -1...1, but with correct blending
 // within that range.
+// readback_resolve_force_size: whether a resolve to a destination of this pitch x height (pixels)
+// must be read back into guest memory, and whether any size is configured at all.
+bool IsReadbackResolveForcedSize(uint32_t pitch, uint32_t height);
+bool ReadbackResolveForcedSizesConfigured();
+
 bool GetResolveInfo(const RegisterFile& regs, const memory::Memory& memory,
                     uint32_t draw_resolution_scale_x, uint32_t draw_resolution_scale_y,
                     bool fixed_rg16_truncated_to_minus_1_to_1,

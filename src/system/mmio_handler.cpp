@@ -18,7 +18,13 @@
 #include <rex/logging.h>
 #include <rex/memory.h>
 #include <rex/platform.h>
+#if REX_PLATFORM_WIN32
+#include <windows.h>
+#endif
+#include <rex/memory/utils.h>
 #include <rex/system/mmio_handler.h>
+#include <rex/system/thread_state.h>
+#include <rex/system/xmemory.h>
 #include <rex/types.h>
 
 using namespace rex::arch;
@@ -364,6 +370,43 @@ bool MMIOHandler::TryDecodeLoadStore(const uint8_t* p, DecodedLoadStore& decoded
 #endif  // REX_ARCH
 }
 
+namespace {
+// Base of the host module (exe or guest-module DLL) that holds a code address.
+uint64_t HostImageBase(uint64_t pc) {
+#if REX_PLATFORM_WIN32
+  HMODULE module = nullptr;
+  if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                             GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                         reinterpret_cast<LPCWSTR>(pc), &module)) {
+    return reinterpret_cast<uint64_t>(module);
+  }
+#endif
+  (void)pc;
+  return 0;
+}
+
+// The faulting guest thread's registers and back chain (saved LR 8 bytes below each caller frame), as far as
+// the recompiled code has written them back to the context.
+void LogGuestState() {
+  auto* ts = runtime::ThreadState::Get();
+  if (!ts || !ts->context()) return;
+  auto& ctx = *ts->context();
+  REXLOG_ERROR("  guest r1={:08X} r3={:08X} r4={:08X} r5={:08X} r31={:08X} lr={:08X}", ctx.r1.u32, ctx.r3.u32,
+               ctx.r4.u32, ctx.r5.u32, ctx.r31.u32, static_cast<uint32_t>(ctx.lr));
+  uint8_t* base = ts->memory() ? ts->memory()->virtual_membase() : nullptr;
+  if (!base) return;
+  uint32_t sp = ctx.r1.u32;
+  for (int depth = 0; depth < 16 && sp >= 0x70000000 && sp < 0x7F000000; ++depth) {
+    uint32_t caller_sp = rex::memory::load_and_swap<uint32_t>(base + sp);
+    if (!caller_sp || caller_sp <= sp || caller_sp >= 0x7F000000) break;
+    uint32_t saved_lr = rex::memory::load_and_swap<uint32_t>(base + caller_sp - 8);
+    REXLOG_ERROR("  guest frame {}: sp={:08X} lr={:08X}", depth, caller_sp, saved_lr);
+    if (!saved_lr) break;
+    sp = caller_sp;
+  }
+}
+}  // namespace
+
 bool MMIOHandler::ExceptionCallbackThunk(arch::Exception* ex, void* data) {
   return reinterpret_cast<MMIOHandler*>(data)->ExceptionCallback(ex);
 }
@@ -417,8 +460,15 @@ bool MMIOHandler::ExceptionCallback(arch::Exception* ex) {
     // The address is not found within any range, so either a write watch or an
     // actual access violation.
     if (access_violation_callback_) {
-      return access_violation_callback_(std::move(lock), access_violation_callback_context_,
-                                        fault_host_address, is_write);
+      bool handled = access_violation_callback_(std::move(lock), access_violation_callback_context_,
+                                                fault_host_address, is_write);
+      if (!handled) {
+        // Where it happened, for symbolizing against the exe's .pdb (host pc minus image base).
+        REXLOG_ERROR("  host pc {:#x} (module base {:#x}, rva {:#x})", ex->pc(),
+                     HostImageBase(ex->pc()), ex->pc() - HostImageBase(ex->pc()));
+        LogGuestState();
+      }
+      return handled;
     }
     return false;
   }

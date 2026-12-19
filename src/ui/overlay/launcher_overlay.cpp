@@ -45,6 +45,18 @@ REXCVAR_DEFINE_INT32(options_menu_focus_row, -1, "UI",
     .range(-1, 16)
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
+REXCVAR_DEFINE_BOOL(game_has_1080p_mode, true, "UI",
+                    "The game draws more pixels in the console's 1080p video mode. Off for games "
+                    "that draw 1280 x 720 in both (the console's scaler did the rest; Top Spin 3): "
+                    "the resolution list then offers only 1280 x 720 times the render scale.")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
+REXCVAR_DEFINE_BOOL(game_frame_rate_choice, true, "UI",
+                    "The game keeps its normal speed at any guest refresh rate, so the Frame rate "
+                    "row is offered. Off for games whose speed follows the refresh rate (Knights "
+                    "Contract): the row is hidden and the rate stays at video_mode_refresh_rate.")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
 REXCVAR_DEFINE_INT32(options_menu_tab, 0, "UI",
                      "Options menu tab shown when it opens: 0 Display, 1 Graphics, 2 Controls, "
                      "3 Updates (follows the last tab used)")
@@ -515,28 +527,6 @@ void SettingsModel::LoadFromSettings() {
   scale_index_ =
       std::clamp(Setting<int32_t>("draw_resolution_scale_x"), 1, kMaxRenderScale) - 1;
 
-  const std::string effect = Setting<std::string>("present_effect");
-  upscale_index_ = 0;
-  for (size_t i = 0; i < std::size(kUpscalers); ++i) {
-    if (effect == kUpscalers[i].cvar) {
-      upscale_index_ = int(i);
-    }
-  }
-  // The level nearest to the active filter's setting.
-  const bool cas = std::string_view(kUpscalers[upscale_index_].cvar) == "cas";
-  const double sharp = cas ? Setting<double>("present_cas_additional_sharpness")
-                           : Setting<double>("present_fsr_sharpness_reduction");
-  sharpness_index_ = cas ? kCasDefaultSharpness : kFsrDefaultSharpness;
-  double best = 1e9;
-  for (size_t i = 0; i < std::size(kSharpness); ++i) {
-    const double d =
-        std::abs((cas ? kSharpness[i].cas_additional : kSharpness[i].fsr_reduction) - sharp);
-    if (d < best - 1e-6) {
-      best = d;
-      sharpness_index_ = int(i);
-    }
-  }
-
   const int aniso = Setting<int32_t>("anisotropic_override");
   aniso_index_ = 0;
   for (size_t i = 0; i < std::size(kAniso); ++i) {
@@ -545,13 +535,10 @@ void SettingsModel::LoadFromSettings() {
     }
   }
 
-  const std::string fxaa = Setting<std::string>("swap_post_effect");
+  // No upscaling filter, sharpening or FXAA is offered: the plain picture, always (ApplyLive sets
+  // it, so values saved by older builds don't stay in effect).
+  upscale_index_ = 0;
   fxaa_index_ = 0;
-  for (size_t i = 0; i < std::size(kFxaa); ++i) {
-    if (fxaa == kFxaa[i]) {
-      fxaa_index_ = int(i);
-    }
-  }
 
   fps_index_ = !Setting<bool>("show_fps_counter")
                    ? 0
@@ -622,6 +609,19 @@ T SettingsModel::Setting(std::string_view name) const {
 }
 
 void SettingsModel::RestoreDefaults() {
+  LoadDefaults();
+  ApplyLive();
+  ApplyDisplay();
+  REXLOG_INFO("Options: settings restored to their defaults");
+}
+
+std::vector<SettingsModel::Row> SettingsModel::DefaultRows() const {
+  SettingsModel copy(*this);
+  copy.LoadDefaults();
+  return copy.Rows();
+}
+
+void SettingsModel::LoadDefaults() {
   // The shipped file's values (any table), else the built-in default.
   toml::table shipped;
   try {
@@ -669,9 +669,6 @@ void SettingsModel::RestoreDefaults() {
   defaults_["monitor"] = std::to_string(display_index_ + 1);  // stays
   LoadFromSettings();
   defaults_.clear();
-  ApplyLive();
-  ApplyDisplay();
-  REXLOG_INFO("Options: settings restored to their defaults");
 }
 
 void SettingsModel::ApplyLive() {
@@ -1012,6 +1009,37 @@ void SettingsModel::SaveForNextStart() {
   if (ec) {
     REXLOG_ERROR("Options: cannot replace {}: {}", config_.settings_path.string(), ec.message());
   }
+  // A new render scale at the resolution preset the game runs at: the GPU's host state is rebuilt
+  // with it after the current frame (the game's own resolution still needs a restart).
+  const auto& running_preset = kResolutions[resolution_index_];
+  if (config_.reset_gpu_context &&
+      rex::cvar::Query<std::string>("resolution") == running_preset.resolution &&
+      (!has_render_height_ ||
+       rex::cvar::Query<int32_t>("render_height") == running_preset.render_height) &&
+      (rex::cvar::Query<int32_t>("draw_resolution_scale_x") != scale ||
+       rex::cvar::Query<int32_t>("draw_resolution_scale_y") != scale)) {
+    const std::string old_x = rex::cvar::GetFlagByName("draw_resolution_scale_x");
+    const std::string old_y = rex::cvar::GetFlagByName("draw_resolution_scale_y");
+    rex::cvar::SetFlagByName("draw_resolution_scale_x", std::to_string(scale));
+    rex::cvar::SetFlagByName("draw_resolution_scale_y", std::to_string(scale));
+    if (config_.reset_gpu_context()) {
+      REXLOG_INFO("Options: render scale {} applied now", scale);
+    } else {
+      rex::cvar::SetFlagByName("draw_resolution_scale_x", old_x);
+      rex::cvar::SetFlagByName("draw_resolution_scale_y", old_y);
+    }
+  }
+  // These two also apply now: new pipelines read async_shader_compilation as they are made, and
+  // the present mode is picked when the presenter reconnects to the window (a new swapchain).
+  rex::cvar::SetFlagByName("async_shader_compilation", async_shaders_index_ == 1 ? "true" : "false");
+  if (rex::cvar::Query<bool>("vulkan_allow_present_mode_immediate") == vsync) {
+    rex::cvar::SetFlagByName("vulkan_allow_present_mode_immediate", vsync ? "false" : "true");
+    rex::cvar::SetFlagByName("vulkan_allow_present_mode_mailbox", vsync ? "false" : "true");
+    if (window_) {
+      Window* window = window_;
+      window->app_context().CallInUIThreadDeferred([window]() { window->ReconnectPresenter(); });
+    }
+  }
 }
 
 void SettingsModel::SaveAll() {
@@ -1268,6 +1296,9 @@ std::vector<SettingsModel::ResolutionOption> SettingsModel::ResolutionOptions() 
   const int presets = has_render_height_ ? int(std::size(kResolutions)) : kFirstLowEndResolution;
   std::vector<ResolutionOption> out;
   for (int p = 0; p < presets; ++p) {
+    if (p == 1 && !REXCVAR_GET(game_has_1080p_mode) && resolution_index_ != 1) {
+      continue;  // the game's 1080p mode draws no more pixels than its 720p one
+    }
     // Low-end sizes only at 1x: scaled up they are just a slower way to an existing size.
     const int max_scale = p >= kFirstLowEndResolution ? 1 : kMaxRenderScale;
     for (int scale = 1; scale <= max_scale; ++scale) {
@@ -1352,6 +1383,9 @@ int SettingsModel::DisplayHz() const {
 }
 
 std::string SettingsModel::FrameRateLabel(int rate) const {
+  if (rate == 60) {
+    return "60 FPS (Recommended)";  // the console's rate (games where 60 isn't right hide the row)
+  }
   if (rate > 0) {
     return fmt::format("{} FPS", rate);
   }
@@ -1426,7 +1460,7 @@ std::vector<SettingsModel::Row> SettingsModel::Rows() const {
         "Exclusive fullscreen only; windowed and borderless use the desktop's rate.", false,
         std::move(rates), refresh_index_);
   }
-  add("Display", "vsync", "Vsync", "On: no tearing, slightly more latency.", true, {"Off", "On"},
+  add("Display", "vsync", "Vsync", "On: no tearing, slightly more latency.", false, {"Off", "On"},
       vsync_index_);
   if (has_aspect_) {
     std::vector<std::string> aspects;
@@ -1457,7 +1491,7 @@ std::vector<SettingsModel::Row> SettingsModel::Rows() const {
         "sizes are for weak GPUs.",
         true, std::move(sizes), selected);
   }
-  {
+  if (REXCVAR_GET(game_frame_rate_choice)) {
     frame_rate_rows_ = FrameRates();
     std::vector<std::string> rates;
     for (int rate : frame_rate_rows_) {
@@ -1485,17 +1519,10 @@ std::vector<SettingsModel::Row> SettingsModel::Rows() const {
   add("Performance", "new_shaders", "New shaders",
       "At once: built when first seen, a short hitch if it takes long. Background: no hitch, but "
       "the object can appear a moment late.",
-      true, {"At once", "In background"}, async_shaders_index_);
-  add("Graphics", "anti_aliasing", "Anti-aliasing", "Smooths jagged edges; a little softer.",
-      false, {"Off", "FXAA", "FXAA extreme"}, fxaa_index_);
+      false, {"At once", "In background"}, async_shaders_index_);
   add("Graphics", "texture_filtering", "Texture filtering",
       "Anisotropic filtering: sharper ground and walls at shallow angles.", false,
       {"Game default", "2x", "4x", "8x", "16x"}, aniso_index_);
-  add("Graphics", "upscaling", "Upscaling",
-      "How the picture is fitted to the screen: a plain stretch, AMD FSR 1 or AMD CAS.", false,
-      {"Bilinear", "AMD FSR 1", "AMD CAS"}, upscale_index_);
-  add("Graphics", "sharpening", "Sharpening", "With AMD FSR 1 or AMD CAS: 1 softest, 5 sharpest.",
-      false, {"1", "2", "3", "4", "5"}, sharpness_index_);
 
   // Audio.
   if (has_audio_volume_) {
@@ -1601,17 +1628,8 @@ bool SettingsModel::Choose(std::string_view key, int index) {
     ApplyLive();
   } else if (key == "new_shaders") {
     pick(async_shaders_index_, 2);
-  } else if (key == "anti_aliasing") {
-    pick(fxaa_index_, int(std::size(kFxaa)));
-    ApplyLive();
   } else if (key == "texture_filtering") {
     pick(aniso_index_, int(std::size(kAniso)));
-    ApplyLive();
-  } else if (key == "upscaling") {
-    pick(upscale_index_, int(std::size(kUpscalers)));
-    ApplyLive();
-  } else if (key == "sharpening") {
-    pick(sharpness_index_, int(std::size(kSharpness)));
     ApplyLive();
   } else if (key == "volume") {
     pick(volume_index_, 11);
@@ -2092,7 +2110,7 @@ void LauncherDialog::OnDraw(ImGuiIO& io) {
       ApplyDisplay();
     }
 
-    row_label("Vsync", Applies::kRestart);
+    row_label("Vsync", Applies::kNow);
     DrawCombo("##vsync", vsync_index_,
               {{"Off", "Lowest latency; the picture may tear."},
                {"On", "No tearing; slightly more latency."}},
@@ -2143,40 +2161,6 @@ void LauncherDialog::OnDraw(ImGuiIO& io) {
       scale_index_ = options[pick].scale - 1;
     }
 
-    std::vector<Choice> upscalers;
-    for (const auto& u : kUpscalers) {
-      upscalers.push_back({u.label, u.tooltip});
-    }
-    row_label("Upscaling filter", Applies::kNow);
-    if (DrawCombo("##upscale", upscale_index_, upscalers, true, field_w)) {
-      // Each filter starts at its own default sharpness.
-      sharpness_index_ = std::string_view(kUpscalers[upscale_index_].cvar) == "cas"
-                             ? kCasDefaultSharpness
-                             : kFsrDefaultSharpness;
-      ApplyLive();
-    }
-
-    const std::string_view effect = kUpscalers[upscale_index_].cvar;
-    const int default_sharpness = effect == "cas" ? kCasDefaultSharpness : kFsrDefaultSharpness;
-    std::vector<Choice> sharpness;
-    for (int i = 0; i < int(std::size(kSharpness)); ++i) {
-      std::string label = kSharpness[i].label;
-      if (i == default_sharpness) {
-        label += effect == "cas" ? "  - CAS default" : "  - FSR default";
-      }
-      sharpness.push_back({std::move(label), ""});
-    }
-    if (effect == "bilinear") {
-      sharpness = {{"Only with FSR 1 or CAS", ""}};
-    }
-    row_label("Sharpening", Applies::kNow);
-    int sharpness_shown = effect == "bilinear" ? 0 : sharpness_index_;
-    if (DrawCombo("##sharpness", sharpness_shown, sharpness, effect != "bilinear", field_w) &&
-        effect != "bilinear") {
-      sharpness_index_ = sharpness_shown;
-      ApplyLive();
-    }
-
     std::vector<Choice> aniso;
     for (const auto& a : kAniso) {
       aniso.push_back({a.label, a.value < 0 ? "Each texture filtered as the game asks."
@@ -2184,15 +2168,6 @@ void LauncherDialog::OnDraw(ImGuiIO& io) {
     }
     row_label("Texture filtering", Applies::kNow);
     if (DrawCombo("##aniso", aniso_index_, aniso, true, field_w)) {
-      ApplyLive();
-    }
-
-    row_label("Anti-aliasing", Applies::kNow);
-    if (DrawCombo("##fxaa", fxaa_index_,
-                  {{"Off (original)", "The game's own picture."},
-                   {"FXAA", "Smooths jagged edges, slightly softer picture."},
-                   {"FXAA (extreme)", "Stronger smoothing, softer still."}},
-                  true, field_w)) {
       ApplyLive();
     }
 
@@ -2205,7 +2180,7 @@ void LauncherDialog::OnDraw(ImGuiIO& io) {
     for (const int rate : rates) {
       const float refreshes = rate > 0 ? display_hz / float(rate) : 0.0f;
       const bool even = refreshes > 0.97f && std::abs(refreshes - std::round(refreshes)) < 0.03f;
-      std::string label = rate == 60 ? "60 FPS (as on the console)" : FrameRateLabel(rate);
+      std::string label = FrameRateLabel(rate);
       std::string tip;
       if (rate == kAutomaticFrameRate) {
         tip = "60 as on the console if your display can show that evenly. If not, the nearest rate "
@@ -2233,9 +2208,11 @@ void LauncherDialog::OnDraw(ImGuiIO& io) {
       frame_rates.push_back({std::move(label), std::move(tip)});
     }
     int rate_index = FrameRateIndex();
-    row_label("Frame rate", Applies::kRestart);
-    if (DrawCombo("##framerate", rate_index, frame_rates, true, field_w)) {
-      frame_rate_ = rates[rate_index];
+    if (REXCVAR_GET(game_frame_rate_choice)) {
+      row_label("Frame rate", Applies::kRestart);
+      if (DrawCombo("##framerate", rate_index, frame_rates, true, field_w)) {
+        frame_rate_ = rates[rate_index];
+      }
     }
     if (has_smooth_pacing_) {
       row_label("Frame pacing", Applies::kNow);
@@ -2260,7 +2237,7 @@ void LauncherDialog::OnDraw(ImGuiIO& io) {
                   true, field_w)) {
       ApplyLive();
     }
-    row_label("New shaders", Applies::kRestart);
+    row_label("New shaders", Applies::kNow);
     DrawCombo("##newshaders", async_shaders_index_,
               {{"Build at once", "A shader the game hasn't used before is built before its frame is "
                                  "shown: nothing is ever missing, but a slow driver can hitch."},
@@ -2302,8 +2279,12 @@ void LauncherDialog::OnDraw(ImGuiIO& io) {
       }
     }
     ImGui::Dummy(ImVec2(0, 4.0f * s));
-    note("Not smooth? Match the frame rate to your display. If the PC can't hold it, pick a lower "
-         "rate here or a smaller Resolution under Graphics.");
+    if (REXCVAR_GET(game_frame_rate_choice)) {
+      note("Not smooth? Match the frame rate to your display. If the PC can't hold it, pick a lower "
+           "rate here or a smaller Resolution under Graphics.");
+    } else {
+      note("Not smooth? Pick a smaller Resolution under Graphics.");
+    }
   } else if (tab_ == 3) {
     // Audio: the port's own output; the game's music and effects levels are its own settings.
     if (has_audio_volume_) {
@@ -2628,10 +2609,11 @@ void LauncherDialog::OnDraw(ImGuiIO& io) {
         options_.in_game_note.empty() ? std::string() : options_.in_game_note + " ");
     ImGui::TextUnformatted(footer.c_str());
   } else {
-    ImGui::TextUnformatted(
+    const std::string footer = fmt::format(
         "Mouse, keyboard (arrows, Enter, Esc, PgUp / PgDn for tabs) or controller (D-pad, A, B, "
-        "LB / RB for tabs). Settings are saved for next time. In the game: PC "
-        "SETTINGS in the main menu and the pause menu.");
+        "LB / RB for tabs). Settings are saved for next time.{}{}",
+        options_.game_menus_note.empty() ? "" : " ", options_.game_menus_note);
+    ImGui::TextUnformatted(footer.c_str());
   }
   ImGui::PopTextWrapPos();
   ImGui::PopStyleColor();

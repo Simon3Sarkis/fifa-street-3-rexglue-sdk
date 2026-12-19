@@ -27,9 +27,12 @@
 
 #pragma GCC diagnostic ignored "-Wunused-parameter"
 
+REXCVAR_DECLARE(bool, xam_ui_hides_input_from_title);
+
 namespace rex {
 namespace kernel {
 namespace xam {
+bool xeXamIsUIActive();
 using namespace rex::system;
 
 using rex::input::X_INPUT_CAPABILITIES;
@@ -247,6 +250,10 @@ u32 XamInputGetState_entry(u32 user_index, u32 flags, ppc_ptr_t<X_INPUT_STATE> i
   const u32 result = is->GetState(actual_user_index, input_state);
   if (result == X_ERROR_SUCCESS) {
     ApplySyntheticInput(input_state);
+    // A system dialog (message box, sign-in, keyboard) owns the controller while it is open.
+    if (REXCVAR_GET(xam_ui_hides_input_from_title) && xeXamIsUIActive()) {
+      input_state->gamepad = rex::input::X_INPUT_GAMEPAD{};
+    }
   }
   return result;
 }

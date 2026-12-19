@@ -62,7 +62,13 @@ XmaDecoder::XmaDecoder(runtime::FunctionDispatcher* function_dispatcher)
 
 XmaDecoder::~XmaDecoder() = default;
 
+void NoteXmaDecoderError(memory::Memory* memory);  // xma_context.cpp
+static memory::Memory* g_xma_log_memory = nullptr;
+
 void av_log_callback(void* avcl, int level, const char* fmt, va_list va) {
+  if (level <= AV_LOG_ERROR && g_xma_log_memory) {
+    NoteXmaDecoderError(g_xma_log_memory);
+  }
   if (!REXCVAR_GET(ffmpeg_verbose) && level > AV_LOG_WARNING) {
     return;
   }
@@ -91,6 +97,7 @@ void av_log_callback(void* avcl, int level, const char* fmt, va_list va) {
 
 X_STATUS XmaDecoder::Setup(system::KernelState* kernel_state) {
   // Setup ffmpeg logging callback
+  g_xma_log_memory = memory_;
   av_log_set_callback(av_log_callback);
 
   // Register APU/XMA MMIO handlers

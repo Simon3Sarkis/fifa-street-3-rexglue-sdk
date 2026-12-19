@@ -2,6 +2,7 @@
  * @file        input/input_script.cpp
  * @brief       Timed controller input played back from a text file (see input_script.h).
  */
+#include <cstring>
 #include <rex/input/input_script.h>
 
 #include <algorithm>
@@ -66,6 +67,11 @@ int16_t AxisValue(float v) {
 }
 
 }  // namespace
+
+REXCVAR_DEFINE_BOOL(input_script_clock_from_first_poll, false, "Input",
+                    "Test input scripts: script time starts at the game's first input poll instead "
+                    "of when the script is loaded (so a long start, e.g. shader preparation, doesn't "
+                    "fire the first events at once)");
 
 int64_t InputScript::NowMs() const {
   using namespace std::chrono;
@@ -243,6 +249,12 @@ uint32_t InputScript::Apply(uint32_t user_index, X_INPUT_GAMEPAD& pad) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (active_wait_ == probe_event) {
       probe_matched_ = matched;
+      ++probe_count_;
+      if (!got) {
+        ++probe_failed_;
+      } else {
+        std::memcpy(probe_last_, rgb, 3);
+      }
       if (!pixel_probe_) {
         REXSYS_WARN("input_script: line {}: no pixel probe installed, the wait will time out",
                     ev.line);
@@ -267,6 +279,17 @@ uint32_t InputScript::Apply(uint32_t user_index, X_INPUT_GAMEPAD& pad) {
 uint32_t InputScript::ApplyLocked(uint32_t user_index, X_INPUT_GAMEPAD& pad,
                                   std::vector<std::string>& snaps, int& probe_event) {
   std::lock_guard<std::mutex> lock(mutex_);
+  if (!first_tick_done_) {
+    first_tick_done_ = true;
+    if (REXCVAR_GET(input_script_clock_from_first_poll)) {
+      // Script time starts now, not when the script was loaded (start-up work such as shader
+      // preparation doesn't eat the first events).
+      const int64_t waited = NowMs();
+      epoch_ms_ += waited;
+      REXSYS_INFO("input_script: clock starts at the first input poll, {} ms after loading",
+                  waited);
+    }
+  }
   const int64_t real = NowMs();
   int64_t now = real - offset_ms_;
   uint16_t buttons = 0;
@@ -280,8 +303,9 @@ uint32_t InputScript::ApplyLocked(uint32_t user_index, X_INPUT_GAMEPAD& pad,
     const Event& w = events_[index];
     const int64_t waited = real - wait_begin_ms_;
     if (probe_matched_ || waited >= w.timeout_ms) {
-      REXSYS_INFO("input_script: t={} ms (line {}): wait {} after {} ms", real, w.line,
-                  probe_matched_ ? "matched" : "TIMED OUT", waited);
+      REXSYS_INFO("input_script: t={} ms (line {}): wait {} after {} ms ({} probes, {} failed, last {},{},{})",
+                  real, w.line, probe_matched_ ? "matched" : "TIMED OUT", waited, probe_count_,
+                  probe_failed_, probe_last_[0], probe_last_[1], probe_last_[2]);
       active_wait_ = -1;
       probe_matched_ = false;
       return false;
@@ -312,6 +336,7 @@ uint32_t InputScript::ApplyLocked(uint32_t user_index, X_INPUT_GAMEPAD& pad,
         wait_begin_ms_ = real;
         last_probe_ms_ = 0;
         probe_matched_ = false;
+        probe_count_ = probe_failed_ = 0;
         REXSYS_INFO("input_script: t={} ms (line {}): {} for pixel {},{} ~ {},{},{} (tol {}, up to {} ms)",
                     real, ev.line, ev.period_ms ? "press-until" : "wait", ev.x, ev.y, ev.rgb[0],
                     ev.rgb[1], ev.rgb[2], ev.tolerance, ev.timeout_ms);

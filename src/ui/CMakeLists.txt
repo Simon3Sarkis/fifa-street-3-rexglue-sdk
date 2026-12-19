@@ -12,6 +12,7 @@ set(REXUI_CORE_SOURCES
     immediate_drawer.cpp
     keybinds.cpp
     menu_item.cpp
+    native_setup.cpp
     presenter.cpp
     renderdoc_api.cpp
     sdl_virtual_key.cpp
@@ -181,6 +182,8 @@ endif()
 
 if(WIN32)
     target_link_libraries(rexui PUBLIC dxgi dxguid)
+    # native_setup.cpp: the setup window (Direct2D, DirectWrite, DWM, WIC, shell pickers and shortcuts).
+    target_link_libraries(rexui PUBLIC d2d1 dwrite dwmapi windowscodecs ole32 shell32 uuid)
 endif()
 
 # D3D12 backend dependencies (dxgi/dxguid linked unconditionally on Windows above)
