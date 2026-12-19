@@ -279,7 +279,7 @@ std::string CopyFolder(const fs::path& from, const fs::path& to, const std::vect
       total += items.back().size;
     } else if (entry.is_directory(ec) &&
                std::any_of(dirs.begin(), dirs.end(),
-                           [&](const std::string& d) { return Lower(d) == Lower(name); })) {
+                           [&](const std::string& d) { return d == "*" || Lower(d) == Lower(name); })) {
       for (const auto& sub : fs::recursive_directory_iterator(entry.path(), ec)) {
         if (sub.is_regular_file(ec)) {
           items.push_back({sub.path(), to / fs::relative(sub.path(), from, ec), sub.file_size(ec)});
@@ -294,6 +294,12 @@ std::string CopyFolder(const fs::path& from, const fs::path& to, const std::vect
       return "Stopped.";
     }
     ctx.Detail(rex::path_to_utf8(item.dst.filename()));
+    std::error_code size_ec;
+    if (fs::file_size(item.dst, size_ec) == item.size && !size_ec) {
+      done += item.size;  // already there (a stopped install resumes)
+      ctx.Progress(total ? double(done) / double(total) : 1.0);
+      continue;
+    }
     fs::create_directories(item.dst.parent_path(), ec);
     fs::copy_file(item.src, item.dst, fs::copy_options::overwrite_existing, ec);
     if (ec) {
@@ -830,6 +836,7 @@ enum class Page { kChoose, kInstalling, kDone, kFailed };
 enum Hot : int {
   kNone = 0,
   kBrowse = 100,  // + slot
+  kBrowseFolder = 150,  // + slot
   kChangeDir = 200,
   kToggleDesktop = 210,
   kToggleStartMenu = 211,
@@ -873,7 +880,9 @@ class SetupWindow : public StepContext {
   void FitWindow();
   void Snap(const std::string& name);
   void OnClick(int id);
-  void PickDisc(size_t slot);
+  void PickDisc(size_t slot, bool folder = false);
+  void TakeArt(const std::vector<uint8_t>& bytes);
+  void ApplyArt();
   void PickFolder();
   void CheckSlot(size_t slot);
   void UpdateSpace();
@@ -910,6 +919,10 @@ class SetupWindow : public StepContext {
   ID2D1SolidColorBrush* draw_brush_ = nullptr;  // of the target being drawn
   ComPtr<IDWriteTextFormat> f_title_, f_body_, f_strong_, f_small_, f_glyph_, f_button_;
   ComPtr<IDWriteInlineObject> ellipsis_;
+  // The game's picture (Options::disc_art / art): PNG bytes, decoded once the window exists.
+  std::vector<uint8_t> art_bytes_;
+  ComPtr<IWICBitmap> art_;
+  HICON art_icon_big_ = nullptr, art_icon_small_ = nullptr;
 
   struct HotRect {
     int id;
@@ -1085,14 +1098,28 @@ float SetupWindow::Draw(ID2D1RenderTarget* rt, bool measure) {
   const float x0 = kMargin + kPad;
   const float inner_w = kWidth - 2 * (kMargin + kPad);
   float y = kMargin - 4.0f;
-  y += Text(rt, measure, options_.game_name, f_title_.Get(), kMargin, y, kWidth - 2 * kMargin, theme_.text);
+  // The game's picture left of its name, once known.
+  const float art_size = 56.0f;
+  const float head_x = art_ ? kMargin + art_size + 14.0f : kMargin;
+  const float head_top = y;
+  if (art_ && !measure) {
+    ComPtr<ID2D1Bitmap> bitmap;
+    if (SUCCEEDED(rt->CreateBitmapFromWicBitmap(art_.Get(), nullptr, &bitmap))) {
+      rt->DrawBitmap(bitmap.Get(), D2D1::RectF(kMargin, y + 4.0f, kMargin + art_size, y + 4.0f + art_size), 1.0f,
+                     D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+    }
+  }
+  y += Text(rt, measure, options_.game_name, f_title_.Get(), head_x, y, kWidth - kMargin - head_x, theme_.text);
   y += 2.0f;
   std::string intro = options_.intro;
   if (page_ == Page::kInstalling && !options_.run_at_once) {
     intro = "Installing. This takes a few minutes.";
   }
   if (!intro.empty()) {
-    y += Text(rt, measure, intro, f_body_.Get(), kMargin, y, kWidth - 2 * kMargin, theme_.text2);
+    y += Text(rt, measure, intro, f_body_.Get(), head_x, y, kWidth - kMargin - head_x, theme_.text2);
+  }
+  if (art_) {
+    y = std::max(y, head_top + 4.0f + art_size);
   }
   y += 18.0f;
 
@@ -1107,15 +1134,24 @@ float SetupWindow::Draw(ID2D1RenderTarget* rt, bool measure) {
       Button(rt, measure, kBrowse + int(i),
              D2D1::RectF(kWidth - kMargin - kPad - kButtonW, cy + 2.0f, kWidth - kMargin - kPad, cy + 2.0f + kButtonH),
              "Browse...", false, true);
+      float row_text_w = text_w;
+      if (slot.folder_ok) {
+        const float right = kWidth - kMargin - kPad - kButtonW - 8.0f;
+        Button(rt, measure, kBrowseFolder + int(i), D2D1::RectF(right - kButtonW, cy + 2.0f, right, cy + 2.0f + kButtonH),
+               "Folder...", false, true);
+        row_text_w -= kButtonW + 8.0f;
+      }
       const fs::path& path = choices_.discs[i];
-      Text(rt, measure, path.empty() ? std::string("No disc image selected") : rex::path_to_utf8(path),
-           f_small_.Get(), x0, cy + 21.0f, text_w, theme_.text2, true);
+      Text(rt, measure,
+           path.empty() ? std::string(slot.folder_ok ? "No disc image or game folder selected" : "No disc image selected")
+                        : rex::path_to_utf8(path),
+           f_small_.Get(), x0, cy + 21.0f, row_text_w, theme_.text2, true);
       cy += 44.0f;
       if (!path.empty() && checked_[i]) {
         cy += 6.0f;
-        cy += Status(rt, measure, x0, cy, inner_w, checks_[i].ok, false, checks_[i].message);
+        cy += Status(rt, measure, x0, cy, inner_w, checks_[i].ok, checks_[i].warn, checks_[i].message);
       }
-      if ((path.empty() || !checks_[i].ok) && !slot.recommended.empty()) {
+      if ((path.empty() || !checks_[i].ok || checks_[i].warn) && !slot.recommended.empty()) {
         cy += 8.0f;
         std::string rec = "Recommended: " + slot.recommended;
         if (slot.recommended_size) {
@@ -1383,6 +1419,56 @@ void SetupWindow::CheckSlot(size_t slot) {
   if (!p.empty()) {
     REXLOG_INFO("Setup: {} {} - {}", options_.discs[slot].label, rex::path_to_utf8(p), checks_[slot].message);
   }
+  if (!p.empty() && checks_[slot].ok && options_.disc_art && art_bytes_.empty()) {
+    TakeArt(options_.disc_art(slot, p));
+  }
+}
+
+void SetupWindow::TakeArt(const std::vector<uint8_t>& bytes) {
+  if (bytes.empty()) {
+    return;
+  }
+  art_bytes_ = bytes;
+  ApplyArt();
+}
+
+// The picture as a bitmap for drawing and as the window's icons (title bar, taskbar, Alt+Tab).
+void SetupWindow::ApplyArt() {
+  if (!hwnd_ || art_bytes_.empty() || art_) {
+    return;
+  }
+  ComPtr<IWICImagingFactory> wic;
+  ComPtr<IWICStream> stream;
+  ComPtr<IWICBitmapDecoder> decoder;
+  ComPtr<IWICBitmapFrameDecode> frame;
+  ComPtr<IWICFormatConverter> converter;
+  if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic))) ||
+      FAILED(wic->CreateStream(&stream)) ||
+      FAILED(stream->InitializeFromMemory(art_bytes_.data(), DWORD(art_bytes_.size()))) ||
+      FAILED(wic->CreateDecoderFromStream(stream.Get(), nullptr, WICDecodeMetadataCacheOnLoad, &decoder)) ||
+      FAILED(decoder->GetFrame(0, &frame)) || FAILED(wic->CreateFormatConverter(&converter)) ||
+      FAILED(converter->Initialize(frame.Get(), GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, nullptr, 0.0,
+                                   WICBitmapPaletteTypeCustom)) ||
+      FAILED(wic->CreateBitmapFromSource(converter.Get(), WICBitmapCacheOnLoad, &art_))) {
+    REXLOG_WARN("Setup: the game's picture can't be decoded");
+    art_.Reset();
+    return;
+  }
+  // PNG bytes are an icon resource as they are (Windows Vista and later).
+  const UINT dpi = GetDpiForWindow(hwnd_);
+  const int size_big = GetSystemMetricsForDpi(SM_CXICON, dpi);
+  const int size_small = GetSystemMetricsForDpi(SM_CXSMICON, dpi);
+  art_icon_big_ = CreateIconFromResourceEx(art_bytes_.data(), DWORD(art_bytes_.size()), TRUE, 0x00030000, size_big,
+                                           size_big, LR_DEFAULTCOLOR);
+  art_icon_small_ = CreateIconFromResourceEx(art_bytes_.data(), DWORD(art_bytes_.size()), TRUE, 0x00030000,
+                                             size_small, size_small, LR_DEFAULTCOLOR);
+  if (art_icon_big_) {
+    SendMessageW(hwnd_, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(art_icon_big_));
+  }
+  if (art_icon_small_) {
+    SendMessageW(hwnd_, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(art_icon_small_));
+  }
+  InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
 void SetupWindow::UpdateSpace() {
@@ -1403,14 +1489,21 @@ bool SetupWindow::CanInstall() const {
   return !choices_.install_dir.empty() && (!needed_ || free_ >= needed_);
 }
 
-void SetupWindow::PickDisc(size_t slot) {
+void SetupWindow::PickDisc(size_t slot, bool folder_pick) {
   ComPtr<IFileOpenDialog> dialog;
   if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dialog)))) {
     return;
   }
-  const COMDLG_FILTERSPEC filters[] = {{L"Disc images (*.iso)", L"*.iso"}, {L"All files", L"*.*"}};
-  dialog->SetFileTypes(2, filters);
-  dialog->SetTitle(Wide("Select " + options_.discs[slot].label).c_str());
+  if (folder_pick) {
+    FILEOPENDIALOGOPTIONS flags = 0;
+    dialog->GetOptions(&flags);
+    dialog->SetOptions(flags | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM);
+    dialog->SetTitle(Wide("Select the game folder (" + options_.discs[slot].label + ")").c_str());
+  } else {
+    const COMDLG_FILTERSPEC filters[] = {{L"Disc images (*.iso)", L"*.iso"}, {L"All files", L"*.*"}};
+    dialog->SetFileTypes(2, filters);
+    dialog->SetTitle(Wide("Select " + options_.discs[slot].label).c_str());
+  }
   if (!choices_.discs[slot].empty()) {
     ComPtr<IShellItem> folder;
     if (SUCCEEDED(SHCreateItemFromParsingName(choices_.discs[slot].parent_path().c_str(), nullptr,
@@ -1592,6 +1685,10 @@ void SetupWindow::Close(Outcome outcome) {
 void SetupWindow::OnClick(int id) {
   if (id >= kBrowse && id < kBrowse + int(options_.discs.size())) {
     PickDisc(size_t(id - kBrowse));
+    return;
+  }
+  if (id >= kBrowseFolder && id < kBrowseFolder + int(options_.discs.size())) {
+    PickDisc(size_t(id - kBrowseFolder), true);
     return;
   }
   switch (id) {
@@ -1873,6 +1970,10 @@ Outcome SetupWindow::Run(Choices* chosen) {
     return Outcome::kUnavailable;
   }
   dpi_ = GetDpiForWindow(hwnd_);
+  if (art_bytes_.empty()) {
+    art_bytes_ = options_.art;
+  }
+  ApplyArt();
   BOOL dark = theme_.dark;
   DwmSetWindowAttribute(hwnd_, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &dark, sizeof(dark));
   const COLORREF caption = RGB(BYTE(theme_.bg.r * 255), BYTE(theme_.bg.g * 255), BYTE(theme_.bg.b * 255));
@@ -1907,6 +2008,12 @@ Outcome SetupWindow::Run(Choices* chosen) {
   }
   target_.Reset();
   brush_.Reset();
+  if (art_icon_big_) {
+    DestroyIcon(art_icon_big_);
+  }
+  if (art_icon_small_) {
+    DestroyIcon(art_icon_small_);
+  }
   UnregisterClassW(wc.lpszClassName, instance);
   if (chosen) {
     *chosen = choices_;

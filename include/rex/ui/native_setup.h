@@ -36,11 +36,16 @@ struct DiscSlot {
   std::string recommended_sha1;  // its SHA-1 (empty = not shown)
   bool optional = false;
   std::string missing_note;      // shown for an optional disc that isn't given
+  // A "Folder..." button next to "Browse...": an extracted game folder instead of a disc image
+  // (check_disc gets the folder; checked the same way).
+  bool folder_ok = false;
 };
 
 struct DiscCheck {
   bool ok = false;
   std::string message;
+  // ok but worth a word (amber sign), e.g. "another dump than the recommended one: not tested".
+  bool warn = false;
 };
 
 // What a step sees while it runs (on the install thread).
@@ -73,6 +78,12 @@ struct Options {
   std::vector<DiscSlot> discs;
   // Checks a disc the player picked (slot index, path).
   std::function<DiscCheck(size_t, const std::filesystem::path&)> check_disc;
+  // Optional: the game's own picture from a disc that checked out (slot, path): PNG bytes, e.g. the
+  // dashboard tile. Shown next to the game's name and used as the window's (title bar and taskbar)
+  // icon. Nothing is shipped: until a disc is given the window has the program's own icon.
+  std::function<std::vector<uint8_t>(size_t, const std::filesystem::path&)> disc_art;
+  // Optional: the same picture known from the start (an installed copy's update window).
+  std::vector<uint8_t> art;
   // Optional: once a disc is picked, other slots' discs found next to it (empty = none).
   std::function<std::filesystem::path(size_t, const std::filesystem::path&)> find_disc;
   std::filesystem::path default_install_dir;  // default: %LOCALAPPDATA%\Programs\<game_name>
@@ -105,8 +116,9 @@ uint64_t DiscImageBytes(const std::filesystem::path& image);
 std::string ExtractDiscImage(const std::filesystem::path& image, const std::filesystem::path& dest,
                              StepContext& ctx);
 
-// Copies the files of from (top level, plus the folders named in dirs) into to, skipping names in
-// skip (case-insensitive; "*.ext" matches an extension). Returns an error message or "".
+// Copies the files of from (top level, plus the folders named in dirs; "*" = every folder) into to,
+// skipping names in skip (case-insensitive; "*.ext" matches an extension). Files already there with
+// the same size are kept (a stopped install resumes). Returns an error message or "".
 std::string CopyFolder(const std::filesystem::path& from, const std::filesystem::path& to,
                        const std::vector<std::string>& dirs, const std::vector<std::string>& skip,
                        StepContext& ctx);
