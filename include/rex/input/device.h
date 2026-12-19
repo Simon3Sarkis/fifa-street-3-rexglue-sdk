@@ -22,12 +22,22 @@ constexpr uint32_t kMaxGuestUsers = 4;
 /// device took the freed slot.
 enum class DeviceId : uint64_t { kInvalid = 0 };
 
+/// What a device is, for on-screen prompts and automatic switching (rex/input/active_device.h).
+enum class InputFamily : uint8_t {
+  kKeyboardMouse = 0,
+  kXbox,         // Xbox pads and anything without a family of its own
+  kPlayStation,  // DualSense, DualShock 4 / 3
+  kNintendo,     // Switch Pro, Joy-Cons
+  kSteam,        // Steam Controller, Steam Deck (ABXY labelled as on Xbox)
+};
+
 struct DeviceInfo {
   DeviceId id = DeviceId::kInvalid;
   uint32_t ordinal = 0;  // connection order, assigned by InputSystem
   std::string name;
   std::string guid;
   bool synthetic = false;  // keyboard/mouse emulation or the NOP stand-in
+  InputFamily family = InputFamily::kXbox;
 };
 
 }  // namespace rex::input
