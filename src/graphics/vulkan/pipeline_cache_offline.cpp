@@ -91,6 +91,13 @@ REXCVAR_DEFINE_BOOL(vulkan_offline_vertex_fetch, true, "GPU/Vulkan",
                     "rewrites its vertex shaders for; off = a translation per rewritten shader")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
+REXCVAR_DEFINE_INT32(vulkan_offline_dynamic_state3, -1, "GPU/Vulkan",
+                     "vulkan_offline_pipelines: extended dynamic state 3 groups used where the "
+                     "device has them (bits: 1 polygon mode, 2 depth clamp, 4 samples, 8 sample "
+                     "mask, 16 blending); a group left out is part of the pipeline libraries' "
+                     "keys (more libraries, prepared at start). -1 = all")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+
 REXCVAR_DEFINE_BOOL(vulkan_offline_lto_background, false, "GPU/Vulkan",
                     "vulkan_offline_pipelines: a pipeline that needs link-time optimisation "
                     "(vulkan_offline_lto) is fast-linked at the draw and optimised on a background "

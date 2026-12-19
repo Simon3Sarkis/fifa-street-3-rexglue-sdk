@@ -78,6 +78,7 @@ REXCVAR_DECLARE(bool, vulkan_offline_pipelines);
 REXCVAR_DECLARE(bool, vulkan_dynamic_rendering);
 REXCVAR_DECLARE(bool, vulkan_offline_vertex_fetch);
 REXCVAR_DECLARE(bool, vulkan_offline_lto_background);
+REXCVAR_DECLARE(int32_t, vulkan_offline_dynamic_state3);
 
 REXCVAR_DEFINE_BOOL(vulkan_tessellation_wireframe, false, "GPU/Vulkan",
                     "Render tessellation as wireframe")
@@ -401,11 +402,15 @@ bool VulkanPipelineCache::Initialize() {
           "depth_float24_convert_in_pixel_shader: using stock pipelines");
     } else {
       offline_ = true;
-      offline_dynamic_polygon_mode_ = properties.extendedDynamicState3PolygonMode;
-      offline_dynamic_depth_clamp_ = properties.extendedDynamicState3DepthClampEnable;
-      offline_dynamic_samples_ = properties.extendedDynamicState3RasterizationSamples;
-      offline_dynamic_sample_mask_ = properties.extendedDynamicState3SampleMask;
-      offline_dynamic_blend_ = properties.extendedDynamicState3ColorBlendEnable &&
+      // vulkan_offline_dynamic_state3: groups to use where the device has them.
+      const uint32_t eds3 = uint32_t(REXCVAR_GET(vulkan_offline_dynamic_state3));
+      offline_dynamic_polygon_mode_ = (eds3 & 1) && properties.extendedDynamicState3PolygonMode;
+      offline_dynamic_depth_clamp_ =
+          (eds3 & 2) && properties.extendedDynamicState3DepthClampEnable;
+      offline_dynamic_samples_ =
+          (eds3 & 4) && properties.extendedDynamicState3RasterizationSamples;
+      offline_dynamic_sample_mask_ = (eds3 & 8) && properties.extendedDynamicState3SampleMask;
+      offline_dynamic_blend_ = (eds3 & 16) && properties.extendedDynamicState3ColorBlendEnable &&
                                properties.extendedDynamicState3ColorBlendEquation &&
                                properties.extendedDynamicState3ColorWriteMask;
       offline_amd_lto_ = properties.driverID == VK_DRIVER_ID_AMD_PROPRIETARY;
