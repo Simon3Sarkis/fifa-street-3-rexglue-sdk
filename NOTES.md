@@ -13,7 +13,9 @@ pipeline while playing.
 | `vulkan_offline_background` | true | Libraries of shaders the game makes while running are made on background threads. Off = on the GPU thread. |
 | `vulkan_offline_centroid_variants` | true | Pixel shaders also prepared with centroid sampling (MSAA "centroids only"). |
 | `vulkan_offline_geometry_variants` | true | Vertex shaders also prepared with the SDK's rectangle/point/quad geometry shaders. |
+| `vulkan_offline_centroid_patterns` | "" | Extra pixel shader libraries for per-interpolator centroid masks (GRAW 2: `F,3F,7F,3,7`). From GRAW 2's 18d83cbc. |
 | `vulkan_offline_lto` | -1 | Link-time optimised linking: -1 = only where AMD's proprietary driver needs it (depth-only pass, pixel shader can discard), 0 = never, 1 = always. |
+| `vulkan_offline_lto_background` | false | Those optimised links are made on the background threads: the draw gets the fast link at once, the optimised one is swapped in when ready. Off = the optimised link at the draw (100-250 ms on the 780M). |
 | `vulkan_offline_log` | false | Log every link. |
 | `guest_shader_setup_jobs` | true | Run the port's setup jobs (the game's own HLSL compiler at setup). |
 
@@ -35,11 +37,13 @@ pipeline while playing.
   instructions of a vertex shader for each mesh's vertex layout (format, stride, offset, destination,
   swizzle...). Each vertex shader is now translated in a "cleared" form: every field a game rewrites is
   zero, the real instruction words of the draw's shader are put in the system constants
-  (`vertex_fetch_slots[32]`, 3 words each) and decoded in the shader (fetch constant, mini fetch,
+  (`vertex_fetch_slots[64]`, 3 words each; only the draw's shader's slots are uploaded) and decoded in the shader (fetch constant, mini fetch,
   index rounding, stride, offset, endianness, the 15 formats, signed / normalized / integer,
   exponent bias, destination swizzle and register). All rewritten versions of a shader share one
-  translation and one set of libraries. Shaders with more than 32 vertex fetches or a relative
-  destination are translated as they are.
+  translation and one set of libraries. Shaders with more than 64 vertex fetches or a relative
+  destination are translated as they are (logged with the reason, counted at start). In the four
+  ports' 2,080 stored vertex shaders the most fetches is 16 and none has a relative destination.
+  The fetch base address takes 29 bits, as the console's GPU (Top Spin 3's `gpu_vfetch_physical_address`).
 - **At start** every stored shader (the `.xsh` file) gets its libraries, on all cores. Stored pipelines
   (`.xpso`) are ignored. Predicted variants: geometry shaders (above), pixel shader with/without
   centroid, with/without the early-depth hint.
@@ -51,8 +55,13 @@ pipeline while playing.
   hands each shader to PrepareGuestShader. For the shaders GRAW (about 100), Knights Contract (13) and
   GRAW 2 (7) compile from HLSL.
 - **AMD.** Fast-linked depth-only pipelines whose pixel shader can discard are linked with link-time
-  optimisation instead (the driver dropped the discard: Super Odyssey's black squares). That link is a
-  compile and is counted as a pipeline built.
+  optimisation instead (the driver dropped the discard: Super Odyssey's black squares, Radeon 780M,
+  2026-11-27). That link is a compile and is counted as a pipeline built. With
+  `vulkan_offline_lto_background` it is made on a background thread and swapped in (the fast link is
+  used meanwhile, so the discard may be missing for those frames; Super Odyssey instead skips such draws
+  until the optimised pipeline is ready, ff16ec6). Knights Contract on the 780M with the optimised link
+  off entirely showed no missing discards in its first stage (driver 2.0.353); Super Odyssey's own case
+  was not rerun (another project).
 - VK_EXT_shader_object was evaluated (both test GPUs have it) and not used: it would need every piece of
   state dynamic including vertex input and all of EDS3 (RADV on the Deck lacks some), and GPL already
   gives libraries per shader with the same independence. Kept as an option for later.
