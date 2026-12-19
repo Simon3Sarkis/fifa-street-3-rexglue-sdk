@@ -155,9 +155,15 @@ REXCVAR_DEFINE_STRING(ui_squeeze_vs, "", "GPU",
                       "only that pixel shader's draws. HASH:m "
                       "says where its position transform is, for ui_wide_fill / ui_wide_hud: e = an "
                       "element's matrix in c12-c15 (row vectors), t = row vectors in c0-c3, s = screen "
-                      "rows in c0 (clip x = dot(c0, pos)), p = positions in clip space, f = pictures (full-frame "
+                      "rows in c0 (clip x = dot(c0, pos)), p = positions in clip space, w = x y z through a world "
+                      "matrix in c177-c180 and a view-projection in c181-c184 (row vectors, perspective; Top "
+                      "Spin 3), f = pictures (full-frame "
                       "copies of the GPU's own frames drawn across, others squeezed around the frame's "
                       "centre); none = centred only")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(ui_squeeze_depth_off_only, false, "GPU",
+                    "Set by the game's code, not a setting: ui_squeeze_vs only for draws without a depth "
+                    "test (games whose 2D shaders also draw 3D markers in the world)")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_BOOL(ui_wide_fill, false, "GPU",
                     "Set by the game's code, not a setting: with ui_squeeze_x, 2D draws as wide as the "
@@ -184,6 +190,8 @@ REXCVAR_DEFINE_DOUBLE(ui_squeeze_x, 1.0, "GPU",
 REXCVAR_DEFINE_STRING(debug_log_draws_ps, "", "GPU/Debug",
                       "Comma-separated pixel shader ucode hashes (hex, or * for all) whose draws log "
                       "their render-backend state (targets, formats, depth/stencil, blend)");
+REXCVAR_DEFINE_BOOL(debug_log_draws_depth_off, false, "GPU/Debug",
+                    "debug_log_draws_ps logs only draws without a depth test (a game's 2D layer)");
 REXCVAR_DEFINE_INT32(debug_log_draws_remaining, 0, "GPU/Debug",
                      "How many draw-state lines debug_log_draws_ps may still write");
 REXCVAR_DEFINE_STRING(debug_log_draws_constants_vs, "", "GPU/Debug",
@@ -4516,7 +4524,8 @@ bool HashInList(const std::string& list, uint64_t hash) {
 // they can't be read.
 bool VulkanCommandProcessor::ReadUiExtents(const Shader& vertex_shader, uint32_t index_count,
                                            const IndexBufferInfo* index_buffer_info, float& min_x,
-                                           float& max_x, float& min_y, float& max_y) {
+                                           float& max_x, float& min_y, float& max_y, float* min_z,
+                                           float* max_z) {
   const auto& bindings = vertex_shader.vertex_bindings();
   if (bindings.empty() || bindings[0].attributes.empty() || !index_count) {
     return false;
@@ -4541,6 +4550,14 @@ bool VulkanCommandProcessor::ReadUiExtents(const Shader& vertex_shader, uint32_t
   const int32_t offset = attr->fetch_instr.attributes.offset * 4;
   const uint32_t buffer_end = base + (uint32_t(fetch.size) << 2);
   const uint32_t index_offset = register_file_->values[XE_GPU_REG_VGT_INDX_OFFSET];
+  // z too when asked and there is one (three or four floats).
+  const bool want_z = min_z && max_z &&
+                      (format == xenos::VertexFormat::k_32_32_32_FLOAT ||
+                       format == xenos::VertexFormat::k_32_32_32_32_FLOAT);
+  if (min_z && max_z) {
+    *min_z = *max_z = 0.0f;
+  }
+  float z0 = 1e30f, z1 = -1e30f;
   min_x = min_y = 1e30f;
   max_x = max_y = -1e30f;
   const uint32_t count = std::min<uint32_t>(index_count, 4096);
@@ -4556,7 +4573,7 @@ bool VulkanCommandProcessor::ReadUiExtents(const Shader& vertex_shader, uint32_t
       }
     }
     const uint32_t at = base + (index + index_offset) * stride + offset;
-    if (at + (half ? 4u : 8u) > buffer_end) {
+    if (at + (half ? 4u : (want_z ? 12u : 8u)) > buffer_end) {
       return false;
     }
     const uint32_t* w = memory_->TranslatePhysical<const uint32_t*>(at);
@@ -4570,6 +4587,16 @@ bool VulkanCommandProcessor::ReadUiExtents(const Shader& vertex_shader, uint32_t
       const uint32_t wx = xenos::GpuSwap(w[0], fetch.endian), wy = xenos::GpuSwap(w[1], fetch.endian);
       std::memcpy(&x, &wx, 4);
       std::memcpy(&y, &wy, 4);
+      if (want_z) {
+        const uint32_t wz = xenos::GpuSwap(w[2], fetch.endian);
+        float z;
+        std::memcpy(&z, &wz, 4);
+        if (!std::isfinite(z)) {
+          return false;
+        }
+        z0 = std::min(z0, z);
+        z1 = std::max(z1, z);
+      }
     }
     if (!std::isfinite(x) || !std::isfinite(y)) {
       return false;
@@ -4578,6 +4605,10 @@ bool VulkanCommandProcessor::ReadUiExtents(const Shader& vertex_shader, uint32_t
     max_x = std::max(max_x, x);
     min_y = std::min(min_y, y);
     max_y = std::max(max_y, y);
+  }
+  if (want_z) {
+    *min_z = z0;
+    *max_z = z1;
   }
   return min_x <= max_x;
 }
@@ -4631,12 +4662,35 @@ void VulkanCommandProcessor::PlaceUiDraw(const Shader& vertex_shader, char mode,
   float x0, x1;
   bool has_extents = false;
   {
-    float lx0, lx1, ly0, ly1;
-    if (!ReadUiExtents(vertex_shader, index_count, index_buffer_info, lx0, lx1, ly0, ly1)) {
+    float lx0, lx1, ly0, ly1, lz0 = 0.0f, lz1 = 0.0f;
+    if (!ReadUiExtents(vertex_shader, index_count, index_buffer_info, lx0, lx1, ly0, ly1, &lz0, &lz1)) {
       return;
     }
     float m_x, m_y, m_w;  // clip x = lx * m_x + ly * m_y + m_w
-    if (mode == 'e') {
+    if (mode == 'w') {
+      // A 2D layer drawn as a flat 3D scene (Top Spin 3): positions x, y, z, a world matrix in c177-c180
+      // and a view-projection in c181-c184 (row vectors), perspective. The box's 8 corners, divided by w.
+      x0 = 1e30f;
+      x1 = -1e30f;
+      for (int k = 0; k < 8; ++k) {
+        const float p[4] = {k & 1 ? lx1 : lx0, k & 2 ? ly1 : ly0, k & 4 ? lz1 : lz0, 1.0f};
+        float wp[4], cp[4];
+        for (int j = 0; j < 4; ++j) {
+          wp[j] = 0.0f;
+          for (int i = 0; i < 4; ++i) wp[j] += p[i] * c((177 + i) * 4 + j);
+        }
+        for (int j = 0; j < 4; ++j) {
+          cp[j] = 0.0f;
+          for (int i = 0; i < 4; ++i) cp[j] += wp[i] * c((181 + i) * 4 + j);
+        }
+        if (!(cp[3] > 1e-6f)) {
+          return;  // behind the camera: leave it as it is
+        }
+        x0 = std::min(x0, cp[0] / cp[3]);
+        x1 = std::max(x1, cp[0] / cp[3]);
+      }
+      m_x = m_y = m_w = 0.0f;
+    } else if (mode == 'e') {
       m_x = c(12 * 4 + 0);
       m_y = c(13 * 4 + 0);
       m_w = c(15 * 4 + 0);
@@ -4655,10 +4709,12 @@ void VulkanCommandProcessor::PlaceUiDraw(const Shader& vertex_shader, char mode,
     } else {
       return;
     }
-    const float xs[4] = {lx0 * m_x + ly0 * m_y + m_w, lx1 * m_x + ly0 * m_y + m_w,
-                         lx0 * m_x + ly1 * m_y + m_w, lx1 * m_x + ly1 * m_y + m_w};
-    x0 = std::min(std::min(xs[0], xs[1]), std::min(xs[2], xs[3]));
-    x1 = std::max(std::max(xs[0], xs[1]), std::max(xs[2], xs[3]));
+    if (mode != 'w') {
+      const float xs[4] = {lx0 * m_x + ly0 * m_y + m_w, lx1 * m_x + ly0 * m_y + m_w,
+                           lx0 * m_x + ly1 * m_y + m_w, lx1 * m_x + ly1 * m_y + m_w};
+      x0 = std::min(std::min(xs[0], xs[1]), std::min(xs[2], xs[3]));
+      x1 = std::max(std::max(xs[0], xs[1]), std::max(xs[2], xs[3]));
+    }
     has_extents = std::isfinite(x0) && std::isfinite(x1) && x1 > x0;
   }
   if (fill && has_extents) {
@@ -5195,7 +5251,9 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
     const uint64_t debug_ps_hash = pixel_shader ? pixel_shader->ucode_data_hash() : 0;
     const std::string& log_list = REXCVAR_GET(debug_log_draws_ps);
     const int32_t log_remaining = REXCVAR_GET(debug_log_draws_remaining);
-    if (log_remaining > 0 && HashInList(log_list, debug_ps_hash)) {
+    if (log_remaining > 0 && HashInList(log_list, debug_ps_hash) &&
+        (!REXCVAR_GET(debug_log_draws_depth_off) ||
+         !(register_file_->values[XE_GPU_REG_RB_DEPTHCONTROL] & 0x2))) {
       REXCVAR_SET(debug_log_draws_remaining, log_remaining - 1);
       const uint32_t* r = register_file_->values;
       REXGPU_INFO(
@@ -5436,6 +5494,8 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
     char ui_mode = 'c';
     if (const double ui_squeeze = REXCVAR_GET(ui_squeeze_x);
         ui_squeeze > 0.0 && ui_squeeze < 1.0 &&
+        (!REXCVAR_GET(ui_squeeze_depth_off_only) ||
+         !(register_file_->values[XE_GPU_REG_RB_DEPTHCONTROL] & 0x2)) &&
         UiSqueezeMode(vertex_shader->ucode_data_hash(), pixel_shader ? pixel_shader->ucode_data_hash() : 0,
                       &ui_mode)) {
       PlaceUiDraw(*vertex_shader, ui_mode, float(ui_squeeze), index_count, index_buffer_info, place_a,
