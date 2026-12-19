@@ -38,6 +38,19 @@ bool IsMouseCaptured();
 // the name isn't a key.
 bool InjectKey(std::string_view name, bool down);
 
+// For a game's own mouse / keyboard menu handling (needs mnk_mode):
+// - pad buttons (X_INPUT_GAMEPAD_*) held as if bound keys were down, until set again;
+// - a key the game takes over: while taken it feeds no binding (KeyDown still reads it);
+// - whether a key is down (typed, window focused);
+// - the pointer in the window, 0..1 each way; false when the window isn't focused or the mouse hasn't
+//   moved over it yet. Window-relative only: where the game picture sits is the game's business.
+void HoldButtons(uint16_t buttons);
+bool TakeKey(std::string_view name, bool taken);
+bool KeyDown(std::string_view name);
+bool PointerInWindow(float* x, float* y, float* aspect = nullptr);  // aspect: window width / height
+// Tests (input scripts' `pointer` command): the pointer as if the mouse moved there (0..1 of the window).
+void InjectPointer(float x, float y);
+
 class MnkInputDriver final : public InputDriver,
                              public rex::ui::WindowInputListener,
                              public rex::ui::WindowListener {

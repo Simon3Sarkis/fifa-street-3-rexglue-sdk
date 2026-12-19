@@ -178,6 +178,17 @@ uint64_t NowMs() {
 // Keys held by InjectKey (tests), merged into the typed ones.
 std::atomic<bool> injected_keys[256];
 std::atomic<int> injected_count{0};
+// The game's own: held pad buttons, keys it has taken, keys down, the pointer (HoldButtons ...).
+std::atomic<uint16_t> held_buttons{0};
+std::atomic<bool> taken_keys[256];
+std::atomic<bool> keys_down[256];
+std::atomic<bool> pointer_valid{false};
+std::atomic<float> pointer_x{0.0f}, pointer_y{0.0f}, pointer_aspect{16.0f / 9.0f};
+
+uint16_t KeyIndex(std::string_view name) {
+  const uint16_t idx = static_cast<uint16_t>(rex::ui::ParseVirtualKey(name));
+  return idx < 256 ? idx : 0;
+}
 
 }  // namespace
 
@@ -195,6 +206,41 @@ bool IsMouseCaptured() { return g_mouse_captured.load(std::memory_order_relaxed)
 
 // Scripted keys a capture took: their release is not given to the game either.
 static std::atomic<bool> captured_injected[256];
+
+void HoldButtons(uint16_t buttons) {
+  held_buttons.store(buttons, std::memory_order_relaxed);
+}
+
+bool TakeKey(std::string_view name, bool taken) {
+  const uint16_t idx = KeyIndex(name);
+  if (idx) {
+    taken_keys[idx].store(taken, std::memory_order_relaxed);
+  }
+  return idx != 0;
+}
+
+bool KeyDown(std::string_view name) {
+  const uint16_t idx = KeyIndex(name);
+  return idx && keys_down[idx].load(std::memory_order_relaxed);
+}
+
+void InjectPointer(float x, float y) {
+  pointer_x.store(x, std::memory_order_relaxed);
+  pointer_y.store(y, std::memory_order_relaxed);
+  pointer_valid.store(true, std::memory_order_relaxed);
+}
+
+bool PointerInWindow(float* x, float* y, float* aspect) {
+  if (!pointer_valid.load(std::memory_order_relaxed)) {
+    return false;
+  }
+  *x = pointer_x.load(std::memory_order_relaxed);
+  *y = pointer_y.load(std::memory_order_relaxed);
+  if (aspect) {
+    *aspect = pointer_aspect.load(std::memory_order_relaxed);
+  }
+  return true;
+}
 
 bool InjectKey(std::string_view name, bool down) {
   const rex::ui::VirtualKey vk = rex::ui::ParseVirtualKey(name);
@@ -403,7 +449,8 @@ X_RESULT MnkInputDriver::GetDeviceState(DeviceId id, X_INPUT_STATE* out_state) {
   QueueMouseCaptureUpdate(IsEnabled() && REXCVAR_GET(mnk_mouse) && IsMouseLookActive() &&
                           has_focus_ && is_active());
 
-  const bool injected = injected_count.load(std::memory_order_relaxed) > 0;
+  const bool injected = injected_count.load(std::memory_order_relaxed) > 0 ||
+                        held_buttons.load(std::memory_order_relaxed) != 0;
   if ((!is_active() || !has_focus_) && !injected) {
     if (out_state) {
       std::memset(out_state, 0, sizeof(*out_state));
@@ -418,9 +465,13 @@ X_RESULT MnkInputDriver::GetDeviceState(DeviceId id, X_INPUT_STATE* out_state) {
   bool keys[256];
   for (int i = 0; i < 256; ++i) {
     keys[i] = key_down_[i] || injected_keys[i].load(std::memory_order_relaxed);
+    keys_down[i].store(keys[i], std::memory_order_relaxed);
+    if (taken_keys[i].load(std::memory_order_relaxed)) {
+      keys[i] = false;
+    }
   }
 
-  uint16_t buttons = 0;
+  uint16_t buttons = held_buttons.load(std::memory_order_relaxed);
   if (IsBindPressed(keys, REXCVAR_GET(keybind_a)))
     buttons |= X_INPUT_GAMEPAD_A;
   if (IsBindPressed(keys, REXCVAR_GET(keybind_b)))
@@ -798,6 +849,16 @@ void MnkInputDriver::OnMouseMove(rex::ui::MouseEvent& e) {
   }
   prev_mouse_x_ = x;
   prev_mouse_y_ = y;
+  if (attached_window_ && !relative_mouse_mode_) {
+    const uint32_t w = attached_window_->GetActualPhysicalWidth();
+    const uint32_t h = attached_window_->GetActualPhysicalHeight();
+    if (w && h) {
+      pointer_x.store(float(x) / float(w), std::memory_order_relaxed);
+      pointer_y.store(float(y) / float(h), std::memory_order_relaxed);
+      pointer_aspect.store(float(w) / float(h), std::memory_order_relaxed);
+      pointer_valid.store(true, std::memory_order_relaxed);
+    }
+  }
   // Without a pointer lock the cursor still has to be kept off the edges.
   if (mouse_captured_ && !relative_mouse_mode_) {
     RecenterCursorFromUIThread(x, y);
@@ -822,6 +883,10 @@ void MnkInputDriver::OnMouseWheel(rex::ui::MouseEvent& e) {
 
 void MnkInputDriver::OnLostFocus(rex::ui::UISetupEvent&) {
   has_focus_ = false;
+  pointer_valid.store(false, std::memory_order_relaxed);
+  for (auto& down : keys_down) {
+    down.store(false, std::memory_order_relaxed);
+  }
   // Withdraw the request too, or an update queued before the focus loss grabs
   // the cursor straight back.
   mouse_capture_requested_.store(false, std::memory_order_relaxed);
