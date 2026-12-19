@@ -192,7 +192,7 @@ REXCVAR_DEFINE_STRING(wide_projection_vs, "", "GPU",
                       "shader constants: comma-separated first registers of 4-register matrices "
                       "(e.g. 4 = c4-c7). A matrix there that looks like a perspective projection of "
                       "wide_projection_base_aspect (rows' y:x length ratio, x and y rows at right "
-                      "angles, a w row with no constant term) has its x row scaled by "
+                      "angles, a w row that depends on the position) has its x row scaled by "
                       "wide_projection_x in the draw's copy of the constants (the game's registers "
                       "are untouched). Set by the game's code; empty = off")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
@@ -9643,11 +9643,10 @@ int WidenProjection(float* m, float factor, float base_aspect, int layout_wanted
     if (!(x2 > 1.0e-12f && y2 > 1.0e-12f && w2 > 1.0e-12f)) {
       continue;
     }
+    // Perspective: clip w depends on the position (w2 > 0 above; an orthographic, world or 2D matrix has
+    // a w row of 0 0 0 1). Its constant term may be anything (a combined world-view-projection has the
+    // camera's depth there).
     const float x_len = std::sqrt(x2), y_len = std::sqrt(y2), w_len = std::sqrt(w2);
-    // Perspective: the w row has no constant term against its direction.
-    if (std::abs(at(3, 3)) > 1.0e-3f * w_len) {
-      continue;
-    }
     // Clip x and y at right angles, and x at right angles to the view direction.
     if (std::abs(xy) > 1.0e-3f * x_len * y_len || std::abs(xw) > 1.0e-3f * x_len * w_len) {
       continue;
