@@ -82,7 +82,9 @@ class CommandProcessor {
   // and counts since the last stats line). Written from the CP thread only.
   enum class WaitStat : uint32_t {
     kWaitRegMem, kIdleNoCommands, kGpuFence, kSwap, kSubmit,
-    kSubmitReplay, kSubmitQueueLock, kSubmitCall, kCount
+    kSubmitReplay, kSubmitQueueLock, kSubmitCall,
+    // Not waits: the CP thread's own work, for log_hitch_ms (where a slow frame's busy time went).
+    kDraw, kDrawTextures, kDrawPipeline, kCopy, kCount
   };
   // Times a scope into AddWaitStat.
   struct ScopedWaitStat {
@@ -102,6 +104,7 @@ class CommandProcessor {
   static inline uint64_t wait_stat_n_[uint32_t(WaitStat::kCount)] = {};
   // wait_stat_us_ at the last guest swap (log_hitch_ms: one frame's share).
   static inline uint64_t hitch_wait_snapshot_[uint32_t(WaitStat::kCount)] = {};
+  static inline uint64_t hitch_n_snapshot_[uint32_t(WaitStat::kCount)] = {};
   // WAIT_REG_MEM spin-then-sleep state (CP thread only).
   bool wait_reg_mem_waiting_ = false;
   std::chrono::steady_clock::time_point wait_reg_mem_start_;

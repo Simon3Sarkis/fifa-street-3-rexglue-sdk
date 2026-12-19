@@ -4776,6 +4776,7 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
                                        IndexBufferInfo* index_buffer_info,
                                        bool major_mode_explicit) {
   frame_work_.draws.fetch_add(1, std::memory_order_relaxed);
+  ScopedWaitStat draw_stat(WaitStat::kDraw);
 #if XE_GPU_FINE_GRAINED_DRAW_SCOPES
   SCOPE_profile_cpu_f("gpu");
 #endif  // XE_GPU_FINE_GRAINED_DRAW_SCOPES
@@ -5352,6 +5353,7 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
   }
   {
     rex::perf::ScopedCounterTimer stage_timer(rex::perf::CounterId::kDrawStageTextureUs);
+    ScopedWaitStat textures_stat(WaitStat::kDrawTextures);
     texture_cache_->RequestTextures(used_texture_mask);
   }
   // With the samplers reused and the texture cache's binding views unchanged,
@@ -5395,6 +5397,7 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
   void* pipeline_handle = nullptr;
   {
     rex::perf::ScopedCounterTimer stage_timer(rex::perf::CounterId::kDrawStagePipelineUs);
+    ScopedWaitStat pipeline_stat(WaitStat::kDrawPipeline);
     if (!pipeline_cache_->ConfigurePipeline(vertex_shader_translation, pixel_shader_translation,
                                             primitive_processing_result, normalized_depth_control,
                                             normalized_color_mask,
@@ -6305,6 +6308,7 @@ bool VulkanCommandProcessor::IssueDraw_MemexportReadbackFastPath(uint32_t total_
 
 bool VulkanCommandProcessor::IssueCopy() {
   frame_work_.copies.fetch_add(1, std::memory_order_relaxed);
+  ScopedWaitStat copy_stat(WaitStat::kCopy);
 #if XE_GPU_FINE_GRAINED_DRAW_SCOPES
   SCOPE_profile_cpu_f("gpu");
 #endif  // XE_GPU_FINE_GRAINED_DRAW_SCOPES

@@ -1233,13 +1233,20 @@ bool CommandProcessor::ExecutePacketType3_XE_SWAP(memory::RingBuffer* reader, ui
         };
         REXGPU_INFO("[hitch] {:.1f} ms frame: wait_reg_mem {:.1f}, no commands {:.1f}, gpu fence "
                     "{:.1f}, swap {:.1f}, submit {:.1f} ms [replay {:.1f}, queue lock {:.1f}, "
-                    "vkQueueSubmit {:.1f}]",
+                    "vkQueueSubmit {:.1f}]; work: {} draws {:.1f} [textures {:.1f}, pipelines {:.1f}], "
+                    "{} copies {:.1f} ms",
                     dt_us / 1000.0, delta(0), delta(1), delta(2), delta(3), delta(4), delta(5),
-                    delta(6), delta(7));
+                    delta(6), delta(7),
+                    wait_stat_n_[uint32_t(WaitStat::kDraw)] - hitch_n_snapshot_[uint32_t(WaitStat::kDraw)],
+                    delta(uint32_t(WaitStat::kDraw)), delta(uint32_t(WaitStat::kDrawTextures)),
+                    delta(uint32_t(WaitStat::kDrawPipeline)),
+                    wait_stat_n_[uint32_t(WaitStat::kCopy)] - hitch_n_snapshot_[uint32_t(WaitStat::kCopy)],
+                    delta(uint32_t(WaitStat::kCopy)));
       }
     }
     last_tick = now;
     std::memcpy(hitch_wait_snapshot_, wait_stat_us_, sizeof(hitch_wait_snapshot_));
+    std::memcpy(hitch_n_snapshot_, wait_stat_n_, sizeof(hitch_n_snapshot_));
     if (!window_start) {
       window_start = now;
     }
@@ -1273,6 +1280,7 @@ bool CommandProcessor::ExecutePacketType3_XE_SWAP(memory::RingBuffer* reader, ui
       for (uint32_t i = 0; i < uint32_t(WaitStat::kCount); ++i) {
         wait_stat_us_[i] = 0;
         hitch_wait_snapshot_[i] = 0;
+        hitch_n_snapshot_[i] = 0;
         wait_stat_n_[i] = 0;
       }
       window_start = now;
