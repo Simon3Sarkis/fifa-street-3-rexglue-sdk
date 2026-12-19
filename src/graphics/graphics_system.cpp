@@ -335,7 +335,36 @@ X_STATUS GraphicsSystem::SetupGuestGpu(runtime::FunctionDispatcher* function_dis
         double worst_sleep_ms = 0.0;
         int timer_resolution_checks = 0;
 #endif
+        // The frame rate chosen in the options (video_mode_refresh_rate, vblank_rate_multiplier) can
+        // change while the game runs: checked about 10 times a second, the schedule restarts at the
+        // new rate.
+        uint64_t rate_checked_host_tick = chrono::Clock::QueryHostTickCount();
+        auto follow_rate_change = [&]() {
+          const uint64_t now = chrono::Clock::QueryHostTickCount();
+          if (now - rate_checked_host_tick < host_tick_frequency / 10) {
+            return;
+          }
+          rate_checked_host_tick = now;
+          system::X_VIDEO_MODE mode;
+          kernel::xboxkrnl::VdQueryVideoMode(&mode);
+          const double rate = std::max(1.0, double(float(mode.refresh_rate)));
+          if (std::abs(rate - refresh_rate_hz) < 0.01) {
+            return;
+          }
+          REXGPU_INFO("Guest vblank: {:.2f} Hz -> {:.2f} Hz", refresh_rate_hz, rate);
+          refresh_rate_hz = rate;
+          vsync_interval_ticks =
+              std::max(uint64_t(1), uint64_t(double(guest_tick_frequency) / refresh_rate_hz));
+          vsync_interval_host_ticks =
+              std::max(uint64_t(1), uint64_t(double(host_tick_frequency) / refresh_rate_hz));
+          next_frame_time = chrono::Clock::QueryGuestTickCount() + vsync_interval_ticks;
+          next_frame_host_tick = now + vsync_interval_host_ticks;
+#if REX_PLATFORM_WIN32
+          display_locked = false;
+#endif
+        };
         while (vsync_worker_running_) {
+          follow_rate_change();
 #if REX_PLATFORM_WIN32
           // Right after a vblank, about once a second.
           if (const auto now = std::chrono::steady_clock::now();
