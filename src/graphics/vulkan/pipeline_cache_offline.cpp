@@ -84,6 +84,12 @@ REXCVAR_DEFINE_STRING(vulkan_offline_centroid_patterns, "", "GPU/Vulkan",
                       "only none / all at the centroid")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
+REXCVAR_DEFINE_BOOL(vulkan_offline_stored_centroid_masks, true, "GPU/Vulkan",
+                    "vulkan_offline_pipelines: at start, also make each pixel shader's library with "
+                    "the \"centers and centroids\" pattern its stored pipelines (the shader "
+                    "storage, or a port's recipe) were drawn with")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+
 REXCVAR_DEFINE_BOOL(vulkan_offline_vertex_fetch, true, "GPU/Vulkan",
                     "vulkan_offline_pipelines: translate vertex shaders with their vertex fetch "
                     "fields cleared and read the real fields per draw (format, stride, offset, "
@@ -832,6 +838,51 @@ VulkanShader* VulkanPipelineCache::GetOfflineVertexFetchTemplate(VulkanShader& v
   return template_shader;
 }
 
+void VulkanPipelineCache::CollectOfflineStoredCentroidMasks(
+    const std::vector<PipelineStoredDescription>& stored) {
+  offline_stored_centroid_masks_.clear();
+  if (!REXCVAR_GET(vulkan_offline_stored_centroid_masks)) {
+    return;
+  }
+  size_t mask_count = 0;
+  for (const PipelineStoredDescription& stored_description : stored) {
+    const PipelineDescription& d = stored_description.description;
+    if (!d.pixel_shader_hash) {
+      continue;
+    }
+    const SpirvShaderTranslator::Modification modification(d.pixel_shader_modification);
+    const uint32_t inputs = modification.pixel.interpolator_mask;
+    const uint32_t centroid = modification.pixel.interpolators_centroid & inputs;
+    uint32_t offline_centroid;
+    if (modification.pixel.offline) {
+      // Written by the offline path: the mask is of the offline translation's inputs already.
+      offline_centroid = centroid;
+    } else {
+      // A stock description: its inputs are those the vertex shader also writes. Only a mixed
+      // pattern says something new (none and all are predicted anyway); the interpolators outside
+      // its inputs are taken as sampled at the centroid, past the pattern's last center one.
+      if (!centroid || centroid == inputs) {
+        continue;
+      }
+      const uint32_t center = inputs & ~centroid;
+      offline_centroid = ~center & 0xFFFFu;
+    }
+    if (!offline_centroid) {
+      continue;
+    }
+    std::vector<uint32_t>& masks = offline_stored_centroid_masks_[d.pixel_shader_hash];
+    if (std::find(masks.begin(), masks.end(), offline_centroid) == masks.end()) {
+      masks.push_back(offline_centroid);
+      ++mask_count;
+    }
+  }
+  if (mask_count) {
+    REXGPU_INFO("[offline] {} centroid masks of {} pixel shaders from {} stored pipelines "
+                "(vulkan_offline_stored_centroid_masks)",
+                mask_count, offline_stored_centroid_masks_.size(), stored.size());
+  }
+}
+
 void VulkanPipelineCache::GetOfflinePredictedModifications(
     const Shader& shader, std::vector<uint64_t>& modifications_out) const {
   modifications_out.clear();
@@ -898,6 +949,19 @@ void VulkanPipelineCache::GetOfflinePredictedModifications(
         const uint32_t mask = input_mask & ~uint32_t(center);
         if (std::find(centroid_masks.begin(), centroid_masks.end(), mask) == centroid_masks.end()) {
           centroid_masks.push_back(mask);
+        }
+      }
+    }
+    // The masks of this shader's stored pipelines (vulkan_offline_stored_centroid_masks).
+    if (input_mask) {
+      if (auto it = offline_stored_centroid_masks_.find(shader.ucode_data_hash());
+          it != offline_stored_centroid_masks_.end()) {
+        for (uint32_t stored_mask : it->second) {
+          const uint32_t mask = stored_mask & input_mask;
+          if (std::find(centroid_masks.begin(), centroid_masks.end(), mask) ==
+              centroid_masks.end()) {
+            centroid_masks.push_back(mask);
+          }
         }
       }
     }
