@@ -307,6 +307,10 @@ REXCVAR_DEFINE_BOOL(build_shaders, false, "GPU",
 
 REXCVAR_DEFINE_BOOL(show_fps_counter, false, "UI", "Show the guest FPS counter overlay")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+// The achievement pop-ups and the achievements list (F7) are not shown by default: the kernel
+// side (XGI / XAM achievement calls) still answers the game as before.
+REXCVAR_DEFINE_BOOL(achievement_overlays, false, "UI",
+                    "Show the achievement pop-ups and the achievements list (F7)");
 
 // --- ReXApp ---
 
@@ -329,7 +333,7 @@ std::string ReXApp::GetWindowTitle() const {
 }
 
 std::unique_ptr<ui::ImGuiDialog> ReXApp::CreateAchievementsOverlay() {
-  if (!runtime_ || !runtime_->kernel_state() || !imgui_drawer_ || !immediate_drawer_) {
+  if (!REXCVAR_GET(achievement_overlays) || !runtime_ || !runtime_->kernel_state() || !imgui_drawer_ || !immediate_drawer_) {
     return nullptr;
   }
   return std::make_unique<ui::AchievementsOverlayDialog>(
@@ -337,7 +341,7 @@ std::unique_ptr<ui::ImGuiDialog> ReXApp::CreateAchievementsOverlay() {
 }
 
 std::unique_ptr<ui::AchievementNotificationDialog> ReXApp::CreateAchievementNotificationDialog() {
-  if (!imgui_drawer_ || !immediate_drawer_ || !runtime_) {
+  if (!REXCVAR_GET(achievement_overlays) || !imgui_drawer_ || !immediate_drawer_ || !runtime_) {
     return nullptr;
   }
   return std::make_unique<ui::AchievementToastDialog>(imgui_drawer_.get(), immediate_drawer_.get(),
