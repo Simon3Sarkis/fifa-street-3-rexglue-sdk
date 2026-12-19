@@ -101,6 +101,13 @@ REXCVAR_DEFINE_BOOL(vulkan_offline_vertex_fetch, true, "GPU/Vulkan",
                     "destination...), so one translation serves every vertex layout a game "
                     "rewrites its vertex shaders for; off = a translation per rewritten shader")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_BOOL(vulkan_offline_vertex_fetch_baked, false, "GPU/Vulkan",
+                    "vulkan_offline_vertex_fetch: a vertex shader whose own libraries (its vertex "
+                    "layout in the translation) are ready draws with them; the shared translation "
+                    "with the per-draw vertex fetch only covers the others until the background "
+                    "has made theirs. Stored shaders get theirs at start, game-made ones in the "
+                    "background")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
 REXCVAR_DEFINE_INT32(vulkan_offline_dynamic_state3, -1, "GPU/Vulkan",
                      "vulkan_offline_pipelines: extended dynamic state 3 groups used where the "
@@ -1160,10 +1167,26 @@ void VulkanPipelineCache::PrepareOfflineShaderInBackground(VulkanShader& shader)
   if (!prepared.is_ucode_analyzed()) {
     prepared.AnalyzeUcode(ucode_disasm_buffer_);
   }
+  // vulkan_offline_vertex_fetch_baked: the game-made shader's own translation, after its template
+  // (draws use the template until this one is ready).
+  VulkanShader* baked = nullptr;
+  if (&prepared != &shader && offline_vertex_fetch_baked_ && !shader.offline_prepared()) {
+    shader.SetOfflinePrepared();
+    shader.offline_preparing().store(true, std::memory_order_release);
+    baked = &shader;
+  }
   if (prepared.offline_prepared() || prepared.offline_preparing().load()) {
     if (&prepared != &shader) {
       REXGPU_INFO("[offline] Game-made vertex shader {:016X}: template {:016X} already prepared",
                   shader.ucode_data_hash(), prepared.ucode_data_hash());
+    }
+    if (baked) {
+      {
+        std::lock_guard<std::mutex> lock(offline_background_mutex_);
+        offline_background_queue_.push_back(baked);
+        StartOfflineBackgroundThreadsLocked();
+      }
+      offline_background_cond_.notify_all();
     }
     return;
   }
@@ -1171,6 +1194,9 @@ void VulkanPipelineCache::PrepareOfflineShaderInBackground(VulkanShader& shader)
   prepared.offline_preparing().store(true, std::memory_order_release);
   {
     std::lock_guard<std::mutex> lock(offline_background_mutex_);
+    if (baked) {
+      offline_background_queue_.push_back(baked);
+    }
     if (prepared.type() == xenos::ShaderType::kVertex &&
         REXCVAR_GET(vulkan_offline_background_vertex_first)) {
       // Before the first queued pixel shader, after the vertex shaders already queued.
@@ -1351,12 +1377,23 @@ void VulkanPipelineCache::PrepareOfflineLibraries() {
     std::vector<VulkanShader*> stored_shaders = std::move(shaders);
     shaders.clear();
     std::unordered_set<VulkanShader*> shaders_added;
+    size_t baked_count = 0;
     for (VulkanShader* shader : stored_shaders) {
       VulkanShader* template_shader = GetOfflineVertexFetchTemplate(*shader);
       VulkanShader* prepared = template_shader ? template_shader : shader;
       if (shaders_added.insert(prepared).second) {
         shaders.push_back(prepared);
       }
+      // vulkan_offline_vertex_fetch_baked: the stored shader's own translation too.
+      if (template_shader && offline_vertex_fetch_baked_ && shaders_added.insert(shader).second) {
+        shaders.push_back(shader);
+        ++baked_count;
+      }
+    }
+    if (offline_vertex_fetch_baked_) {
+      REXGPU_INFO("[offline] {} stored vertex shaders also prepared with their own vertex layout "
+                  "(vulkan_offline_vertex_fetch_baked)",
+                  baked_count);
     }
     REXGPU_INFO("[offline] Vertex fetch from the system constants: {} stored shaders, {} to prepare, "
                 "{} vertex shader templates, {} vertex shaders with a translation per layout",

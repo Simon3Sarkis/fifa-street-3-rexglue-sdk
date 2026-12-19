@@ -4494,7 +4494,11 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
   if (offline_pipelines && pipeline_cache_->IsOfflineVertexFetch()) {
     VulkanShader* vertex_fetch_template =
         pipeline_cache_->GetOfflineVertexFetchTemplate(*vertex_shader);
-    if (vertex_fetch_template) {
+    // vulkan_offline_vertex_fetch_baked: the shader's own libraries once they are ready.
+    const bool baked_ready =
+        pipeline_cache_->IsOfflineVertexFetchBaked() && vertex_shader->offline_prepared() &&
+        !vertex_shader->offline_preparing().load(std::memory_order_acquire);
+    if (vertex_fetch_template && !baked_ready) {
       vertex_shader_host = vertex_fetch_template;
     }
   }
