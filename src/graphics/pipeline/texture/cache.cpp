@@ -88,6 +88,11 @@ REXCVAR_DEFINE_DOUBLE(draw_resolution_scale_x_factor, 1.0, "GPU",
                       "the X scale is the Y scale times this, rounded up (1 = X as configured)")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
+REXCVAR_DEFINE_DOUBLE(draw_resolution_scale_y_factor, 1.0, "GPU",
+                      "Set by the game's code, not a setting: for a picture taller than the game's "
+                      "(16:10), the Y scale is the X scale times this, rounded up (1 = Y as configured)")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
 REXCVAR_DEFINE_INT32(resolution_scale, 2, "GPU",
                      "Draw resolution scale for both X and Y axes (same as setting "
                      "draw_resolution_scale_x and draw_resolution_scale_y)")
@@ -291,8 +296,12 @@ bool TextureCache::GetConfigDrawResolutionScale(uint32_t& x_out, uint32_t& y_out
   uint32_t config_y = use_shared_scale && !rex::cvar::HasNonDefaultValue("draw_resolution_scale_y")
                           ? shared_scale
                           : uint32_t(std::max(INT32_C(1), REXCVAR_GET(draw_resolution_scale_y)));
+  const uint32_t base_x = config_x, base_y = config_y;
   if (const double factor = REXCVAR_GET(draw_resolution_scale_x_factor); factor > 1.0) {
-    config_x = uint32_t(std::ceil(double(config_y) * factor - 0.001));
+    config_x = uint32_t(std::ceil(double(base_y) * factor - 0.001));
+  }
+  if (const double factor = REXCVAR_GET(draw_resolution_scale_y_factor); factor > 1.0) {
+    config_y = uint32_t(std::ceil(double(base_x) * factor - 0.001));
   }
   uint32_t clamped_x = std::min(kMaxDrawResolutionScaleAlongAxis, config_x);
   uint32_t clamped_y = std::min(kMaxDrawResolutionScaleAlongAxis, config_y);
