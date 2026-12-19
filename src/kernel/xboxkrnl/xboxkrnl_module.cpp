@@ -13,6 +13,7 @@
 #pragma GCC diagnostic ignored "-Wunused-parameter"
 
 #include <cstring>
+#include <string>
 #include <memory>
 #include <vector>
 
@@ -88,6 +89,39 @@ void TraceImport(const char* name, PPCContext& ctx, bool after) {
 }  // namespace rex
 
 REXCVAR_DEFINE_STRING(cl, "", "Kernel", "Specify additional command-line provided to guest");
+
+REXCVAR_DEFINE_STRING(log_kernel_calls, "", "Kernel",
+                      "Debug: log calls to the kernel/XAM exports whose names start with one of these "
+                      "comma-separated prefixes (e.g. \"Xam,XNotify\"), with r3-r6, the caller and the "
+                      "result. Empty = off");
+
+namespace rex::detail {
+bool KernelCallTraced(const char* export_name) {
+  std::string list = REXCVAR_GET(log_kernel_calls);
+  if (list.empty()) return false;
+  std::string name = export_name;
+  if (name.rfind("__imp__", 0) == 0) name = name.substr(7);
+  size_t start = 0;
+  while (start <= list.size()) {
+    size_t end = list.find(',', start);
+    if (end == std::string::npos) end = list.size();
+    std::string prefix = list.substr(start, end - start);
+    if (!prefix.empty() && name.rfind(prefix, 0) == 0) return true;
+    start = end + 1;
+  }
+  return false;
+}
+
+void LogKernelCall(const char* export_name, const PPCContext& ctx, bool returned) {
+  const char* name = std::strncmp(export_name, "__imp__", 7) == 0 ? export_name + 7 : export_name;
+  if (returned) {
+    REXKRNL_INFO("[call] {} -> {:08X}", name, ctx.r3.u32);
+  } else {
+    REXKRNL_INFO("[call] {}({:08X}, {:08X}, {:08X}, {:08X}) from {:08X}", name, ctx.r3.u32, ctx.r4.u32,
+                 ctx.r5.u32, ctx.r6.u32, static_cast<uint32_t>(ctx.lr));
+  }
+}
+}  // namespace rex::detail
 
 REXCVAR_DEFINE_BOOL(kernel_debug_monitor, false, "Kernel", "Enable debug monitor");
 

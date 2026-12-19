@@ -5,6 +5,7 @@ set(REXSYSTEM_SOURCES
     achievements.cpp
     kernel_state.cpp
     xmemory.cpp
+    debug_write_watch.cpp
     kernel_module.cpp
     user_module.cpp
     xthread.cpp
@@ -21,6 +22,7 @@ set(REXSYSTEM_SOURCES
     xobject.cpp
     xmodule.cpp
     guest_path.cpp
+    guest_shader_setup.cpp
 
     # Utilities
     util/object_table.cpp

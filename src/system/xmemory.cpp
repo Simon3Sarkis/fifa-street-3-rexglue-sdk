@@ -34,21 +34,30 @@
 // TODO(benvanik): move xbox.h out
 #include <rex/system/xtypes.h>
 
-REXCVAR_DEFINE_BOOL(invalidate_gpu_caches_on_alloc, true, "Memory",
-                    "Tell the GPU caches that newly allocated physical memory holds new data (from Top "
-                    "Spin 3, a7732d47). Freed pages carry no write watch, so writes after the allocation "
-                    "went unseen: GPU data read while the pages were free stayed valid, and a resolve the "
-                    "GPU thread ran late overwrote the new data (GRAW HUD frame garbage above 60 FPS). "
-                    "Off: stock");
 REXCVAR_DEFINE_BOOL(protect_zero, false, "Memory", "Protect the zero page from reads and writes")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
 REXCVAR_DEFINE_BOOL(protect_on_release, false, "Memory",
                     "Protect released memory to prevent accesses");
 
+// Forza Motorsport 3 (AMD iGPU, random per run): the GPU uploaded a 64x64 texture at physical
+// 1FCA0000 while its pages could not be write-watched (EnableAccessCallbacks skips pages the
+// guest has read-only or inaccessible, but they still become valid). The game's next explicit
+// invalidation of the range (file read / decommit / release / protect, all exact-range) found
+// no watched page, so TriggerCallbacks returned early and the GPU kept the old data for the
+// rest of the run: cyan stripes on the road. Explicit invalidations now always reach the GPU
+// caches; faults (not exact-range) only ever hit watched pages, so they are unchanged.
+REXCVAR_DEFINE_BOOL(physical_invalidate_unwatched, true, "Memory",
+                    "Explicit invalidations of guest physical memory (file reads, decommit, "
+                    "release, protect) and new commits also invalidate the GPU's copy of pages "
+                    "that were not write-watched")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
 REXCVAR_DEFINE_BOOL(scribble_heap, false, "Memory", "Scribble 0xCD into all allocated heap memory");
 
 namespace rex::memory {
+
+void StartDebugWriteWatch(Memory* memory);  // debug_write_watch.cpp
 
 thread_local PhysicalMemoryInvalidationDiagnostics physical_memory_invalidation_diagnostics_;
 
@@ -273,6 +282,7 @@ bool Memory::Initialize() {
   uint32_t value_to_write = rex::byte_swap(uint32_t(0x2a6e3f38));
   std::memcpy(TranslateVirtual(0x80000000 + 0x1C), &value_to_write, sizeof(uint32_t));
 
+  StartDebugWriteWatch(this);  // debug_watch_guest_write; does nothing unless set
   return true;
 }
 
@@ -1928,7 +1938,7 @@ bool PhysicalHeap::Alloc(uint32_t size, uint32_t alignment, uint32_t allocation_
   // Global critical region before heap_mutex_ - see
   // AcquireHostPageReconcileLock for why the order matters.
   auto global_lock = AcquireHostPageReconcileLock();
-  std::lock_guard<std::recursive_mutex> heap_lock(heap_mutex_);
+  std::unique_lock<std::recursive_mutex> heap_lock(heap_mutex_);
 
   // Allocate from parent heap (gets our physical address in 0-512mb).
   uint32_t parent_heap_start = GetPhysicalAddress(heap_base_);
@@ -1949,7 +1959,9 @@ bool PhysicalHeap::Alloc(uint32_t size, uint32_t alignment, uint32_t allocation_
     return false;
   }
   *out_address = address;
-  InvalidateNewAllocation(address, size);
+  heap_lock.unlock();
+  global_lock = {};
+  InvalidateCommittedRange(address, size, allocation_type);
   return true;
 }
 
@@ -1962,7 +1974,7 @@ bool PhysicalHeap::AllocFixed(uint32_t base_address, uint32_t size, uint32_t ali
   // Global critical region before heap_mutex_ - see
   // AcquireHostPageReconcileLock for why the order matters.
   auto global_lock = AcquireHostPageReconcileLock();
-  std::lock_guard<std::recursive_mutex> heap_lock(heap_mutex_);
+  std::unique_lock<std::recursive_mutex> heap_lock(heap_mutex_);
 
   // Allocate from parent heap (gets our physical address in 0-512mb).
   // NOTE: this can potentially overwrite heap contents if there are already
@@ -1982,7 +1994,10 @@ bool PhysicalHeap::AllocFixed(uint32_t base_address, uint32_t size, uint32_t ali
     // TODO(benvanik): don't leak parent memory.
     return false;
   }
-  InvalidateNewAllocation(address, size);
+
+  heap_lock.unlock();
+  global_lock = {};
+  InvalidateCommittedRange(address, size, allocation_type);
   return true;
 }
 
@@ -1998,7 +2013,7 @@ bool PhysicalHeap::AllocRange(uint32_t low_address, uint32_t high_address, uint3
   // Global critical region before heap_mutex_ - see
   // AcquireHostPageReconcileLock for why the order matters.
   auto global_lock = AcquireHostPageReconcileLock();
-  std::lock_guard<std::recursive_mutex> heap_lock(heap_mutex_);
+  std::unique_lock<std::recursive_mutex> heap_lock(heap_mutex_);
 
   // Allocate from parent heap (gets our physical address in 0-512mb).
   low_address = std::max(heap_base_, low_address);
@@ -2021,8 +2036,28 @@ bool PhysicalHeap::AllocRange(uint32_t low_address, uint32_t high_address, uint3
     return false;
   }
   *out_address = address;
-  InvalidateNewAllocation(address, size);
+  heap_lock.unlock();
+  global_lock = {};
+  InvalidateCommittedRange(address, size, allocation_type);
   return true;
+}
+
+void PhysicalHeap::InvalidateCommittedRange(uint32_t address, uint32_t size,
+                                            uint32_t allocation_type) {
+  // Pages can be valid on the GPU without a write watch (uploaded while released or read-only -
+  // EnableAccessCallbacks only watches guest-writable pages). A new allocation brings new
+  // contents, written without faults, so drop any such copy now.
+  if (!(allocation_type & memory::kMemoryAllocationCommit) || !size ||
+      !REXCVAR_GET(physical_invalidate_unwatched)) {
+    return;
+  }
+  uint32_t physical_start = GetPhysicalAddress(address);
+  uint32_t physical_length = std::min(size, heap_size_ - (address - heap_base_));
+  auto global_lock = global_critical_region_.Acquire();
+  for (auto invalidation_callback : memory_->physical_memory_invalidation_callbacks_) {
+    invalidation_callback->first(invalidation_callback->second, physical_start, physical_length,
+                                 true);
+  }
 }
 
 bool PhysicalHeap::AllocSystemHeap(uint32_t size, uint32_t alignment, uint32_t allocation_type,
@@ -2086,18 +2121,6 @@ bool PhysicalHeap::Protect(uint32_t address, uint32_t size, uint32_t protect,
   }
 
   return BaseHeap::Protect(address, size, protect);
-}
-
-void PhysicalHeap::InvalidateNewAllocation(uint32_t address, uint32_t size) {
-  // Called with the global critical region locked. Freed pages get no write watch, so the writes that
-  // follow this allocation would go unseen: tell the GPU caches now.
-  if (!REXCVAR_GET(invalidate_gpu_caches_on_alloc) || !size) {
-    return;
-  }
-  const uint32_t physical_address = GetPhysicalAddress(address);
-  for (auto invalidation_callback : memory_->physical_memory_invalidation_callbacks_) {
-    invalidation_callback->first(invalidation_callback->second, physical_address, size, true);
-  }
 }
 
 void PhysicalHeap::EnableAccessCallbacks(uint32_t physical_address, uint32_t length,
@@ -2258,7 +2281,8 @@ bool PhysicalHeap::TriggerCallbacks(std::unique_lock<std::recursive_mutex> globa
       break;
     }
   }
-  if (!any_watched) {
+  if (!any_watched &&
+      !(unwatch_exact_range && REXCVAR_GET(physical_invalidate_unwatched))) {
     return false;
   }
 

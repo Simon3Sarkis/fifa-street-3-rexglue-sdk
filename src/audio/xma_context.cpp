@@ -11,11 +11,16 @@
 
 #include <algorithm>
 #include <cstring>
+#include <map>
+#include <mutex>
+#include <set>
+#include <string>
 #include <tuple>
 
 #include <rex/audio/xma/context.h>
 #include <rex/audio/xma/decoder.h>
 #include <rex/audio/xma/helpers.h>
+#include <rex/chrono/clock.h>
 #include <rex/cvar.h>
 #include <rex/dbg.h>
 #include <rex/logging.h>
@@ -42,9 +47,74 @@ REXCVAR_DEFINE_BOOL(xma_use_old_decoder, true, "Audio",
                     "Use the xenia-edge old XMA decoder path. This avoids Skate 3 one-shot SFX "
                     "crackle caused by the current subframe/frame assembly path.");
 
+REXCVAR_DEFINE_BOOL(xma_loop_end_in_buffer_only, true, "Audio",
+                    "Old XMA decoder: at the end of an input buffer, loop back only if the loop "
+                    "end lies inside that buffer (false: always loop, the previous behaviour)");
+
+REXCVAR_DEFINE_BOOL(debug_log_xma_errors, false, "Audio",
+                    "Name the XMA context (rate, channels, buffers, loop, first packet bytes) the "
+                    "first time FFmpeg reports a bitstream error for it, and count errors per "
+                    "context every 5 s");
+
 namespace rex::audio {
 
 using stream::BitStream;
+
+namespace {
+thread_local XmaContext* tls_decoding_context = nullptr;
+thread_local const XMA_CONTEXT_DATA* tls_decoding_data = nullptr;
+std::mutex xma_error_mutex;
+std::map<uint32_t, uint64_t> xma_error_counts;
+std::set<uint64_t> xma_error_seen;
+uint64_t xma_error_last_report_ms = 0;
+
+struct DecodingScope {
+  DecodingScope(XmaContext* ctx, const XMA_CONTEXT_DATA* data) {
+    tls_decoding_context = ctx;
+    tls_decoding_data = data;
+  }
+  ~DecodingScope() {
+    tls_decoding_context = nullptr;
+    tls_decoding_data = nullptr;
+  }
+};
+}  // namespace
+
+void NoteXmaDecoderError(memory::Memory* memory) {
+  if (!REXCVAR_GET(debug_log_xma_errors) || !tls_decoding_context || !tls_decoding_data) {
+    return;
+  }
+  const XMA_CONTEXT_DATA& d = *tls_decoding_data;
+  const uint32_t id = tls_decoding_context->id();
+  const uint32_t in_ptr = d.current_buffer ? d.input_buffer_1_ptr : d.input_buffer_0_ptr;
+  std::lock_guard<std::mutex> lock(xma_error_mutex);
+  xma_error_counts[id]++;
+  const uint64_t key = (uint64_t(id) << 32) | in_ptr;
+  if (xma_error_seen.size() < 400 && xma_error_seen.insert(key).second) {
+    const uint8_t* p = memory->TranslatePhysical(in_ptr);
+    REXAPU_WARN(
+        "xma error: ctx {} guest {:08X} rate {} stereo {} in0 {:08X}x{} v{} in1 {:08X}x{} v{} "
+        "cur {} read_off {} loop {}..{} n{} subskip {} out {:08X} blocks {} | pkt {:02X} {:02X} "
+        "{:02X} {:02X} {:02X} {:02X} {:02X} {:02X}",
+        id, tls_decoding_context->guest_ptr(), uint32_t(d.sample_rate), uint32_t(d.is_stereo),
+        uint32_t(d.input_buffer_0_ptr), uint32_t(d.input_buffer_0_packet_count),
+        uint32_t(d.input_buffer_0_valid), uint32_t(d.input_buffer_1_ptr),
+        uint32_t(d.input_buffer_1_packet_count), uint32_t(d.input_buffer_1_valid),
+        uint32_t(d.current_buffer), uint32_t(d.input_buffer_read_offset),
+        uint32_t(d.loop_start), uint32_t(d.loop_end), uint32_t(d.loop_count),
+        uint32_t(d.loop_subframe_skip), uint32_t(d.output_buffer_ptr),
+        uint32_t(d.output_buffer_block_count), p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]);
+  }
+  const uint64_t now = rex::chrono::Clock::QueryHostUptimeMillis();
+  if (now - xma_error_last_report_ms >= 5000) {
+    xma_error_last_report_ms = now;
+    std::string line;
+    for (const auto& [ctx, n] : xma_error_counts) {
+      line += fmt::format(" {}:{}", ctx, n);
+    }
+    REXAPU_WARN("xma errors per context (total so far):{}", line);
+  }
+}
 
 const uint32_t XmaContext::kBitsPerPacketHeader;
 const uint32_t XmaContext::kOutputMaxSizeBytes;
@@ -657,6 +727,7 @@ bool XmaContext::DecodePacket(AVCodecContext* av_context, const AVPacket* av_pac
 
 void XmaContext::Decode(XMA_CONTEXT_DATA* data) {
   SCOPE_profile_cpu_f("apu");
+  DecodingScope decoding_scope(this, data);
 
   if (!data->IsAnyInputBufferValid()) {
     return;
@@ -894,6 +965,17 @@ bool XmaContext::WorkOldFrameDecoder() {
 
 bool XmaContext::TrySetupNextLoopOld(XMA_CONTEXT_DATA* data,
                                      bool ignore_input_buffer_offset) {
+  if (ignore_input_buffer_offset && REXCVAR_GET(xma_loop_end_in_buffer_only)) {
+    // Reaching the end of the input buffer counts as reaching the loop end only if the loop end
+    // lies in this buffer. GRAW 2 streams its level ambience one packet per buffer and sets a loop
+    // over the whole file (loop_end ~4.6M bits, count 255): looping at each buffer end replayed
+    // the same packet and fed FFmpeg broken frames (~350 errors/s, clicks).
+    const uint32_t packets =
+        data->current_buffer ? data->input_buffer_1_packet_count : data->input_buffer_0_packet_count;
+    if (data->loop_end > packets * kBitsPerPacket) {
+      return false;
+    }
+  }
   if (data->loop_count > 0 && data->loop_start < data->loop_end &&
       (ignore_input_buffer_offset || data->input_buffer_read_offset >= data->loop_end)) {
     data->input_buffer_read_offset = data->loop_start;
@@ -1062,6 +1144,7 @@ uint32_t XmaContext::GetPacketFirstFrameOffsetOld(const XMA_CONTEXT_DATA* data) 
 
 void XmaContext::DecodeOldFrame(XMA_CONTEXT_DATA* data) {
   SCOPE_profile_cpu_f("apu");
+  DecodingScope decoding_scope(this, data);
 
   if (!data->output_buffer_valid || !data->IsAnyInputBufferValid()) {
     return;

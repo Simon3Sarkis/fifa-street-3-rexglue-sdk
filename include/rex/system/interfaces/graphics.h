@@ -79,6 +79,10 @@ class IGraphicsSystem {
     (void)blocking;
   }
 
+  // Rebuilds the guest GPU's host state (caches, render targets, pipelines) after the frame in
+  // progress, so settings read only when it is set up (draw_resolution_scale_x / _y) apply without
+  // a restart. Any thread. False when the backend can't (then they apply at the next start).
+  virtual bool RequestContextReset() { return false; }
   // A guest shader the title has just created (type 0 vertex, 1 pixel; microcode words as in guest
   // memory, big-endian), before any draw uses it: a GPU backend with stored pipeline descriptions
   // builds the ones that use it right away instead of at their first draw. Any thread. Default:

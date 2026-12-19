@@ -355,6 +355,11 @@ void Shader::GatherExecInformation(const ParsedExecInstruction& instr,
     if (sequence & 0b01) {
       auto& op = *reinterpret_cast<const FetchInstruction*>(op_ptr);
       if (op.opcode() == FetchOpcode::kVertexFetch) {
+        auto offset_it = std::lower_bound(vertex_fetch_instruction_offsets_.begin(),
+                                          vertex_fetch_instruction_offsets_.end(), instr_offset);
+        if (offset_it == vertex_fetch_instruction_offsets_.end() || *offset_it != instr_offset) {
+          vertex_fetch_instruction_offsets_.insert(offset_it, instr_offset);
+        }
         GatherVertexFetchInformation(op.vertex_fetch(), previous_vfetch_full, ucode_disasm_buffer);
       } else {
         GatherTextureFetchInformation(op.texture_fetch(), unique_texture_bindings,
@@ -895,6 +900,7 @@ void ShaderTranslator::TranslateExecInstructions(const ParsedExecInstruction& in
         if (ParseVertexFetchInstruction(vfetch_op, previous_vfetch_full_, vfetch_instr)) {
           previous_vfetch_full_ = vfetch_op;
         }
+        vfetch_instr.instruction_offset = instr_offset;
         ProcessVertexFetchInstruction(vfetch_instr);
       } else {
         ParsedTextureFetchInstruction tfetch_instr;

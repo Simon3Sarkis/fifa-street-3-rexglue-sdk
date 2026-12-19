@@ -9,6 +9,7 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
+#include <algorithm>
 #include <climits>
 #include <cmath>
 #include <memory>
@@ -40,10 +41,21 @@ REXCVAR_DEFINE_BOOL(spirv_signed_sample_unconditional, true, "GPU/Shader",
                     "No measurable cost on an AMD iGPU (42.0 vs 41.5 ms per frame).")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
+REXCVAR_DEFINE_BOOL(spirv_texture_integer_num_format, true, "GPU/Shader",
+                    "Honour the integer number format (fetch constant word 3 bit 0) of 8- and "
+                    "16-bit-per-component textures: return the raw integer instead of the "
+                    "normalized value, before the exponent adjustment. FM3 reads its car shadow "
+                    "height map (k_16_16, signed integer, exp_adjust -15) this way.")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
 namespace rex::graphics {
 
 void SpirvShaderTranslator::ProcessVertexFetchInstruction(
     const ParsedVertexFetchInstruction& instr) {
+  if (is_vertex_shader() && GetSpirvShaderModification().vertex.runtime_vertex_fetch) {
+    ProcessVertexFetchInstructionRuntime(instr);
+    return;
+  }
   UpdateInstructionPredication(instr.is_predicated, instr.predicate_condition);
 
   uint32_t used_result_components = instr.result.GetUsedResultComponents();
@@ -484,6 +496,343 @@ void SpirvShaderTranslator::ProcessVertexFetchInstruction(
     }
   }
   StoreResult(instr.result, result);
+}
+
+void SpirvShaderTranslator::ProcessVertexFetchInstructionRuntime(
+    const ParsedVertexFetchInstruction& instr) {
+  // vulkan_offline_vertex_fetch: this shader's vertex fetches have their fields cleared (a
+  // title's vertex shader in the form stored in its files, before the title rewrites the fetches
+  // for each vertex layout). Every field but the index source register and the predication comes
+  // from the real instruction of the draw's shader, in the system constants: the fetch constant,
+  // full or mini, stride, offset, format, signedness, normalization, exponent bias, destination
+  // register and swizzle. One translation serves every vertex layout.
+  UpdateInstructionPredication(instr.is_predicated, instr.predicate_condition);
+  EnsureBuildPointAvailable();
+
+  const std::vector<uint32_t>& offsets = current_shader().vertex_fetch_instruction_offsets();
+  auto offset_it = std::lower_bound(offsets.begin(), offsets.end(), instr.instruction_offset);
+  if (offset_it == offsets.end() || *offset_it != instr.instruction_offset ||
+      size_t(offset_it - offsets.begin()) >= kMaxRuntimeVertexFetchSlots) {
+    EmitTranslationError("Runtime vertex fetch: the instruction has no slot");
+    return;
+  }
+  const int slot = int(offset_it - offsets.begin());
+
+  auto uint_const = [this](uint32_t value) { return builder_->makeUintConstant(value); };
+  auto int_const = [this](int32_t value) { return builder_->makeIntConstant(value); };
+  auto float_const = [this](float value) { return builder_->makeFloatConstant(value); };
+  auto bits_u = [&](spv::Id word, uint32_t offset, uint32_t count) {
+    return builder_->createTriOp(spv::OpBitFieldUExtract, type_uint_, word, uint_const(offset),
+                                 uint_const(count));
+  };
+  auto bits_s = [&](spv::Id word, uint32_t offset, uint32_t count) {
+    return builder_->createTriOp(spv::OpBitFieldSExtract, type_int_,
+                                 builder_->createUnaryOp(spv::OpBitcast, type_int_, word),
+                                 uint_const(offset), uint_const(count));
+  };
+  auto bit_set = [&](spv::Id word, uint32_t bit) {
+    return builder_->createBinOp(
+        spv::OpINotEqual, type_bool_,
+        builder_->createBinOp(spv::OpBitwiseAnd, type_uint_, word, uint_const(UINT32_C(1) << bit)),
+        const_uint_0_);
+  };
+  auto select = [&](spv::Id type, spv::Id condition, spv::Id if_true, spv::Id if_false) {
+    return builder_->createTriOp(spv::OpSelect, type, condition, if_true, if_false);
+  };
+
+  // The real instruction's words.
+  id_vector_temp_.clear();
+  id_vector_temp_.push_back(int_const(kSystemConstantVertexFetchSlots));
+  id_vector_temp_.push_back(int_const(slot));
+  spv::Id slot_words = builder_->createLoad(
+      builder_->createAccessChain(spv::StorageClassUniform, uniform_system_constants_,
+                                  id_vector_temp_),
+      spv::NoPrecision);
+  spv::Id word_0 = builder_->createCompositeExtract(slot_words, type_uint_, 0);
+  spv::Id word_1 = builder_->createCompositeExtract(slot_words, type_uint_, 1);
+  spv::Id word_2 = builder_->createCompositeExtract(slot_words, type_uint_, 2);
+  spv::Id is_mini = bit_set(word_1, 30);
+  spv::Id is_signed = bit_set(word_1, 12);
+  spv::Id is_integer = bit_set(word_1, 13);
+  spv::Id is_rf_no_zero = bit_set(word_1, 14);
+  spv::Id is_index_rounded = bit_set(word_1, 15);
+
+  // The fetch constant (a mini fetch uses its full fetch's).
+  spv::Id own_constant = builder_->createBinOp(
+      spv::OpIAdd, type_uint_,
+      builder_->createBinOp(spv::OpIMul, type_uint_, bits_u(word_0, 20, 5), uint_const(3)),
+      bits_u(word_0, 25, 2));
+  spv::Id fetch_constant =
+      select(type_uint_, is_mini, builder_->createLoad(var_main_vfetch_constant_, spv::NoPrecision),
+             own_constant);
+  builder_->createStore(fetch_constant, var_main_vfetch_constant_);
+  spv::Id fetch_constant_word_0_index =
+      builder_->createBinOp(spv::OpShiftLeftLogical, type_uint_, fetch_constant, uint_const(1));
+  auto load_fetch_constant_word = [&](uint32_t word) {
+    spv::Id index =
+        builder_->createBinOp(spv::OpIAdd, type_uint_, fetch_constant_word_0_index, uint_const(word));
+    id_vector_temp_.clear();
+    id_vector_temp_.push_back(const_int_0_);
+    id_vector_temp_.push_back(
+        builder_->createBinOp(spv::OpShiftRightLogical, type_uint_, index, uint_const(2)));
+    id_vector_temp_.push_back(
+        builder_->createBinOp(spv::OpBitwiseAnd, type_uint_, index, uint_const(3)));
+    return builder_->createLoad(builder_->createAccessChain(spv::StorageClassUniform,
+                                                            uniform_fetch_constants_,
+                                                            id_vector_temp_),
+                                spv::NoPrecision);
+  };
+  spv::Id fetch_constant_word_0 = load_fetch_constant_word(0);
+  spv::Id fetch_constant_word_1 = load_fetch_constant_word(1);
+
+  // The address of the vertex, from the index (a mini fetch uses its full fetch's).
+  spv::Id address_full = builder_->createUnaryOp(
+      spv::OpBitcast, type_int_,
+      builder_->createBinOp(spv::OpShiftRightLogical, type_uint_, fetch_constant_word_0,
+                            uint_const(2)));
+  {
+    spv::Id index =
+        GetOperandComponents(LoadOperandStorage(instr.operands[0]), instr.operands[0], 0b0001);
+    index = select(type_float_, is_index_rounded,
+                   builder_->createNoContractionBinOp(spv::OpFAdd, type_float_, index,
+                                                      float_const(0.5f)),
+                   index);
+    index = builder_->createUnaryOp(
+        spv::OpConvertFToS, type_int_,
+        builder_->createUnaryBuiltinCall(type_float_, ext_inst_glsl_std_450_, GLSLstd450Floor,
+                                         index));
+    spv::Id stride = builder_->createUnaryOp(spv::OpBitcast, type_int_, bits_u(word_2, 0, 8));
+    address_full = builder_->createBinOp(
+        spv::OpIAdd, type_int_, address_full,
+        builder_->createBinOp(spv::OpIMul, type_int_, index, stride));
+  }
+  spv::Id address = select(type_int_, is_mini,
+                           builder_->createLoad(var_main_vfetch_address_, spv::NoPrecision),
+                           address_full);
+  builder_->createStore(address, var_main_vfetch_address_);
+
+  // Load 4 words from the offset (the largest format) and swap their endianness.
+  address = builder_->createBinOp(spv::OpIAdd, type_int_, address, bits_s(word_2, 8, 23));
+  spv::Id loaded_words[4];
+  for (int32_t i = 0; i < 4; ++i) {
+    loaded_words[i] = LoadUint32FromSharedMemory(
+        i ? builder_->createBinOp(spv::OpIAdd, type_int_, address, int_const(i)) : address);
+  }
+  id_vector_temp_.clear();
+  id_vector_temp_.insert(id_vector_temp_.cend(), loaded_words, loaded_words + 4);
+  spv::Id words = builder_->createCompositeConstruct(type_uint4_, id_vector_temp_);
+  words = EndianSwap32Uint(
+      words, builder_->createBinOp(spv::OpBitwiseAnd, type_uint_, fetch_constant_word_1,
+                                   uint_const(0b11)));
+  spv::Id word_values[4];
+  spv::Id word_values_signed[4];
+  for (uint32_t i = 0; i < 4; ++i) {
+    word_values[i] = builder_->createCompositeExtract(words, type_uint_, i);
+    word_values_signed[i] = builder_->createUnaryOp(spv::OpBitcast, type_int_, word_values[i]);
+  }
+
+  // Convert by the format, in a switch (the same case for every invocation of the draw).
+  spv::Id var_fetched = builder_->createVariable(spv::NoPrecision, spv::StorageClassFunction,
+                                                 type_float4_, "xe_var_vfetch_runtime_value");
+  builder_->createStore(const_float4_0_, var_fetched);
+  struct RuntimeFormat {
+    xenos::VertexFormat format;
+    // Packed integer components: word, bit offset, width (width 0 - not packed).
+    uint8_t packed[4][3];
+    uint32_t component_count;
+  };
+  static const RuntimeFormat kFormats[] = {
+      {xenos::VertexFormat::k_8_8_8_8, {{0, 0, 8}, {0, 8, 8}, {0, 16, 8}, {0, 24, 8}}, 4},
+      {xenos::VertexFormat::k_2_10_10_10, {{0, 0, 10}, {0, 10, 10}, {0, 20, 10}, {0, 30, 2}}, 4},
+      {xenos::VertexFormat::k_10_11_11, {{0, 0, 11}, {0, 11, 11}, {0, 22, 10}}, 3},
+      {xenos::VertexFormat::k_11_11_10, {{0, 0, 10}, {0, 10, 11}, {0, 21, 11}}, 3},
+      {xenos::VertexFormat::k_16_16, {{0, 0, 16}, {0, 16, 16}}, 2},
+      {xenos::VertexFormat::k_16_16_16_16, {{0, 0, 16}, {0, 16, 16}, {1, 0, 16}, {1, 16, 16}}, 4},
+      {xenos::VertexFormat::k_16_16_FLOAT, {}, 2},
+      {xenos::VertexFormat::k_16_16_16_16_FLOAT, {}, 4},
+      {xenos::VertexFormat::k_32, {}, 1},
+      {xenos::VertexFormat::k_32_32, {}, 2},
+      {xenos::VertexFormat::k_32_32_32_32, {}, 4},
+      {xenos::VertexFormat::k_32_FLOAT, {}, 1},
+      {xenos::VertexFormat::k_32_32_FLOAT, {}, 2},
+      {xenos::VertexFormat::k_32_32_32_32_FLOAT, {}, 4},
+      {xenos::VertexFormat::k_32_32_32_FLOAT, {}, 3},
+  };
+  constexpr int kFormatCount = int(rex::countof(kFormats));
+  std::vector<int> case_values;
+  std::vector<int> case_segments;
+  for (int i = 0; i < kFormatCount; ++i) {
+    case_values.push_back(int(kFormats[i].format));
+    case_segments.push_back(i);
+  }
+  std::vector<spv::Block*> segment_blocks;
+  builder_->makeSwitch(builder_->createUnaryOp(spv::OpBitcast, type_int_, bits_u(word_1, 16, 6)),
+                       spv::SelectionControlDontFlattenMask, kFormatCount + 1, case_values,
+                       case_segments, kFormatCount, segment_blocks);
+  for (int format_index = 0; format_index < kFormatCount; ++format_index) {
+    builder_->nextSwitchSegment(segment_blocks, format_index);
+    const RuntimeFormat& format = kFormats[format_index];
+    spv::Id components[4] = {const_float_0_, const_float_0_, const_float_0_, const_float_0_};
+    switch (format.format) {
+      case xenos::VertexFormat::k_16_16_FLOAT:
+      case xenos::VertexFormat::k_16_16_16_16_FLOAT:
+        for (uint32_t i = 0; i < format.component_count / 2; ++i) {
+          spv::Id unpacked = builder_->createUnaryBuiltinCall(
+              type_float2_, ext_inst_glsl_std_450_, GLSLstd450UnpackHalf2x16, word_values[i]);
+          components[i * 2] = builder_->createCompositeExtract(unpacked, type_float_, 0);
+          components[i * 2 + 1] = builder_->createCompositeExtract(unpacked, type_float_, 1);
+        }
+        break;
+      case xenos::VertexFormat::k_32_FLOAT:
+      case xenos::VertexFormat::k_32_32_FLOAT:
+      case xenos::VertexFormat::k_32_32_32_32_FLOAT:
+      case xenos::VertexFormat::k_32_32_32_FLOAT:
+        for (uint32_t i = 0; i < format.component_count; ++i) {
+          components[i] = builder_->createUnaryOp(spv::OpBitcast, type_float_, word_values[i]);
+        }
+        break;
+      case xenos::VertexFormat::k_32:
+      case xenos::VertexFormat::k_32_32:
+      case xenos::VertexFormat::k_32_32_32_32:
+        for (uint32_t i = 0; i < format.component_count; ++i) {
+          spv::Id value_signed =
+              builder_->createUnaryOp(spv::OpConvertSToF, type_float_, word_values_signed[i]);
+          spv::Id value_unsigned =
+              builder_->createUnaryOp(spv::OpConvertUToF, type_float_, word_values[i]);
+          spv::Id normalized_signed = select(
+              type_float_, is_rf_no_zero,
+              builder_->createNoContractionBinOp(
+                  spv::OpFAdd, type_float_,
+                  builder_->createNoContractionBinOp(spv::OpFMul, type_float_, value_signed,
+                                                     float_const(1.0f / 2147483647.5f)),
+                  float_const(0.5f / 2147483647.5f)),
+              builder_->createNoContractionBinOp(spv::OpFMul, type_float_, value_signed,
+                                                 float_const(1.0f / 2147483647.0f)));
+          spv::Id normalized_unsigned = builder_->createNoContractionBinOp(
+              spv::OpFMul, type_float_, value_unsigned, float_const(1.0f / 4294967295.0f));
+          components[i] = select(
+              type_float_, is_integer,
+              select(type_float_, is_signed, value_signed, value_unsigned),
+              select(type_float_, is_signed, normalized_signed, normalized_unsigned));
+        }
+        break;
+      default:
+        // Packed integer components.
+        for (uint32_t i = 0; i < format.component_count; ++i) {
+          uint32_t packed_word = format.packed[i][0];
+          uint32_t packed_offset = format.packed[i][1];
+          uint32_t packed_width = format.packed[i][2];
+          spv::Id value_signed = builder_->createUnaryOp(
+              spv::OpConvertSToF, type_float_,
+              builder_->createTriOp(spv::OpBitFieldSExtract, type_int_,
+                                    word_values_signed[packed_word], uint_const(packed_offset),
+                                    uint_const(packed_width)));
+          spv::Id value_unsigned = builder_->createUnaryOp(
+              spv::OpConvertUToF, type_float_,
+              builder_->createTriOp(spv::OpBitFieldUExtract, type_uint_, word_values[packed_word],
+                                    uint_const(packed_offset), uint_const(packed_width)));
+          float scale_unsigned = 1.0f / float((uint32_t(1) << packed_width) - 1);
+          float scale_signed_zero_clamp =
+              1.0f / float((uint32_t(1) << (packed_width - 1)) - 1);
+          float scale_signed_no_zero =
+              1.0f / (float((uint32_t(1) << (packed_width - 1)) - 1) + 0.5f);
+          spv::Id normalized_signed = select(
+              type_float_, is_rf_no_zero,
+              builder_->createNoContractionBinOp(
+                  spv::OpFAdd, type_float_,
+                  builder_->createNoContractionBinOp(spv::OpFMul, type_float_, value_signed,
+                                                     float_const(scale_signed_no_zero)),
+                  float_const(0.5f * scale_signed_no_zero)),
+              builder_->createBinBuiltinCall(
+                  type_float_, ext_inst_glsl_std_450_, GLSLstd450FMax,
+                  builder_->createNoContractionBinOp(spv::OpFMul, type_float_, value_signed,
+                                                     float_const(scale_signed_zero_clamp)),
+                  float_const(-1.0f)));
+          spv::Id normalized_unsigned = builder_->createNoContractionBinOp(
+              spv::OpFMul, type_float_, value_unsigned, float_const(scale_unsigned));
+          components[i] = select(
+              type_float_, is_integer,
+              select(type_float_, is_signed, value_signed, value_unsigned),
+              select(type_float_, is_signed, normalized_signed, normalized_unsigned));
+        }
+        break;
+    }
+    id_vector_temp_.clear();
+    id_vector_temp_.insert(id_vector_temp_.cend(), components, components + 4);
+    builder_->createStore(builder_->createCompositeConstruct(type_float4_, id_vector_temp_),
+                          var_fetched);
+    builder_->addSwitchBreak();
+  }
+  // An unknown format: zeros.
+  builder_->nextSwitchSegment(segment_blocks, kFormatCount);
+  builder_->addSwitchBreak();
+  builder_->endSwitch(segment_blocks);
+
+  // The exponent bias.
+  spv::Id fetched = builder_->createLoad(var_fetched, spv::NoPrecision);
+  fetched = builder_->createNoContractionBinOp(
+      spv::OpVectorTimesScalar, type_float4_, fetched,
+      builder_->createBinBuiltinCall(type_float_, ext_inst_glsl_std_450_, GLSLstd450Ldexp,
+                                     float_const(1.0f), bits_s(word_1, 24, 6)));
+
+  // The destination swizzle (per component: 0-3 XYZW, 4 zero, 5 one, 7 keep).
+  spv::Id fetched_components[4];
+  for (uint32_t i = 0; i < 4; ++i) {
+    fetched_components[i] = builder_->createCompositeExtract(fetched, type_float_, i);
+  }
+  spv::Id result_components[4];
+  spv::Id write_components[4];
+  for (uint32_t i = 0; i < 4; ++i) {
+    spv::Id swizzle = bits_u(word_1, i * 3, 3);
+    spv::Id value = select(
+        type_float_, builder_->createBinOp(spv::OpIEqual, type_bool_, swizzle, uint_const(5)),
+        float_const(1.0f), const_float_0_);
+    for (uint32_t j = 0; j < 4; ++j) {
+      value = select(type_float_,
+                     builder_->createBinOp(spv::OpIEqual, type_bool_, swizzle, uint_const(j)),
+                     fetched_components[j], value);
+    }
+    result_components[i] = value;
+    write_components[i] =
+        builder_->createBinOp(spv::OpINotEqual, type_bool_, swizzle, uint_const(7));
+  }
+  id_vector_temp_.clear();
+  id_vector_temp_.insert(id_vector_temp_.cend(), result_components, result_components + 4);
+  spv::Id result = builder_->createCompositeConstruct(type_float4_, id_vector_temp_);
+  id_vector_temp_.clear();
+  id_vector_temp_.insert(id_vector_temp_.cend(), write_components, write_components + 4);
+  spv::Id write_mask = builder_->createCompositeConstruct(type_bool4_, id_vector_temp_);
+
+  // Store to the destination register, in a switch so every register access stays static.
+  uint32_t destination_count = register_count();
+  if (!destination_count || var_main_registers_ == spv::NoResult) {
+    return;
+  }
+  case_values.clear();
+  case_segments.clear();
+  for (uint32_t i = 0; i < destination_count; ++i) {
+    case_values.push_back(int(i));
+    case_segments.push_back(int(i));
+  }
+  segment_blocks.clear();
+  builder_->makeSwitch(builder_->createUnaryOp(spv::OpBitcast, type_int_, bits_u(word_0, 12, 6)),
+                       spv::SelectionControlDontFlattenMask, int(destination_count) + 1,
+                       case_values, case_segments, int(destination_count), segment_blocks);
+  for (uint32_t i = 0; i < destination_count; ++i) {
+    builder_->nextSwitchSegment(segment_blocks, int(i));
+    id_vector_temp_util_.clear();
+    id_vector_temp_util_.push_back(int_const(int32_t(i)));
+    spv::Id register_pointer = builder_->createAccessChain(
+        spv::StorageClassFunction, var_main_registers_, id_vector_temp_util_);
+    builder_->createStore(
+        select(type_float4_, write_mask, result,
+               builder_->createLoad(register_pointer, spv::NoPrecision)),
+        register_pointer);
+    builder_->addSwitchBreak();
+  }
+  builder_->nextSwitchSegment(segment_blocks, int(destination_count));
+  builder_->addSwitchBreak();
+  builder_->endSwitch(segment_blocks);
 }
 
 void SpirvShaderTranslator::ProcessTextureFetchInstruction(
@@ -1960,6 +2309,57 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
         // to gamma-correct.
         spv::Id const_float_2 = builder_->makeFloatConstant(2.0f);
         spv::Id const_float_minus_1 = builder_->makeFloatConstant(-1.0f);
+        // Integer number format: the unsigned view returns raw / (2^n - 1), the
+        // signed view raw / (2^(n-1) - 1); scale back to the raw integer.
+        bool integer_scaling = REXCVAR_GET(spirv_texture_integer_num_format);
+        spv::Id integer_scale_unsigned = const_float_1_;
+        spv::Id integer_scale_signed = const_float_1_;
+        if (integer_scaling) {
+          auto load_fetch_word = [&](uint32_t word) {
+            id_vector_temp_.clear();
+            id_vector_temp_.push_back(const_int_0_);
+            id_vector_temp_.push_back(
+                builder_->makeIntConstant(int((fetch_constant_word_0_index + word) >> 2)));
+            id_vector_temp_.push_back(
+                builder_->makeIntConstant(int((fetch_constant_word_0_index + word) & 3)));
+            return builder_->createLoad(
+                builder_->createAccessChain(spv::StorageClassUniform, uniform_fetch_constants_,
+                                            id_vector_temp_),
+                spv::NoPrecision);
+          };
+          spv::Id format = builder_->createBinOp(spv::OpBitwiseAnd, type_uint_, load_fetch_word(1),
+                                                 builder_->makeUintConstant(63));
+          spv::Id is_integer = builder_->createBinOp(
+              spv::OpINotEqual, type_bool_,
+              builder_->createBinOp(spv::OpBitwiseAnd, type_uint_, load_fetch_word(3),
+                                    builder_->makeUintConstant(1)),
+              const_uint_0_);
+          auto format_in = [&](std::initializer_list<xenos::TextureFormat> formats) {
+            spv::Id any = spv::NoResult;
+            for (xenos::TextureFormat f : formats) {
+              spv::Id eq = builder_->createBinOp(spv::OpIEqual, type_bool_, format,
+                                                 builder_->makeUintConstant(uint32_t(f)));
+              any = any == spv::NoResult
+                        ? eq
+                        : builder_->createBinOp(spv::OpLogicalOr, type_bool_, any, eq);
+            }
+            return any;
+          };
+          spv::Id is_16 = format_in({xenos::TextureFormat::k_16, xenos::TextureFormat::k_16_16,
+                                     xenos::TextureFormat::k_16_16_16_16});
+          spv::Id is_8 = format_in({xenos::TextureFormat::k_8, xenos::TextureFormat::k_8_8,
+                                    xenos::TextureFormat::k_8_8_8_8});
+          auto scale_for = [&](float scale_16, float scale_8) {
+            spv::Id scale = builder_->createTriOp(
+                spv::OpSelect, type_float_, is_16, builder_->makeFloatConstant(scale_16),
+                builder_->createTriOp(spv::OpSelect, type_float_, is_8,
+                                      builder_->makeFloatConstant(scale_8), const_float_1_));
+            return builder_->createTriOp(spv::OpSelect, type_float_, is_integer, scale,
+                                         const_float_1_);
+          };
+          integer_scale_unsigned = scale_for(65535.0f, 255.0f);
+          integer_scale_signed = scale_for(32767.0f, 127.0f);
+        }
         {
           uint32_t result_remaining_components = used_result_nonzero_components;
           uint32_t result_component_index;
@@ -1970,6 +2370,18 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
                     ? builder_->createCompositeExtract(sample_result_unsigned, type_float_,
                                                        result_component_index)
                     : result[result_component_index];
+            // The value taken as is (unsigned, or signed already selected by
+            // the swizzle in the shader), scaled for the integer number format.
+            spv::Id sample_result_component_direct = sample_result_component_unsigned;
+            if (integer_scaling) {
+              spv::Id component_is_signed = builder_->createBinOp(
+                  spv::OpIEqual, type_bool_, swizzled_signs[result_component_index],
+                  builder_->makeUintConstant(uint32_t(xenos::TextureSign::kSigned)));
+              sample_result_component_direct = builder_->createNoContractionBinOp(
+                  spv::OpFMul, type_float_, sample_result_component_unsigned,
+                  builder_->createTriOp(spv::OpSelect, type_float_, component_is_signed,
+                                        integer_scale_signed, integer_scale_unsigned));
+            }
             spv::Block& block_sign_head = *builder_->getBuildPoint();
             spv::Block* block_sign_signed =
                 features_.image_view_format_swizzle ? &builder_->makeNewBlock() : nullptr;
@@ -2008,6 +2420,11 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
               builder_->setBuildPoint(block_sign_signed);
               sample_result_component_signed = builder_->createCompositeExtract(
                   sample_result_signed, type_float_, result_component_index);
+              if (integer_scaling) {
+                sample_result_component_signed = builder_->createNoContractionBinOp(
+                    spv::OpFMul, type_float_, sample_result_component_signed,
+                    integer_scale_signed);
+              }
               builder_->createBranch(&block_sign_merge);
             }
             // Unsigned biased.
@@ -2042,7 +2459,7 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
               sign_phi_op->addIdOperand(block_sign_unsigned_biased.getId());
               sign_phi_op->addIdOperand(sample_result_component_gamma);
               sign_phi_op->addIdOperand(block_sign_gamma_end.getId());
-              sign_phi_op->addIdOperand(sample_result_component_unsigned);
+              sign_phi_op->addIdOperand(sample_result_component_direct);
               sign_phi_op->addIdOperand(block_sign_head.getId());
               result[result_component_index] = sign_phi_op->getResultId();
               builder_->getBuildPoint()->addInstruction(std::move(sign_phi_op));

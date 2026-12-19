@@ -41,7 +41,8 @@ uint32_t xeXamEnumerate(uint32_t handle, uint32_t flags, mapped_void buffer_ptr,
     return X_ERROR_INVALID_HANDLE;
   }
 
-  auto run = [e, buffer_ptr](uint32_t& extended_error, uint32_t& length) -> X_RESULT {
+  auto run = [e, buffer_ptr, overlapped_ptr](uint32_t& extended_error,
+                                             uint32_t& length) -> X_RESULT {
     X_RESULT result;
     uint32_t item_count = 0;
     if (!buffer_ptr) {
@@ -51,6 +52,12 @@ uint32_t xeXamEnumerate(uint32_t handle, uint32_t flags, mapped_void buffer_ptr,
     }
     extended_error = X_HRESULT_FROM_WIN32(result);
     length = item_count;
+    // An overlapped enumerate that fails (an empty or used-up list included) completes with
+    // ERROR_FUNCTION_FAILED; the real error is only in the extended error (as in Xenia).
+    // Knights Contract reads NO_MORE_FILES here as "save device error" and 0x65B as "no save yet".
+    if (result && overlapped_ptr) {
+      result = X_ERROR_FUNCTION_FAILED;
+    }
     return result;
   };
 

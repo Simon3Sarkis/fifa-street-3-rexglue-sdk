@@ -24,11 +24,10 @@
 #include <rex/system/thread_state.h>
 #include <rex/types.h>
 
-namespace rex {
-// Set from the trace_imports cvar when xboxkrnl starts (src/kernel/xboxkrnl/xboxkrnl_module.cpp).
-extern bool g_trace_imports;
-void TraceImport(const char* name, PPCContext& ctx, bool after);
-}  // namespace rex
+namespace rex::detail {
+bool KernelCallTraced(const char* export_name);
+void LogKernelCall(const char* export_name, const PPCContext& ctx, bool returned);
+}  // namespace rex::detail
 
 //=============================================================================
 // Hook Macros
@@ -45,16 +44,14 @@ void TraceImport(const char* name, PPCContext& ctx, bool after);
     rex::ppc::HostToGuestFunction<function>(ctx, base);          \
   }
 #else
-// trace_imports (off by default): every hooked import logs its caller, r3-r6 and its result.
-#define REX_HOOK(subroutine, function)                    \
-  extern "C" REX_FUNC(subroutine) {                       \
-    if (rex::g_trace_imports) [[unlikely]] {              \
-      rex::TraceImport(#subroutine, ctx, false);          \
-      rex::ppc::HostToGuestFunction<function>(ctx, base); \
-      rex::TraceImport(#subroutine, ctx, true);           \
-      return;                                             \
-    }                                                     \
-    rex::ppc::HostToGuestFunction<function>(ctx, base);   \
+// log_kernel_calls (comma-separated name prefixes, e.g. "Xam,XNotify"): log each matching export's call
+// (r3-r6, caller) and its result. The match is decided once per export, on its first call.
+#define REX_HOOK(subroutine, function)                                            \
+  extern "C" REX_FUNC(subroutine) {                                               \
+    static const bool rex_trace_ = ::rex::detail::KernelCallTraced(#subroutine);  \
+    if (rex_trace_) ::rex::detail::LogKernelCall(#subroutine, ctx, false);        \
+    rex::ppc::HostToGuestFunction<function>(ctx, base);                           \
+    if (rex_trace_) ::rex::detail::LogKernelCall(#subroutine, ctx, true);         \
   }
 #endif
 

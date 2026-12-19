@@ -33,6 +33,7 @@
 #include <rex/audio/sdl/sdl_audio_system.h>
 #include <rex/input/input_system.h>
 #include <rex/kernel/init.h>
+#include <rex/kernel/xam/module.h>
 #include <rex/string/numeric.h>
 #include <rex/system.h>
 #include <rex/system/achievement_manager.h>
@@ -60,6 +61,8 @@
 
 #include <algorithm>
 #include <chrono>
+#include <fstream>
+#include <iterator>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -75,6 +78,9 @@ REXCVAR_DEFINE_STRING(gpu_plugin, "", "GPU",
                       "GPU emulation")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
+REXCVAR_DEFINE_STRING(launch_data_file, "", "Kernel",
+                      "File holding the launch data (XamLoaderGetLaunchData) this program starts with: written by "
+                      "the program that launched it (ReXApp::OnTitleLaunchRequest). Empty = none, as a cold boot");
 REXCVAR_DEFINE_STRING(input_script_snap_dir, "", "Input",
                       "Folder for input-script `snap` captures; empty = 'snaps' next to the exe");
 
@@ -1062,6 +1068,19 @@ void ReXApp::LaunchModule() {
 
     OnPreLaunchModule();
 
+    // Started by another program of the same title (a relaunch): its launch data, as the console's XAM keeps
+    // it across the reboot into the new executable.
+    if (const std::string& launch_file = REXCVAR_GET(launch_data_file); !launch_file.empty()) {
+      std::ifstream in(std::filesystem::u8path(launch_file), std::ios::binary);
+      std::vector<uint8_t> data((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+      if (auto xam = runtime_->kernel_state()->GetKernelModule<kernel::xam::XamModule>("xam.xex")) {
+        auto& loader = xam->loader_data();
+        loader.launch_data_present = !data.empty();
+        loader.launch_data = std::move(data);
+        REXLOG_INFO("Launch data: {} bytes from {}", loader.launch_data.size(), launch_file);
+      }
+    }
+
     auto main_thread = runtime_->PrepareModuleLaunch();
     if (!main_thread) {
       REXLOG_ERROR("Failed to launch module");
@@ -1089,6 +1108,21 @@ void ReXApp::LaunchModule() {
       main_thread->Wait(0, 0, 0, nullptr);
       OnGuestThreadExit(main_thread.get());
       REXLOG_INFO("Execution complete");
+      // The title asked for another program: the app may start it (one host exe per guest executable).
+      if (!shutting_down_.load(std::memory_order_acquire)) {
+        if (auto xam = runtime_->kernel_state()->GetKernelModule<kernel::xam::XamModule>("xam.xex")) {
+          const auto& loader = xam->loader_data();
+          if (!loader.launch_path.empty()) {
+            REXLOG_INFO("Title launch request: '{}' flags {:08X}, {} bytes of launch data", loader.launch_path,
+                        loader.launch_flags, loader.launch_data_present ? loader.launch_data.size() : 0);
+            static const std::vector<uint8_t> kNone;
+            if (!OnTitleLaunchRequest(loader.launch_path, loader.launch_flags,
+                                      loader.launch_data_present ? loader.launch_data : kNone)) {
+              REXLOG_WARN("Title launch request not handled by the app: the title ends");
+            }
+          }
+        }
+      }
       if (!shutting_down_.load(std::memory_order_acquire)) {
         app_context().CallInUIThread([this]() { app_context().QuitFromUIThread(); });
       }

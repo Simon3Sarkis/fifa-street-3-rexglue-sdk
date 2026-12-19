@@ -31,6 +31,10 @@ class SettingsModel {
     std::filesystem::path defaults_path;  // the shipped one (Restore defaults)
     std::string update_check_cvar;        // saved with the rest when set
     bool in_game = false;                 // the game runs: restart settings only go to the file
+    // In game: rebuilds the guest GPU's host state (IGraphicsSystem::RequestContextReset). When set
+    // and it succeeds, a new render scale at the same resolution preset applies at once
+    // (draw_resolution_scale_x / _y set now) instead of at the next start.
+    std::function<bool()> reset_gpu_context;
   };
   // One setting for a game's own menu: short texts, its choices and the current one.
   struct Row {
@@ -53,6 +57,9 @@ class SettingsModel {
   bool Choose(std::string_view key, int index);
   // Every choice back to its default (the monitor and the game location stay), applied.
   void RestoreDefaults();
+  // The rows as RestoreDefaults would leave them, without changing anything (a page's "reset to
+  // default" that the player still has to confirm).
+  std::vector<Row> DefaultRows() const;
   // Saves the choices to the player's settings file.
   void SaveAll();
 
@@ -63,6 +70,8 @@ class SettingsModel {
   };
 
   void LoadFromSettings();
+  // The default choices (shipped file, else built-in), loaded but not applied.
+  void LoadDefaults();
   // A setting as LoadFromSettings sees it: the cvar, or its default while RestoreDefaults runs.
   template <typename T>
   T Setting(std::string_view name) const;
@@ -171,12 +180,14 @@ class LauncherDialog final : public ImGuiDialog, public SettingsModel {
     std::string picker_hint;              // shown when no game is set up yet
     // In-game options menu instead of the pre-runtime launcher: no disc image section, "Back to
     // game" instead of Play (PlayCallback), "Quit game" (QuitCallback), B / Esc / Start + Back
-    // closes. Settings the running game can't change (game resolution, render scale, vsync) only
+    // closes. Settings the running game can't change (game resolution, render scale) only
     // go to the settings file, for the next start; each row says whether it applies now or on
     // restart.
     bool in_game = false;
     // Footer line for the in-game menu (e.g. that the game is paused).
     std::string in_game_note;
+    // Launcher footer: where the settings are in the game ("" when the game's menus have no PC rows).
+    std::string game_menus_note = "In the game: PC SETTINGS in the main menu and the pause menu.";
     // Launcher only: a newer release, if the app's check found one.
     std::shared_ptr<UpdateNotice> update_notice;
     // A bool cvar that turns the app's update check on / off; shows a "Check for updates" row

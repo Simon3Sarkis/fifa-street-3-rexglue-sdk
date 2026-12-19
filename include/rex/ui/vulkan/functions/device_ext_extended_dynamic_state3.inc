@@ -1,0 +1,10 @@
+// VK_EXT_extended_dynamic_state3 functions used in ReXGlue (vulkan_offline_pipelines). Each one is
+// used only if its feature is supported (VulkanDevice::Properties::extendedDynamicState3*).
+XE_UI_VULKAN_FUNCTION(vkCmdSetPolygonModeEXT)
+XE_UI_VULKAN_FUNCTION(vkCmdSetDepthClampEnableEXT)
+XE_UI_VULKAN_FUNCTION(vkCmdSetRasterizationSamplesEXT)
+XE_UI_VULKAN_FUNCTION(vkCmdSetSampleMaskEXT)
+XE_UI_VULKAN_FUNCTION(vkCmdSetAlphaToCoverageEnableEXT)
+XE_UI_VULKAN_FUNCTION(vkCmdSetColorBlendEnableEXT)
+XE_UI_VULKAN_FUNCTION(vkCmdSetColorBlendEquationEXT)
+XE_UI_VULKAN_FUNCTION(vkCmdSetColorWriteMaskEXT)
