@@ -286,3 +286,20 @@ Main color passes only (us/frame, `gpu_buckets.py`: gpu_phases split by pass), i
 - Top Spin 3's A8D1E41B (still built while playing in offc2): built 30 ms after boot, at the game's first draw,
   with its vertex shader 00A0FE42 (1.8 + 4.2 ms). They are shaders the game makes at start, so a cold run can't
   have them ahead; the stock recipe path waits for the same pipeline (4.5 ms, stockc2). At parity: nothing to fix.
+
+### Pixel shader inputs: the offline ones declare more (2026-12-19 12:40, partial result)
+
+- Dumps (dmpS / dmpO, KC, 75 s each from the start, `tools`-free: `spv_compare.py` in the work folder): of 80 pixel
+  shaders translated by both paths, the offline ones are +5.5% instructions, and declare many more inputs. E.g.
+  FE222B4F: 1 input stock, 12 offline; B8E56158: 8 / 19; FFF237E5: 1 / 8. Stock reads VS∩PS; the offline pixel
+  shader reads every interpolator its register count allows (plus FragCoord / FrontFacing / point coordinates)
+  and zeroes those past the vertex shader's count with a select, so each is still interpolated per pixel.
+- `vulkan_offline_ps_inputs_from_vs` (fa289523, default off): a draw's pixel shader reads only the inputs its vertex
+  shader writes (and the pixel parameter one), location = index as before; its libraries are made when first
+  drawn. piB1 (off) / piA1 (on), one hold on both slots, main passes us/frame: title 1,178 / 1,161 (-1.4%), menu
+  779 / 743 (-4.6%), movie 817 / 818, cutscene 810 / 812. Title is inside the run-to-run spread (1,138-1,230
+  over the offline runs), menu at its edge. piA1 made 21 libraries while playing (up to 158 ms), not prepared.
+- So at most a small part of the +8-9%; the rest is still open. Worth trying next: the pixel shader without the
+  FragCoord / FrontFacing / point coordinate inputs when the draw has no pixel parameters together with this switch
+  (the earlier variants test kept the full input list), and the libraries' pipeline layouts. Repeat piA / piB
+  before trusting the menu number.
