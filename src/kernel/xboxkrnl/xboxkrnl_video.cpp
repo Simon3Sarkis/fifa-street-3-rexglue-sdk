@@ -39,6 +39,10 @@ REXCVAR_DEFINE_DOUBLE(guest_swap_limit_hz, 0.0, "GPU",
                       "Most guest VdSwap calls per second, 0 for no limit. Holds the calling guest "
                       "thread, like Xenia's framerate_limit: for titles that present with "
                       "D3DPRESENT_INTERVAL_IMMEDIATE and so are not held to vblank");
+REXCVAR_DEFINE_BOOL(guest_swap_limit_follows_refresh, false, "GPU",
+                    "guest_swap_limit_hz is at least video_mode_refresh_rate, so a game capped at the "
+                    "console's 60 swaps a second runs at a higher frame rate the player picks (GRAW: the "
+                    "front end's cap; 120 / 144 FPS in the campaign). Off: the cap as set");
 
 namespace {
 // Display gamma type: 0 - linear, 1 - sRGB (CRT), 2 - BT.709 (HDTV), 3 - power
@@ -458,9 +462,12 @@ namespace {
 // guest_swap_limit_hz: holds the swapping guest thread to at most N swaps a second. Sleeps
 // coarsely, then yields for the last 1.5 ms so the slot is hit within tens of microseconds.
 void LimitGuestSwapRate() {
-  const double hz = REXCVAR_GET(guest_swap_limit_hz);
+  double hz = REXCVAR_GET(guest_swap_limit_hz);
   if (hz <= 0.0) {
     return;
+  }
+  if (REXCVAR_GET(guest_swap_limit_follows_refresh)) {
+    hz = std::max(hz, REXCVAR_GET(video_mode_refresh_rate));
   }
   using clock = std::chrono::steady_clock;
   static clock::time_point next_slot{};

@@ -1925,9 +1925,12 @@ bool PhysicalHeap::Alloc(uint32_t size, uint32_t alignment, uint32_t allocation_
   size = rex::round_up(size, page_size_);
   alignment = rex::round_up(alignment, page_size_);
 
-  // Global critical region before heap_mutex_ - see
-  // AcquireHostPageReconcileLock for why the order matters.
-  auto global_lock = AcquireHostPageReconcileLock();
+  // Global critical region before heap_mutex_, always (not only for heaps with pages smaller than the
+  // host's): InvalidateNewAllocation runs the GPU invalidation callbacks, which take the global critical
+  // region, while heap_mutex_ is held, and Release takes the global region before heap_mutex_ (QuerySize).
+  // Taking it here only when AcquireHostPageReconcileLock does left 4 KB heaps in the opposite order: a
+  // free on one thread and an allocation on another waited for each other forever (GRAW, 1 run in ~15).
+  auto global_lock = global_critical_region_.Acquire();
   std::lock_guard<std::recursive_mutex> heap_lock(heap_mutex_);
 
   // Allocate from parent heap (gets our physical address in 0-512mb).
@@ -1959,9 +1962,12 @@ bool PhysicalHeap::AllocFixed(uint32_t base_address, uint32_t size, uint32_t ali
   size = rex::round_up(size, page_size_);
   alignment = rex::round_up(alignment, page_size_);
 
-  // Global critical region before heap_mutex_ - see
-  // AcquireHostPageReconcileLock for why the order matters.
-  auto global_lock = AcquireHostPageReconcileLock();
+  // Global critical region before heap_mutex_, always (not only for heaps with pages smaller than the
+  // host's): InvalidateNewAllocation runs the GPU invalidation callbacks, which take the global critical
+  // region, while heap_mutex_ is held, and Release takes the global region before heap_mutex_ (QuerySize).
+  // Taking it here only when AcquireHostPageReconcileLock does left 4 KB heaps in the opposite order: a
+  // free on one thread and an allocation on another waited for each other forever (GRAW, 1 run in ~15).
+  auto global_lock = global_critical_region_.Acquire();
   std::lock_guard<std::recursive_mutex> heap_lock(heap_mutex_);
 
   // Allocate from parent heap (gets our physical address in 0-512mb).
@@ -1995,9 +2001,12 @@ bool PhysicalHeap::AllocRange(uint32_t low_address, uint32_t high_address, uint3
   size = rex::round_up(size, page_size_);
   alignment = rex::round_up(alignment, page_size_);
 
-  // Global critical region before heap_mutex_ - see
-  // AcquireHostPageReconcileLock for why the order matters.
-  auto global_lock = AcquireHostPageReconcileLock();
+  // Global critical region before heap_mutex_, always (not only for heaps with pages smaller than the
+  // host's): InvalidateNewAllocation runs the GPU invalidation callbacks, which take the global critical
+  // region, while heap_mutex_ is held, and Release takes the global region before heap_mutex_ (QuerySize).
+  // Taking it here only when AcquireHostPageReconcileLock does left 4 KB heaps in the opposite order: a
+  // free on one thread and an allocation on another waited for each other forever (GRAW, 1 run in ~15).
+  auto global_lock = global_critical_region_.Acquire();
   std::lock_guard<std::recursive_mutex> heap_lock(heap_mutex_);
 
   // Allocate from parent heap (gets our physical address in 0-512mb).
