@@ -203,11 +203,67 @@ struct ImageWalker {
 }  // namespace
 
 uint64_t DiscImageBytes(const fs::path& image) {
+  std::error_code ec;
+  if (fs::is_directory(image, ec)) {
+    uint64_t total = 0;
+    for (const auto& e : fs::recursive_directory_iterator(image, ec)) {
+      if (e.is_regular_file(ec)) {
+        total += e.file_size(ec);
+      }
+    }
+    return total;
+  }
   rex::filesystem::DiscImageDevice device("\\Device\\SetupSize", image);
   return device.Initialize() ? device.total_file_size() : 0;
 }
 
+// An extracted game folder: copied as it is (files already there with the right size are kept).
+std::string CopyGameFolder(const fs::path& from, const fs::path& dest, StepContext& ctx) {
+  std::error_code ec;
+  if (fs::equivalent(from, dest, ec)) {
+    return {};
+  }
+  struct Item {
+    fs::path src, dst;
+    uint64_t size;
+  };
+  std::vector<Item> items;
+  uint64_t total = 0, done = 0;
+  for (const auto& e : fs::recursive_directory_iterator(from, ec)) {
+    if (e.is_regular_file(ec)) {
+      items.push_back({e.path(), dest / fs::relative(e.path(), from, ec), e.file_size(ec)});
+      total += items.back().size;
+    }
+  }
+  if (items.empty()) {
+    return fmt::format("The folder {} has no files.", rex::path_to_utf8(from));
+  }
+  for (const auto& item : items) {
+    if (ctx.Cancelled()) {
+      return "Stopped.";
+    }
+    std::error_code size_ec;
+    if (!(fs::exists(item.dst, size_ec) && fs::file_size(item.dst, size_ec) == item.size)) {
+      ctx.Detail(rex::path_to_utf8(item.dst.filename()));
+      fs::create_directories(item.dst.parent_path(), ec);
+      fs::copy_file(item.src, item.dst, fs::copy_options::overwrite_existing, ec);
+      if (ec) {
+        return fmt::format("Couldn't copy {}: {}", rex::path_to_utf8(item.src.filename()), ec.message());
+      }
+    }
+    done += item.size;
+    ctx.Progress(total ? double(done) / double(total) : 1.0);
+  }
+  REXLOG_INFO("Setup: copied the game folder {} ({} files, {} bytes) to {}", rex::path_to_utf8(from), items.size(),
+              total, rex::path_to_utf8(dest));
+  return {};
+}
+
 std::string ExtractDiscImage(const fs::path& image, const fs::path& dest, StepContext& ctx) {
+  std::error_code dir_ec;
+  if (fs::is_directory(image, dir_ec)) {
+    return CopyGameFolder(image, dest, ctx);
+  }
   rex::filesystem::DiscImageDevice device("\\Device\\SetupExtract", image);
   if (!device.Initialize() || !device.root()) {
     return fmt::format("Couldn't open the disc image {}.", rex::path_to_utf8(image.filename()));
@@ -906,6 +962,9 @@ class SetupWindow : public StepContext {
   ComPtr<ID2D1Factory> d2d_;
   ComPtr<IDWriteFactory> dwrite_;
   ComPtr<ID2D1HwndRenderTarget> target_;
+  ComPtr<IWICBitmapSource> icon_;  // the game's icon for the header (32bppPBGRA)
+  fs::path icon_path_;
+  void SetIcon(const fs::path& ico);
   ComPtr<ID2D1SolidColorBrush> brush_;  // of target_
   ID2D1SolidColorBrush* draw_brush_ = nullptr;  // of the target being drawn
   ComPtr<IDWriteTextFormat> f_title_, f_body_, f_strong_, f_small_, f_glyph_, f_button_;
@@ -1085,7 +1144,19 @@ float SetupWindow::Draw(ID2D1RenderTarget* rt, bool measure) {
   const float x0 = kMargin + kPad;
   const float inner_w = kWidth - 2 * (kMargin + kPad);
   float y = kMargin - 4.0f;
-  y += Text(rt, measure, options_.game_name, f_title_.Get(), kMargin, y, kWidth - 2 * kMargin, theme_.text);
+  // The game's icon left of its name, once there is one (made from the player's files).
+  float title_x = kMargin;
+  if (icon_) {
+    const float size = 40.0f;
+    if (!measure) {
+      ComPtr<ID2D1Bitmap> bitmap;
+      if (SUCCEEDED(rt->CreateBitmapFromWicBitmap(icon_.Get(), &bitmap))) {
+        rt->DrawBitmap(bitmap.Get(), D2D1::RectF(kMargin, y + 2.0f, kMargin + size, y + 2.0f + size));
+      }
+    }
+    title_x += size + 12.0f;
+  }
+  y += Text(rt, measure, options_.game_name, f_title_.Get(), title_x, y, kWidth - kMargin - title_x, theme_.text);
   y += 2.0f;
   std::string intro = options_.intro;
   if (page_ == Page::kInstalling && !options_.run_at_once) {
@@ -1108,12 +1179,12 @@ float SetupWindow::Draw(ID2D1RenderTarget* rt, bool measure) {
              D2D1::RectF(kWidth - kMargin - kPad - kButtonW, cy + 2.0f, kWidth - kMargin - kPad, cy + 2.0f + kButtonH),
              "Browse...", false, true);
       const fs::path& path = choices_.discs[i];
-      Text(rt, measure, path.empty() ? std::string("No disc image selected") : rex::path_to_utf8(path),
+      Text(rt, measure, path.empty() ? std::string("No disc image or game folder selected") : rex::path_to_utf8(path),
            f_small_.Get(), x0, cy + 21.0f, text_w, theme_.text2, true);
       cy += 44.0f;
       if (!path.empty() && checked_[i]) {
         cy += 6.0f;
-        cy += Status(rt, measure, x0, cy, inner_w, checks_[i].ok, false, checks_[i].message);
+        cy += Status(rt, measure, x0, cy, inner_w, checks_[i].ok, checks_[i].note, checks_[i].message);
       }
       if ((path.empty() || !checks_[i].ok) && !slot.recommended.empty()) {
         cy += 8.0f;
@@ -1121,7 +1192,7 @@ float SetupWindow::Draw(ID2D1RenderTarget* rt, bool measure) {
         if (slot.recommended_size) {
           rec += " (" + FormatBytes(slot.recommended_size) + ")";
         }
-        rec += ". Any dump of this same version works.";
+        rec += ". Any dump of this same version works, or the game extracted to a folder (pick its default.xex).";
         cy += Text(rt, measure, rec, f_small_.Get(), x0, cy, inner_w, theme_.text2);
         if (!slot.recommended_sha1.empty()) {
           cy += Text(rt, measure, "SHA-1 " + slot.recommended_sha1, f_small_.Get(), x0, cy, inner_w,
@@ -1376,12 +1447,59 @@ void SetupWindow::Snap(const std::string& name) {
   REXLOG_INFO("Setup: page picture {}", rex::path_to_utf8(file));
 }
 
+void SetupWindow::SetIcon(const fs::path& ico) {
+  std::error_code ec;
+  if (ico.empty() || !fs::is_regular_file(ico, ec)) {
+    return;
+  }
+  ComPtr<IWICImagingFactory> wic;
+  ComPtr<IWICBitmapDecoder> decoder;
+  if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic))) ||
+      FAILED(wic->CreateDecoderFromFilename(ico.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnLoad,
+                                            &decoder))) {
+    return;
+  }
+  // The largest picture in the .ico, scaled once to the header's size at 2x.
+  UINT frames = 0, best = 0, best_w = 0;
+  decoder->GetFrameCount(&frames);
+  for (UINT i = 0; i < frames; ++i) {
+    ComPtr<IWICBitmapFrameDecode> frame;
+    UINT fw = 0, fh = 0;
+    if (SUCCEEDED(decoder->GetFrame(i, &frame)) && SUCCEEDED(frame->GetSize(&fw, &fh)) && fw > best_w) {
+      best = i;
+      best_w = fw;
+    }
+  }
+  ComPtr<IWICBitmapFrameDecode> frame;
+  ComPtr<IWICBitmapScaler> scaler;
+  ComPtr<IWICFormatConverter> converter;
+  ComPtr<IWICBitmap> bitmap;
+  if (FAILED(decoder->GetFrame(best, &frame)) || FAILED(wic->CreateBitmapScaler(&scaler)) ||
+      FAILED(scaler->Initialize(frame.Get(), 80, 80, WICBitmapInterpolationModeFant)) ||
+      FAILED(wic->CreateFormatConverter(&converter)) ||
+      FAILED(converter->Initialize(scaler.Get(), GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, nullptr,
+                                   0.0, WICBitmapPaletteTypeCustom)) ||
+      FAILED(wic->CreateBitmapFromSource(converter.Get(), WICBitmapCacheOnLoad, &bitmap))) {
+    return;
+  }
+  icon_ = bitmap;
+  icon_path_ = ico;
+  REXLOG_INFO("Setup: window icon {}", rex::path_to_utf8(ico));
+  if (hwnd_) {
+    ApplyWindowIcon(hwnd_, ico);
+    InvalidateRect(hwnd_, nullptr, FALSE);
+  }
+}
+
 void SetupWindow::CheckSlot(size_t slot) {
   const fs::path& p = choices_.discs[slot];
   checked_[slot] = !p.empty();
   checks_[slot] = p.empty() || !options_.check_disc ? DiscCheck{} : options_.check_disc(slot, p);
   if (!p.empty()) {
     REXLOG_INFO("Setup: {} {} - {}", options_.discs[slot].label, rex::path_to_utf8(p), checks_[slot].message);
+  }
+  if (!p.empty() && checks_[slot].ok && options_.disc_icon && icon_path_.empty()) {
+    SetIcon(options_.disc_icon(slot, p));
   }
 }
 
@@ -1408,7 +1526,8 @@ void SetupWindow::PickDisc(size_t slot) {
   if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dialog)))) {
     return;
   }
-  const COMDLG_FILTERSPEC filters[] = {{L"Disc images (*.iso)", L"*.iso"}, {L"All files", L"*.*"}};
+  const COMDLG_FILTERSPEC filters[] = {{L"Disc image or extracted game (*.iso, default.xex)", L"*.iso;default.xex"},
+                                       {L"All files", L"*.*"}};
   dialog->SetFileTypes(2, filters);
   dialog->SetTitle(Wide("Select " + options_.discs[slot].label).c_str());
   if (!choices_.discs[slot].empty()) {
@@ -1428,6 +1547,10 @@ void SetupWindow::PickDisc(size_t slot) {
   }
   choices_.discs[slot] = fs::path(raw);
   CoTaskMemFree(raw);
+  // An extracted game: its folder.
+  if (Lower(rex::path_to_utf8(choices_.discs[slot].filename())) == "default.xex") {
+    choices_.discs[slot] = choices_.discs[slot].parent_path();
+  }
   CheckSlot(slot);
   if (options_.find_disc && checks_[slot].ok) {
     for (size_t i = 0; i < options_.discs.size(); ++i) {
@@ -1822,6 +1945,9 @@ Outcome SetupWindow::Run(Choices* chosen) {
       choices_.install_dir = fs::u8path(parts.back());
     }
   }
+  if (!options_.icon.empty()) {
+    SetIcon(options_.icon);
+  }
   for (size_t i = 0; i < options_.discs.size(); ++i) {
     CheckSlot(i);
   }
@@ -1873,6 +1999,9 @@ Outcome SetupWindow::Run(Choices* chosen) {
     return Outcome::kUnavailable;
   }
   dpi_ = GetDpiForWindow(hwnd_);
+  if (!icon_path_.empty()) {
+    ApplyWindowIcon(hwnd_, icon_path_);
+  }
   BOOL dark = theme_.dark;
   DwmSetWindowAttribute(hwnd_, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &dark, sizeof(dark));
   const COLORREF caption = RGB(BYTE(theme_.bg.r * 255), BYTE(theme_.bg.g * 255), BYTE(theme_.bg.b * 255));

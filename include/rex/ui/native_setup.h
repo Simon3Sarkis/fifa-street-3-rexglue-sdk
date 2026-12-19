@@ -41,6 +41,7 @@ struct DiscSlot {
 struct DiscCheck {
   bool ok = false;
   std::string message;
+  bool note = false;  // ok, but shown as a caution (e.g. "not the tested dump")
 };
 
 // What a step sees while it runs (on the install thread).
@@ -70,9 +71,14 @@ struct Options {
   std::string game_name;     // "Forza Motorsport 3"
   std::string window_title;  // default: game_name + " Setup"
   std::string intro;         // one line under the name
-  std::vector<DiscSlot> discs;
+  std::vector<DiscSlot> discs;  // a slot takes a disc image or an extracted folder (its default.xex)
   // Checks a disc the player picked (slot index, path).
   std::function<DiscCheck(size_t, const std::filesystem::path&)> check_disc;
+  // Optional: the game's icon (.ico) for the window's title bar, taskbar and header, made from the player's
+  // own files: from the first disc that checks out (empty = none yet). `icon` shows one from the start (an
+  // installed copy's).
+  std::function<std::filesystem::path(size_t, const std::filesystem::path&)> disc_icon;
+  std::filesystem::path icon;
   // Optional: once a disc is picked, other slots' discs found next to it (empty = none).
   std::function<std::filesystem::path(size_t, const std::filesystem::path&)> find_disc;
   std::filesystem::path default_install_dir;  // default: %LOCALAPPDATA%\Programs\<game_name>
@@ -97,11 +103,12 @@ Outcome Run(const Options& options, Choices* chosen);
 
 // ---- Helpers for steps ----
 
-// Bytes of every file in a disc image (0 if it can't be read).
+// Bytes of every file in a disc image or an extracted game folder (0 if it can't be read).
 uint64_t DiscImageBytes(const std::filesystem::path& image);
 
-// Extracts every file of a disc image into dest (files already there with the right size are
-// kept, so a stopped install resumes). Progress by bytes. Returns an error message or "".
+// Extracts every file of a disc image into dest, or copies an extracted game folder there (files already
+// there with the right size are kept, so a stopped install resumes). Progress by bytes. Returns an error
+// message or "".
 std::string ExtractDiscImage(const std::filesystem::path& image, const std::filesystem::path& dest,
                              StepContext& ctx);
 

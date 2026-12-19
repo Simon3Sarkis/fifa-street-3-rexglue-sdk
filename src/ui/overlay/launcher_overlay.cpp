@@ -31,6 +31,9 @@
 #include <rex/ui/window_sdl.h>
 #include <rex/ui/windowed_app_context.h>
 
+REXCVAR_DEFINE_INT32(frame_rate_recommended, 60, "UI",
+                     "The frame rate the settings mark as Recommended (the game's own speed at it is "
+                     "right); 0 marks none");
 REXCVAR_DEFINE_BOOL(launcher_autobuild_shaders, false, "UI",
                     "Testing: press the launcher's Build shaders button once its tab is shown")
     .debug_only();
@@ -1362,7 +1365,8 @@ int SettingsModel::DisplayHz() const {
 
 std::string SettingsModel::FrameRateLabel(int rate) const {
   if (rate > 0) {
-    return fmt::format("{} FPS", rate);
+    return rate == REXCVAR_GET(frame_rate_recommended) ? fmt::format("{} FPS (Recommended)", rate)
+                                                       : fmt::format("{} FPS", rate);
   }
   if (rate == kAutomaticFrameRate) {
     const double hz = displays_.empty() ? 0.0 : displays_[display_index_].refresh_hz;
@@ -2214,7 +2218,7 @@ void LauncherDialog::OnDraw(ImGuiIO& io) {
     for (const int rate : rates) {
       const float refreshes = rate > 0 ? display_hz / float(rate) : 0.0f;
       const bool even = refreshes > 0.97f && std::abs(refreshes - std::round(refreshes)) < 0.03f;
-      std::string label = rate == 60 ? "60 FPS (as on the console)" : FrameRateLabel(rate);
+      std::string label = FrameRateLabel(rate);
       std::string tip;
       if (rate == kAutomaticFrameRate) {
         tip = "60 as on the console if your display can show that evenly. If not, the nearest rate "
