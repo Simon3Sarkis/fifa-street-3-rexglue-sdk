@@ -4627,6 +4627,13 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
           uint32_t(offline_vertex_fetch_shader_ != nullptr);
       if (pixel_shader) {
         pixel_shader_modification.pixel.offline = 1;
+        // vulkan_offline_param_gen_variants: draws without pixel parameters, whose vertex shader
+        // writes every input of the pixel shader, take the translation without the per-draw
+        // branches for them.
+        pixel_shader_modification.pixel.offline_static_inputs =
+            uint32_t(pipeline_cache_->IsOfflineParamGenVariants() &&
+                     ps_param_gen_pos >= xenos::kMaxInterpolators &&
+                     !(pixel_shader_modification.pixel.interpolator_mask & ~vs_interpolator_mask));
       }
     }
 

@@ -113,6 +113,9 @@ class VulkanPipelineCache {
   // constants, so one translation serves every vertex layout a title rewrites its vertex shaders
   // for.
   bool IsOfflineVertexFetch() const { return offline_vertex_fetch_; }
+  // vulkan_offline_param_gen_variants: pixel shaders also have a translation without the
+  // per-draw pixel parameters, taken by draws that have none.
+  bool IsOfflineParamGenVariants() const { return offline_param_gen_variants_; }
   // The shader translated in place of a vertex shader (analyzed), or nullptr to translate it as
   // it is (no vertex fetches, too many, or relative destinations). Processor thread, or start.
   VulkanShader* GetOfflineVertexFetchTemplate(VulkanShader& vertex_shader,
@@ -525,6 +528,7 @@ class VulkanPipelineCache {
                                            size_t sampler_count);
   bool offline_ = false;
   bool offline_vertex_fetch_ = false;
+  bool offline_param_gen_variants_ = false;
   void WaitForOfflineShaderPreparedSlow(VulkanShader& shader);
   void OfflineBackgroundThread();
   void ShutdownOfflineBackground();
