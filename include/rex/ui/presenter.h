@@ -1102,6 +1102,8 @@ class Presenter {
   // GetLastGuestOutputPaintRect.
   mutable std::atomic<uint64_t> last_guest_output_paint_rect_{0};
   mutable std::mutex guest_frame_stats_mutex_;
+  // Adds a guest frame to the FPS statistics (guest_frame_stats_mutex_ held).
+  void RecordGuestFrameLocked();
   std::array<std::chrono::steady_clock::time_point, kGuestFrameTimestampCount>
       guest_frame_timestamps_{};
   size_t guest_frame_timestamp_next_ = 0;
