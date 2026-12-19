@@ -607,9 +607,10 @@ void SettingsModel::LoadFromSettings() {
   upscale_index_ = 0;
   fxaa_index_ = 0;
 
+  // Performance overlay: 0 off, 1 Basic (show_fps_counter_detail 0), 2 Advanced (1 or 2).
   fps_index_ = !Setting<bool>("show_fps_counter")
                    ? 0
-                   : 1 + std::clamp(Setting<int32_t>("show_fps_counter_detail"), 0, 2);
+                   : 1 + std::clamp(Setting<int32_t>("show_fps_counter_detail"), 0, 1);
 
   has_controls_ = rex::cvar::GetFlagInfo("hid_trigger_effect") != nullptr;
   if (has_controls_) {
@@ -1655,8 +1656,9 @@ std::vector<SettingsModel::Row> SettingsModel::Rows() const {
             : "Wider shapes show more of the pitch; the menus stay 16:9. Auto: your display's shape.",
         !(config_.in_game && config_.apply_aspect_ratio), std::move(aspects), AspectRow());
   }
-  add("Display", "fps_counter", "FPS counter", "Frames per second in the top right corner.",
-      false, {"Off", "FPS", "FPS + frame time", "Detailed"}, fps_index_);
+  add("Display", "fps_counter", "Performance overlay",
+      "Basic: frame rate. Advanced: also frame time, CPU, GPU, memory, temperatures and power.",
+      false, {"Off", "Basic", "Advanced"}, fps_index_);
 
   // Graphics.
   {
@@ -1793,7 +1795,7 @@ bool SettingsModel::Choose(std::string_view key, int index) {
     pick(row, int(aspect_rows_.size()));
     aspect_index_ = aspect_rows_[row];
   } else if (key == "fps_counter") {
-    pick(fps_index_, 4);
+    pick(fps_index_, 3);
     ApplyLive();
   } else if (key == "resolution") {
     if (index < 0 || index >= int(resolution_rows_.size())) {
@@ -2294,12 +2296,12 @@ void LauncherDialog::OnDraw(ImGuiIO& io) {
       }
     }
 
-    row_label("FPS counter", Applies::kNow);
+    row_label("Performance overlay", Applies::kNow);
     if (DrawCombo("##fps", fps_index_,
-                  {{"Off (original)", "No counter (F2 toggles it too)."},
-                   {"FPS", "Frames per second, top right."},
-                   {"FPS + frame time", "Also the time of the last frame, in ms."},
-                   {"Detailed", "Also the GPU wait and GPU time breakdown (for testing)."}},
+                  {{"Off (original)", "No overlay (F2 toggles it too)."},
+                   {"Basic", "Frames per second, in a corner the game's HUD doesn't use."},
+                   {"Advanced", "Also frame time and its graph, CPU and GPU use, temperature and "
+                                "power, RAM and VRAM."}},
                   true, field_w)) {
       ApplyLive();
     }
