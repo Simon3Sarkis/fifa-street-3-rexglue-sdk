@@ -80,6 +80,7 @@ class GraphicsSystem : public system::IGraphicsSystem {
 
   void SetInterruptCallback(uint32_t callback, uint32_t user_data) override;
   void DispatchInterruptCallback(uint32_t source, uint32_t cpu);
+  bool RequestContextReset() override;
 
   virtual void ClearCaches();
   virtual void InvalidateGpuMemory();

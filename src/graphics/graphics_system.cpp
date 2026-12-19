@@ -650,6 +650,10 @@ void GraphicsSystem::DispatchInterruptCallback(uint32_t source, uint32_t cpu) {
                                          rex::countof(args));
 }
 
+bool GraphicsSystem::RequestContextReset() {
+  return command_processor_ && command_processor_->RequestContextReset();
+}
+
 void GraphicsSystem::MarkVblank() {
   // TODO: Enable profiling once ported
   // SCOPE_profile_cpu_f("gpu");
