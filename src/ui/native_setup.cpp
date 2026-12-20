@@ -1176,10 +1176,14 @@ float SetupWindow::Draw(ID2D1RenderTarget* rt, bool measure) {
       const float top = y;
       float cy = y + 14.0f;
       const float text_w = inner_w - kButtonW - 12.0f;
-      Text(rt, measure, "Install location", f_body_.Get(), x0, cy, text_w, theme_.text, true);
-      Button(rt, measure, kChangeDir,
-             D2D1::RectF(kWidth - kMargin - kPad - kButtonW, cy + 2.0f, kWidth - kMargin - kPad, cy + 2.0f + kButtonH),
-             "Change...", false, true);
+      Text(rt, measure, options_.in_place ? "Installs here" : "Install location", f_body_.Get(), x0, cy, text_w,
+           theme_.text, true);
+      if (!options_.in_place) {
+        Button(rt, measure, kChangeDir,
+               D2D1::RectF(kWidth - kMargin - kPad - kButtonW, cy + 2.0f, kWidth - kMargin - kPad,
+                           cy + 2.0f + kButtonH),
+               "Change...", false, true);
+      }
       Text(rt, measure, rex::path_to_utf8(choices_.install_dir), f_small_.Get(), x0, cy + 21.0f, text_w,
            theme_.text2, true);
       cy += 44.0f;
@@ -1199,7 +1203,7 @@ float SetupWindow::Draw(ID2D1RenderTarget* rt, bool measure) {
       cards_now_.push_back({top, cy + 14.0f - top});
       y = cy + 14.0f + 6.0f;
     }
-    {
+    if (!options_.in_place) {
       const float top = y;
       float cy = y + 10.0f;
       Text(rt, measure, "Desktop shortcut", f_body_.Get(), x0, cy + 10.0f, inner_w - 120.0f, theme_.text, true);
@@ -1691,6 +1695,9 @@ void SetupWindow::OnClick(int id) {
     PickDisc(size_t(id - kBrowseFolder), true);
     return;
   }
+  if (options_.in_place && (id == kChangeDir || id == kToggleDesktop || id == kToggleStartMenu)) {
+    return;
+  }
   switch (id) {
     case kChangeDir:
       PickFolder();
@@ -1893,6 +1900,10 @@ Outcome SetupWindow::Run(Choices* chosen) {
   choices_.discs.resize(options_.discs.size());
   checks_.assign(options_.discs.size(), DiscCheck{});
   checked_.assign(options_.discs.size(), false);
+  if (options_.in_place) {
+    choices_.desktop_shortcut = false;
+    choices_.start_menu_shortcut = false;
+  }
   if (choices_.install_dir.empty()) {
     choices_.install_dir = options_.default_install_dir.empty()
                                ? KnownFolder(FOLDERID_UserProgramFiles) / fs::u8path(options_.game_name)
@@ -1915,7 +1926,7 @@ Outcome SetupWindow::Run(Choices* chosen) {
     for (size_t i = 0; i < options_.discs.size() && i < parts.size(); ++i) {
       choices_.discs[i] = fs::u8path(parts[i]);
     }
-    if (parts.size() > options_.discs.size() && !parts.back().empty()) {
+    if (parts.size() > options_.discs.size() && !parts.back().empty() && !options_.in_place) {
       choices_.install_dir = fs::u8path(parts.back());
     }
   }

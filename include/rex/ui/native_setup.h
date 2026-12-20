@@ -97,6 +97,9 @@ struct Options {
   bool run_at_once = false;
   // Done: close with kPlay at once (no Done page, no click), e.g. after a shader update at launch.
   bool play_when_done = false;
+  // Install where the program is (preset.install_dir), with no folder choice and no shortcuts: a copy that
+  // another program manages (RecompLauncher: RECOMPLAUNCHER set), which may not be copied elsewhere.
+  bool in_place = false;
   Choices preset;
 };
 
