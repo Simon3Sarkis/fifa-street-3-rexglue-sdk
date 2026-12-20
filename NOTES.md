@@ -9,7 +9,15 @@ pipeline while playing.
 Work folder `_shared\sdk-offline-shaders-work` (scripts, test copies, runs\, snaps\). All game folders only read.
 Queue: `run_locked.ps1` (wait file `_shared\locks\wait\sdk.txt`, one waiter at a time; `-Both` for timing).
 
-1. **Offline shader switches: done.** "Should a port turn them on" is in SDK-FIXES ~18:10; every game told. KC will
+1. **Offline shader switches: the "turn them on" line does not hold for a cold cache (KC, 18:5x, its NOTES 39).**
+   KC coldos1 (all three on, empty cache, tour_play, 4090, both slots) against coldday1 (all off): 40 hitches against
+   17, worst 1,513 ms (opening) and 822 ms (play); 90 "fragment shader library made while playing" (6.5 s in all,
+   24-199 ms each) against 7. Keys mostly ps mods 00064000... / 00060000... (e.g. vs 3D46D4B843BC1698/
+   00000040000000FF ps B8E56158A49812E4/00064000000000FF rpk 00000008, 186 ms). KC keeps them off. My KC / GRAW
+   numbers were warm runs. Not split by switch; the 0x40000 bit next to offline 0x20000 suggests the param_gen
+   variants the cold boot doesn't prepare (check: coldos1 with only param_gen_variants off). Logs: Knights
+   Contract\work\runs\coldos1.log, coldday1.log. Before the restart's first run: re-check the SDK-FIXES ~18:10 line.
+   (Earlier:) **Offline shader switches: done.** "Should a port turn them on" is in SDK-FIXES ~18:10; every game told. KC will
    merge up to 449baf3c and decide from its own cold run. Open: GRAW's match-load miss of stored pixel shader
    variants (59 libraries at the load); waits for GRAW's cold mp run with the 6c81b150 logs.
 2. **Hor+ by projection in VS constants (`wide_projection_vs`, branch wide-projection):**
