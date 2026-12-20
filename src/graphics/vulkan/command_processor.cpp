@@ -167,6 +167,11 @@ REXCVAR_DEFINE_BOOL(ui_wide_hud_by_origin, false, "GPU",
                     "its element's origin (the matrix's translation; HASH:e / :t / :s), not its own centre, "
                     "so the draws of one element (the letters of a text field) move together")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_STRING(ui_wide_hud_regions, "", "GPU",
+                      "Set by the game's code, not a setting: with ui_wide_hud, only draws wholly inside one of "
+                      "these parts of the 16:9 frame move, each to its side: 'L:x0,y0,x1,y1;R:...' in frame "
+                      "fractions (0,0 top left). Empty = by ui_wide_hud_zone")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_INT32(debug_log_ui_extents, 0, "GPU",
                      "Debugging: log the position extents of this many ui_squeeze_vs draws (vertex "
                      "binding 0's first attribute, with c0-c3)");
@@ -4615,32 +4620,49 @@ void VulkanCommandProcessor::PlaceUiDraw(const Shader& vertex_shader, char mode,
     return v;
   };
   // The draw's clip-space x range in the 16:9 frame.
-  float x0, x1;
-  bool has_extents = false;
+  float x0, x1, y0 = 0.0f, y1 = 0.0f;
+  bool has_extents = false, has_y_extents = false;
   {
     float lx0, lx1, ly0, ly1;
     if (!ReadUiExtents(vertex_shader, index_count, index_buffer_info, lx0, lx1, ly0, ly1)) {
       return;
     }
     float m_x, m_y, m_w;  // clip x = lx * m_x + ly * m_y + m_w
+    float n_x = 0.0f, n_y = 0.0f, n_w = 0.0f;  // clip y = lx * n_x + ly * n_y + n_w (e / t / p)
+    bool has_y = true;
     if (mode == 'e') {
       m_x = c(12 * 4 + 0);
       m_y = c(13 * 4 + 0);
       m_w = c(15 * 4 + 0);
+      n_x = c(12 * 4 + 1);
+      n_y = c(13 * 4 + 1);
+      n_w = c(15 * 4 + 1);
     } else if (mode == 't') {
       m_x = c(0);
       m_y = c(4);
       m_w = c(12);
+      n_x = c(1);
+      n_y = c(5);
+      n_w = c(13);
     } else if (mode == 's') {
       m_x = c(0);
       m_y = c(1);
       m_w = c(3);
+      has_y = false;
     } else if (mode == 'p') {
       m_x = 1.0f;  // positions already in clip space
       m_y = 0.0f;
       m_w = 0.0f;
+      n_y = 1.0f;
     } else {
       return;
+    }
+    if (has_y) {
+      const float ys[4] = {lx0 * n_x + ly0 * n_y + n_w, lx1 * n_x + ly0 * n_y + n_w,
+                           lx0 * n_x + ly1 * n_y + n_w, lx1 * n_x + ly1 * n_y + n_w};
+      y0 = std::min(std::min(ys[0], ys[1]), std::min(ys[2], ys[3]));
+      y1 = std::max(std::max(ys[0], ys[1]), std::max(ys[2], ys[3]));
+      has_y_extents = std::isfinite(y0) && std::isfinite(y1);
     }
     const float xs[4] = {lx0 * m_x + ly0 * m_y + m_w, lx1 * m_x + ly0 * m_y + m_w,
                          lx0 * m_x + ly1 * m_y + m_w, lx1 * m_x + ly1 * m_y + m_w};
@@ -4666,6 +4688,48 @@ void VulkanCommandProcessor::PlaceUiDraw(const Shader& vertex_shader, char mode,
       b = 1.0f - a;
       return;
     }
+  }
+  if (hud && !REXCVAR_GET(ui_wide_hud_regions).empty()) {
+    // Frame fractions (0,0 top left) of the draw; clip y is up.
+    if (!has_extents || !has_y_extents) {
+      return;
+    }
+    const float fx0 = (x0 + 1.0f) * 0.5f, fx1 = (x1 + 1.0f) * 0.5f;
+    const float fy0 = (1.0f - y1) * 0.5f, fy1 = (1.0f - y0) * 0.5f;
+    static std::string parsed_from;
+    struct Region {
+      char side;
+      float x0, y0, x1, y1;
+    };
+    static std::vector<Region> regions;
+    const std::string& list = REXCVAR_GET(ui_wide_hud_regions);
+    if (list != parsed_from) {
+      parsed_from = list;
+      regions.clear();
+      size_t start = 0;
+      while (start < list.size()) {
+        size_t end = list.find(';', start);
+        if (end == std::string::npos) {
+          end = list.size();
+        }
+        const std::string item = list.substr(start, end - start);
+        Region r{};
+        if (item.size() > 2 && item[1] == ':' &&
+            std::sscanf(item.c_str() + 2, "%f,%f,%f,%f", &r.x0, &r.y0, &r.x1, &r.y1) == 4) {
+          r.side = item[0];
+          regions.push_back(r);
+        }
+        start = end + 1;
+      }
+    }
+    constexpr float kSlack = 0.003f;
+    for (const Region& r : regions) {
+      if (fx0 >= r.x0 - kSlack && fx1 <= r.x1 + kSlack && fy0 >= r.y0 - kSlack && fy1 <= r.y1 + kSlack) {
+        b = r.side == 'L' ? squeeze - 1.0f : (r.side == 'R' ? 1.0f - squeeze : 0.0f);
+        return;
+      }
+    }
+    return;
   }
   if (hud) {
     float centre = (x0 + x1) * 0.5f;
