@@ -76,7 +76,17 @@ Queue: `run_locked.ps1` (wait file `_shared\locks\wait\sdk.txt`, one waiter at a
      0002400000010001 and /0002400000000001 (8 each); at Training's first frame (193.5 / 160.7 ms) vs 4174C674 with
      ps 3445071A/0002400000000003 gs 0 (63 ms), vs 7F2F85DF without ps (33 ms), fragment 3445071A/0002000000000003
      (24 ms). So gs 3 (point sprite / rect list) pre-raster libraries and early-hint variants of stored pixel shaders
-     aren't prepared at boot. Logs GRAW\work\runs\cold6_train.log, cold6_miss.log; its cold mp lines to follow.
+     aren't prepared at boot. Logs GRAW\work\runs\cold6_train.log, cold6_miss.log.
+   - GRAW cold mp at defaults (cold6_mp, graw 7efeacb1, Setup Equipment confirmed): 976 libraries / 154 shaders in
+     11.4 s; 21 made while playing (2,011 ms), 7 waits. Match load (1,117 ms frame): fragment 29171ADD/
+     000240007FFC7FFF 224 ms, C9437C62/00024000FFF0FFFF 280, 2447DB28/00024000FFF0FFFF 198; 915F2527/
+     000200000078007F pre-raster 152 + fragment 97. In play (184 + 310 ms frames at its start, 317 ms later):
+     CCC7B478/00024000FFF0FFFF 169, 8FC74FB2/000240003FFC3FFF 169, AC934997/000240007FFC7FFF 199, BE0D67AF/
+     00024000FFF0FFFF 299, EDADD591/00024000FFF0FFFF 302. Before the lobby: vs 8213724E with ps E4F08314/
+     0002400000000003 (pre-raster 50, fragment 25 / 28 with /0002000000000003), 502 and 523 ms frames. So the misses
+     are early-hint (0x4000) variants with full interpolator masks (FFFF / 7FFF / 3FFF and centroid FFF0 / 7FFC /
+     3FFC), the masks the boot's patterns don't cover. Log GRAW\work\runs\cold6_mp.log. GRAW will run 6c81b150's
+     "other libraries" lines once it has a merge it can build (told how to resolve it itself).
 4. Branch state: offline-shaders, perf-overlay, forza3-squeeze-y, wide-projection pushed; graw-offline-test,
    kc-offline-test, graw2-cp local test merges only.
 
