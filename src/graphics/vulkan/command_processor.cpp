@@ -194,16 +194,17 @@ REXCVAR_DEFINE_BOOL(vulkan_memexport_barrier_elision, false, "GPU/Vulkan",
 REXCVAR_DEFINE_INT32(debug_log_barrier_pass_ends_remaining, 0, "GPU/Debug",
                      "Log this many render pass ends caused by barriers other than shared memory "
                      "ones (buffers, image layouts and access masks)");
-REXCVAR_DEFINE_BOOL(gpu_skip_unchanged_fetch_constant_writes, false, "GPU/Vulkan",
+REXCVAR_DEFINE_BOOL(gpu_skip_unchanged_fetch_constant_writes, true, "GPU/Vulkan",
                     "Don't invalidate texture bindings, the fetch constant buffer and vertex buffer "
                     "residency when the guest rewrites a fetch constant with the value it already "
-                    "has")
+                    "has. Default on for Knights Contract (same switch as Top Spin 3 / Forza 3)")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
-REXCVAR_DEFINE_BOOL(gpu_fast_state_register_writes, false, "GPU/Vulkan",
+REXCVAR_DEFINE_BOOL(gpu_fast_state_register_writes, true, "GPU/Vulkan",
                     "Store runs and single writes of plain state registers (not shader float, bool, "
                     "loop or fetch constants, and not the scratch, COHER or gamma ramp LUT registers) "
                     "straight into the register file, instead of through the per-register checks in "
-                    "CommandProcessor::WriteRegister")
+                    "CommandProcessor::WriteRegister. Default on for Knights Contract (same switch "
+                    "as Top Spin 3 / Forza 3)")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_INT32(debug_log_frame_timing, 0, "GPU/Debug",
                      "Log this many frames' timing: '[frame cpu]' (swap interval, command processor "
@@ -232,21 +233,24 @@ REXCVAR_DEFINE_BOOL(vulkan_skip_inert_no_pixel_draws, false, "GPU/Vulkan",
                     "occlusion side effects")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
-REXCVAR_DEFINE_BOOL(vulkan_reuse_transient_texture_descriptors, false, "GPU/Vulkan",
+REXCVAR_DEFINE_BOOL(vulkan_reuse_transient_texture_descriptors, true, "GPU/Vulkan",
                     "Reuse texture/sampler descriptor sets within a frame when the bindings are "
-                    "unchanged instead of allocating and writing new ones for every draw")
+                    "unchanged instead of allocating and writing new ones for every draw. Default "
+                    "on for Knights Contract (same switch as Top Spin 3 / Forza 3)")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
-REXCVAR_DEFINE_BOOL(vulkan_push_constants_descriptors, false, "GPU/Vulkan",
+REXCVAR_DEFINE_BOOL(vulkan_push_constants_descriptors, true, "GPU/Vulkan",
                     "Use VK_KHR_push_descriptor for the guest constant buffer descriptor set "
                     "instead of allocating and writing a transient descriptor set whenever "
-                    "constants change (requires driver support; applied at startup)");
+                    "constants change (requires driver support; applied at startup; default on "
+                    "for Knights Contract, same switch as Top Spin 3 / Forza 3)");
 
-REXCVAR_DEFINE_BOOL(vulkan_reuse_unchanged_draw_bindings, false, "GPU/Vulkan",
+REXCVAR_DEFINE_BOOL(vulkan_reuse_unchanged_draw_bindings, true, "GPU/Vulkan",
                     "Skip the per-draw sampler cache walks and texture descriptor "
                     "gathering/hashing entirely when the previous draw in the same submission "
                     "used the same shaders with identical sampler parameters and texture "
-                    "binding views")
+                    "binding views. Default on for Knights Contract (same switch as Top Spin 3 / "
+                    "Forza 3)")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
 REXCVAR_DEFINE_BOOL(vulkan_gpu_timestamp_buckets, false, "GPU/Vulkan",

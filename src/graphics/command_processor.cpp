@@ -51,10 +51,11 @@
 #include <rex/thread.h>
 
 REXCVAR_DEFINE_BOOL(vsync, false, "GPU", "Enable vertical sync");
-REXCVAR_DEFINE_BOOL(gpu_batch_type0_writes, false, "GPU",
+REXCVAR_DEFINE_BOOL(gpu_batch_type0_writes, true, "GPU",
                     "Type-0 packets that write a run of registers go through WriteRegistersFromMem (the "
                     "backend's batched path: shader constants copied at once, one invalidation per run) "
-                    "instead of one WriteRegister call per register");
+                    "instead of one WriteRegister call per register. Default on for Knights Contract "
+                    "(same switch as Top Spin 3 / Forza 3)");
 
 REXCVAR_DEFINE_INT32(wait_reg_mem_spin_us, 2000, "GPU",
                      "WAIT_REG_MEM: poll with yields for this long before sleeping between polls "
