@@ -62,6 +62,9 @@ namespace rex::graphics {
 void DrawExtentEstimator::PositionYExportSink::Export(ucode::ExportRegister export_register,
                                                       const float* value, uint32_t value_mask) {
   if (export_register == ucode::ExportRegister::kVSPosition) {
+    if (value_mask & 0b0001) {
+      position_x_ = value[0];
+    }
     if (value_mask & 0b0010) {
       position_y_ = value[1];
     }
@@ -248,6 +251,105 @@ uint32_t DrawExtentEstimator::EstimateVertexMaxY(const Shader& vertex_shader) {
   return (uint32_t(std::max(int32_t(0), max_y_24p8)) +
           ((rb_surface_info.msaa_samples == xenos::MsaaSamples::k1X) ? 127 : 255)) >>
          8;
+}
+
+bool DrawExtentEstimator::EstimateRectangleListBounds(const Shader& vertex_shader, float& x0, float& y0,
+                                                      float& x1, float& y1) {
+  const RegisterFile& regs = register_file_;
+  auto vgt_draw_initiator = regs.Get<reg::VGT_DRAW_INITIATOR>();
+  if (vgt_draw_initiator.prim_type != xenos::PrimitiveType::kRectangleList ||
+      vgt_draw_initiator.num_indices != 3 ||
+      (vgt_draw_initiator.source_select != xenos::SourceSelect::kDMA &&
+       vgt_draw_initiator.source_select != xenos::SourceSelect::kAutoIndex)) {
+    return false;
+  }
+  if (vertex_shader.type() != xenos::ShaderType::kVertex || !vertex_shader.is_ucode_analyzed() ||
+      !ShaderInterpreter::CanInterpretShader(vertex_shader)) {
+    return false;
+  }
+  auto vgt_dma_size = regs.Get<reg::VGT_DMA_SIZE>();
+  const uint8_t* index_buffer = nullptr;
+  xenos::Endian index_endian = vgt_dma_size.swap_mode;
+  const bool index_16 = vgt_draw_initiator.index_size == xenos::IndexFormat::kInt16;
+  if (vgt_draw_initiator.source_select == xenos::SourceSelect::kDMA) {
+    if (vgt_dma_size.num_words < 3) {
+      return false;
+    }
+    uint32_t index_buffer_base = regs[XE_GPU_REG_VGT_DMA_BASE];
+    if (index_16) {
+      if (index_endian == xenos::Endian::k8in32) {
+        index_endian = xenos::Endian::k8in16;
+      } else if (index_endian == xenos::Endian::k16in32) {
+        index_endian = xenos::Endian::kNone;
+      }
+      index_buffer_base &= ~uint32_t(1);
+    } else {
+      index_buffer_base &= ~uint32_t(3);
+    }
+    index_buffer = static_cast<const uint8_t*>(memory_.TranslatePhysical(index_buffer_base));
+  }
+  auto pa_su_sc_mode_cntl = regs.Get<reg::PA_SU_SC_MODE_CNTL>();
+  uint32_t index_offset = regs.Get<reg::VGT_INDX_OFFSET>().indx_offset;
+  uint32_t min_index = regs.Get<reg::VGT_MIN_VTX_INDX>().min_indx;
+  uint32_t max_index = regs.Get<reg::VGT_MAX_VTX_INDX>().max_indx;
+  auto vte = regs.Get<reg::PA_CL_VTE_CNTL>();
+  const float scale_x = vte.vport_x_scale_ena ? regs.Get<float>(XE_GPU_REG_PA_CL_VPORT_XSCALE) : 1.0f;
+  const float scale_y = vte.vport_y_scale_ena ? regs.Get<float>(XE_GPU_REG_PA_CL_VPORT_YSCALE) : 1.0f;
+  float offset_x = vte.vport_x_offset_ena ? regs.Get<float>(XE_GPU_REG_PA_CL_VPORT_XOFFSET) : 0.0f;
+  float offset_y = vte.vport_y_offset_ena ? regs.Get<float>(XE_GPU_REG_PA_CL_VPORT_YOFFSET) : 0.0f;
+  if (regs.Get<reg::PA_SU_VTX_CNTL>().pix_center == xenos::PixelCenter::kD3DZero) {
+    offset_x += 0.5f;
+    offset_y += 0.5f;
+  }
+  if (pa_su_sc_mode_cntl.vtx_window_offset_enable) {
+    auto window_offset = regs.Get<reg::PA_SC_WINDOW_OFFSET>();
+    offset_x += float(window_offset.window_x_offset);
+    offset_y += float(window_offset.window_y_offset);
+  }
+  x0 = y0 = FLT_MAX;
+  x1 = y1 = -FLT_MAX;
+  shader_interpreter_.SetShader(vertex_shader);
+  PositionYExportSink sink;
+  shader_interpreter_.SetExportSink(&sink);
+  bool ok = true;
+  for (uint32_t i = 0; i < 3 && ok; ++i) {
+    uint32_t vertex_index = i;
+    if (index_buffer) {
+      vertex_index = index_16 ? uint32_t(reinterpret_cast<const uint16_t*>(index_buffer)[i])
+                              : reinterpret_cast<const uint32_t*>(index_buffer)[i];
+      vertex_index = xenos::GpuSwap(vertex_index, index_endian) & 0xFFFFFF;
+    }
+    vertex_index = std::min(max_index, std::max(min_index, (vertex_index + index_offset) & 0xFFFFFF));
+    sink.Reset();
+    shader_interpreter_.temp_registers()[0] = float(vertex_index);
+    shader_interpreter_.Execute();
+    if ((sink.vertex_kill().has_value() && (sink.vertex_kill().value() & ~(UINT32_C(1) << 31))) ||
+        !sink.position_x().has_value() || !sink.position_y().has_value()) {
+      ok = false;
+      break;
+    }
+    float x = sink.position_x().value(), y = sink.position_y().value();
+    if (!vte.vtx_xy_fmt) {
+      if (!sink.position_w().has_value() || !(sink.position_w().value() > 0.0f)) {
+        ok = false;
+        break;
+      }
+      x /= sink.position_w().value();
+      y /= sink.position_w().value();
+    }
+    x = x * scale_x + offset_x;
+    y = y * scale_y + offset_y;
+    if (!(x == x) || !(y == y)) {
+      ok = false;
+      break;
+    }
+    x0 = std::min(x0, x);
+    x1 = std::max(x1, x);
+    y0 = std::min(y0, y);
+    y1 = std::max(y1, y);
+  }
+  shader_interpreter_.SetExportSink(nullptr);
+  return ok;
 }
 
 uint32_t DrawExtentEstimator::EstimateMaxY(bool try_to_estimate_vertex_max_y,

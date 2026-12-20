@@ -698,7 +698,7 @@ bool RenderTargetCache::Update(bool is_rasterization_done,
     if (!interlock_barrier_only && REXCVAR_GET(rt_skip_overwritten_transfers) &&
         !last_update_transfers_[rt_bit_index].empty() &&
         DrawOverwritesRange(rt_keys[rt_bit_index], rt_bit_index, last_update_transfers_[rt_bit_index],
-                            normalized_depth_control, normalized_color_mask)) {
+                            normalized_depth_control, normalized_color_mask, vertex_shader)) {
       static uint32_t skipped = 0;
       if ((++skipped & 1023) == 1) {
         REXGPU_INFO("rt_skip_overwritten_transfers: {} copies skipped so far (slot {})", skipped, rt_bit_index);
@@ -1297,7 +1297,7 @@ bool RenderTargetCache::WouldOwnershipChangeRequireTransfers(RenderTargetKey des
 bool RenderTargetCache::DrawOverwritesRange(RenderTargetKey key, uint32_t rt_bit_index,
                                             const std::vector<Transfer>& transfers,
                                             reg::RB_DEPTHCONTROL depth_control,
-                                            uint32_t color_mask) const {
+                                            uint32_t color_mask, const Shader& vertex_shader) {
   const RegisterFile& regs = register_file();
   static int32_t rejects_logged = 0;
   auto Reject = [&](int reason) {
@@ -1344,32 +1344,21 @@ bool RenderTargetCache::DrawOverwritesRange(RenderTargetKey key, uint32_t rt_bit
   const float need_x1 = float((key.pitch_tiles_at_32bpp * xenos::kEdramTileWidthSamples) >> msaa_x_log2);
   const float need_y0 = float((row_first * xenos::kEdramTileHeightSamples) >> msaa_y_log2);
   const float need_y1 = float((row_end * xenos::kEdramTileHeightSamples) >> msaa_y_log2);
-  // The viewport (the clear rectangle's vertices are -1...1 in it) and the scissor must both cover it.
-  auto vte = regs.Get<reg::PA_CL_VTE_CNTL>();
-  if (!vte.vport_x_scale_ena || !vte.vport_y_scale_ena || !vte.vport_x_offset_ena ||
-      !vte.vport_y_offset_ena) {
+  // What the clear rectangle covers: its 3 vertices run on the CPU (the game's clears pass pixel
+  // positions with the viewport transform off).
+  float rx0, ry0, rx1, ry1;
+  if (!draw_extent_estimator_.EstimateRectangleListBounds(vertex_shader, rx0, ry0, rx1, ry1)) {
     return Reject(6);
   }
-  float add_x = 0.0f, add_y = 0.0f;
-  if (regs.Get<reg::PA_SU_SC_MODE_CNTL>().vtx_window_offset_enable) {
-    auto window_offset = regs.Get<reg::PA_SC_WINDOW_OFFSET>();
-    add_x = float(window_offset.window_x_offset);
-    add_y = float(window_offset.window_y_offset);
-  }
-  const float sx = std::abs(regs.Get<float>(XE_GPU_REG_PA_CL_VPORT_XSCALE));
-  const float sy = std::abs(regs.Get<float>(XE_GPU_REG_PA_CL_VPORT_YSCALE));
-  const float ox = regs.Get<float>(XE_GPU_REG_PA_CL_VPORT_XOFFSET) + add_x;
-  const float oy = regs.Get<float>(XE_GPU_REG_PA_CL_VPORT_YOFFSET) + add_y;
-  if (ox - sx > 0.5f || ox + sx < need_x1 - 0.5f || oy - sy > need_y0 + 0.5f || oy + sy < need_y1 - 0.5f) {
+  if (rx0 > 0.5f || rx1 < need_x1 - 0.5f || ry0 > need_y0 + 0.5f || ry1 < need_y1 - 0.5f) {
+    if (rejects_logged < REXCVAR_GET(log_rt_transfers)) {
+      REXGPU_INFO("rt_skip_overwritten_transfers: slot {} rect {},{}..{},{} need x 0..{} y {}..{}", rt_bit_index,
+                  rx0, ry0, rx1, ry1, need_x1, need_y0, need_y1);
+    }
     return Reject(7);
   }
   draw_util::Scissor scissor;
   draw_util::GetScissor(regs, scissor);
-  if (rejects_logged < REXCVAR_GET(log_rt_transfers)) {
-    REXGPU_INFO("rt_skip_overwritten_transfers: slot {} viewport x {}+-{} y {}+-{} need x 0..{} y {}..{} scissor {}x{} at {},{}",
-                rt_bit_index, ox, sx, oy, sy, need_x1, need_y0, need_y1, scissor.extent[0], scissor.extent[1],
-                scissor.offset[0], scissor.offset[1]);
-  }
   if (scissor.offset[0] > 0 || scissor.offset[1] > uint32_t(need_y0) ||
       float(scissor.offset[0] + scissor.extent[0]) < need_x1 ||
       float(scissor.offset[1] + scissor.extent[1]) < need_y1) {
