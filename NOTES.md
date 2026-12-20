@@ -87,6 +87,9 @@ Queue: `run_locked.ps1` (wait file `_shared\locks\wait\sdk.txt`, one waiter at a
      are early-hint (0x4000) variants with full interpolator masks (FFFF / 7FFF / 3FFF and centroid FFF0 / 7FFC /
      3FFC), the masks the boot's patterns don't cover. Log GRAW\work\runs\cold6_mp.log. GRAW will run 6c81b150's
      "other libraries" lines once it has a merge it can build (told how to resolve it itself).
+   - GRAW merged origin/offline-shaders into its SDK graw branch itself (local 314021f8, both cvar lists kept,
+     builds; not pushed yet). Its cold mp run with the 6c81b150 logging, switches at defaults, is queued (cold7); it
+     will send the "other libraries" lines for C9437C62 / 29171ADD / 915F2527 and the in-play misses.
 4. Branch state: offline-shaders, perf-overlay, forza3-squeeze-y, wide-projection pushed; graw-offline-test,
    kc-offline-test, graw2-cp local test merges only.
 
