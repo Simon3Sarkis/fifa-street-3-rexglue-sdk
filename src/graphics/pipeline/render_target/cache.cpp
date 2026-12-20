@@ -1134,6 +1134,18 @@ bool RenderTargetCache::PrepareHostRenderTargetsResolveClear(
     ChangeOwnership(color_render_target_key, color_clear_start_tiles_base_relative,
                     color_clear_length_tiles, &color_transfers_out, &clear_rectangle);
   }
+  static int32_t clears_logged = 0;
+  if (clears_logged < REXCVAR_GET(log_rt_transfers)) {
+    ++clears_logged;
+    REXGPU_INFO("rt resolve clear: depth {} tiles +{} len {} ({} transfers), color {} tiles +{} len {} ({} transfers), "
+                "rect {}x{} at {},{}",
+                depth_render_target ? depth_render_target_key.GetDebugName() : std::string("-"),
+                depth_clear_start_tiles_base_relative, depth_clear_length_tiles, depth_transfers_out.size(),
+                color_render_target ? color_render_target_key.GetDebugName() : std::string("-"),
+                color_clear_start_tiles_base_relative, color_clear_length_tiles, color_transfers_out.size(),
+                clear_rectangle.width_pixels, clear_rectangle.height_pixels, clear_rectangle.x_pixels,
+                clear_rectangle.y_pixels);
+  }
   return true;
 }
 
