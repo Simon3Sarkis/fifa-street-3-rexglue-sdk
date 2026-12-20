@@ -1287,18 +1287,26 @@ bool RenderTargetCache::DrawOverwritesRange(RenderTargetKey key, uint32_t rt_bit
                                             reg::RB_DEPTHCONTROL depth_control,
                                             uint32_t color_mask) const {
   const RegisterFile& regs = register_file();
+  static int32_t rejects_logged = 0;
+  auto Reject = [&](int reason) {
+    if (rejects_logged < REXCVAR_GET(log_rt_transfers)) {
+      ++rejects_logged;
+      REXGPU_INFO("rt_skip_overwritten_transfers: slot {} not skipped, check {}", rt_bit_index, reason);
+    }
+    return false;
+  };
   auto initiator = regs.Get<reg::VGT_DRAW_INITIATOR>();
   if (initiator.prim_type != xenos::PrimitiveType::kRectangleList || initiator.num_indices != 3) {
-    return false;
+    return Reject(1);
   }
   if (rt_bit_index) {
     if (((color_mask >> (4 * (rt_bit_index - 1))) & 0xF) != 0xF ||
         regs.Get<reg::RB_BLENDCONTROL>(reg::RB_BLENDCONTROL::rt_register_indices[rt_bit_index - 1]).value !=
             0x00010001) {
-      return false;
+      return Reject(2);
     }
     if (regs.Get<reg::RB_COLORCONTROL>().alpha_test_enable) {
-      return false;
+      return Reject(3);
     }
   } else {
     if (!depth_control.z_enable || !depth_control.z_write_enable ||
@@ -1306,14 +1314,14 @@ bool RenderTargetCache::DrawOverwritesRange(RenderTargetKey key, uint32_t rt_bit
         depth_control.stencilfunc != xenos::CompareFunction::kAlways ||
         depth_control.stencilzpass != xenos::StencilOp::kReplace ||
         regs.Get<reg::RB_STENCILREFMASK>().stencilwritemask != 0xFF) {
-      return false;
+      return Reject(4);
     }
   }
   // The range copied, in guest pixels of this render target.
   const uint32_t msaa_x_log2 = uint32_t(key.msaa_samples >= xenos::MsaaSamples::k4X);
   const uint32_t msaa_y_log2 = uint32_t(key.msaa_samples >= xenos::MsaaSamples::k2X);
   const uint32_t pitch_tiles = key.GetPitchTiles();
-  if (!pitch_tiles) return false;
+  if (!pitch_tiles) return Reject(5);
   uint32_t start = UINT32_MAX, end = 0;
   for (const Transfer& t : transfers) {
     start = std::min(start, t.start_tiles);
@@ -1328,7 +1336,7 @@ bool RenderTargetCache::DrawOverwritesRange(RenderTargetKey key, uint32_t rt_bit
   auto vte = regs.Get<reg::PA_CL_VTE_CNTL>();
   if (!vte.vport_x_scale_ena || !vte.vport_y_scale_ena || !vte.vport_x_offset_ena ||
       !vte.vport_y_offset_ena) {
-    return false;
+    return Reject(6);
   }
   float add_x = 0.0f, add_y = 0.0f;
   if (regs.Get<reg::PA_SU_SC_MODE_CNTL>().vtx_window_offset_enable) {
@@ -1341,14 +1349,19 @@ bool RenderTargetCache::DrawOverwritesRange(RenderTargetKey key, uint32_t rt_bit
   const float ox = regs.Get<float>(XE_GPU_REG_PA_CL_VPORT_XOFFSET) + add_x;
   const float oy = regs.Get<float>(XE_GPU_REG_PA_CL_VPORT_YOFFSET) + add_y;
   if (ox - sx > 0.5f || ox + sx < need_x1 - 0.5f || oy - sy > need_y0 + 0.5f || oy + sy < need_y1 - 0.5f) {
-    return false;
+    return Reject(7);
   }
   draw_util::Scissor scissor;
   draw_util::GetScissor(regs, scissor);
+  if (rejects_logged < REXCVAR_GET(log_rt_transfers)) {
+    REXGPU_INFO("rt_skip_overwritten_transfers: slot {} viewport x {}+-{} y {}+-{} need x 0..{} y {}..{} scissor {}x{} at {},{}",
+                rt_bit_index, ox, sx, oy, sy, need_x1, need_y0, need_y1, scissor.extent[0], scissor.extent[1],
+                scissor.offset[0], scissor.offset[1]);
+  }
   if (scissor.offset[0] > 0 || scissor.offset[1] > uint32_t(need_y0) ||
       float(scissor.offset[0] + scissor.extent[0]) < need_x1 ||
       float(scissor.offset[1] + scissor.extent[1]) < need_y1) {
-    return false;
+    return Reject(8);
   }
   return true;
 }
