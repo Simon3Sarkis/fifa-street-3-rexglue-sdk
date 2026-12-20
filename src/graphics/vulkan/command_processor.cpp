@@ -174,7 +174,8 @@ REXCVAR_DEFINE_STRING(ui_wide_hud_regions, "", "GPU",
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_INT32(debug_log_ui_extents, 0, "GPU",
                      "Debugging: log the position extents of this many ui_squeeze_vs draws (vertex "
-                     "binding 0's first attribute, with c0-c3)");
+                     "binding 0's first attribute, with c0-c3)")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_DOUBLE(ui_squeeze_x, 1.0, "GPU",
                       "Set by the game's code, not a setting: width factor for the draws of "
                       "ui_squeeze_vs around their viewport's centre (1 = as the game draws them; a "
@@ -4763,6 +4764,14 @@ void VulkanCommandProcessor::LogUiExtents(const Shader& vertex_shader, uint32_t 
     std::memcpy(&v, &r[XE_GPU_REG_SHADER_CONSTANT_000_X + i], 4);
     return v;
   };
+  {
+    // For :t (row matrix in c0-c3): the draw's box in frame fractions (0,0 top left).
+    const float xs[2] = {min_x * c(0) + min_y * c(4) + c(12), max_x * c(0) + max_y * c(4) + c(12)};
+    const float ys[2] = {min_x * c(1) + min_y * c(5) + c(13), max_x * c(1) + max_y * c(5) + c(13)};
+    REXGPU_INFO("[ui box] vs={:016X} n={} frame x {:.3f}..{:.3f} y {:.3f}..{:.3f}", vertex_shader.ucode_data_hash(),
+                index_count, (std::min(xs[0], xs[1]) + 1) * 0.5f, (std::max(xs[0], xs[1]) + 1) * 0.5f,
+                (1 - std::max(ys[0], ys[1])) * 0.5f, (1 - std::min(ys[0], ys[1])) * 0.5f);
+  }
   REXGPU_INFO("[ui extents] vs={:016X} n={} x {:.2f}..{:.2f} y {:.2f}..{:.2f} | c0 {:.5f} {:.5f} {:.5f} {:.5f} "
               "| c12.x {:.5f} c13.x {:.5f} c15 {:.5f} {:.5f} | c1.x {:.5f} c3.x {:.5f} c3.y {:.5f}",
               vertex_shader.ucode_data_hash(), index_count, min_x, max_x, min_y, max_y, c(0), c(1), c(2), c(3),
