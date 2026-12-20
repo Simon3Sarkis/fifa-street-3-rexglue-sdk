@@ -28,6 +28,10 @@
 #include <rex/logging.h>
 #include <rex/math.h>
 
+REXCVAR_DEFINE_BOOL(rt_skip_overwritten_transfers, false, "GPU",
+                    "Host render targets: skip an ownership transfer (copy) when the draw that needs it is a "
+                    "clear that overwrites the whole copied range (a 3-vertex rectangle list, all colour channels "
+                    "without blending / depth and stencil always replaced, viewport and scissor over the range)");
 REXCVAR_DEFINE_INT32(log_rt_transfers, 0, "GPU",
                      "Debug: log this many render target ownership transfers (destination, tile range, "
                      "source), to see why the host render target path copies (0 = off)");
@@ -691,6 +695,16 @@ bool RenderTargetCache::Update(bool is_rasterization_done,
     uint32_t rt_bit_index = rt_base_index.second;
     ChangeOwnership(rt_keys[rt_bit_index], 0, rt_lengths_tiles[i],
                     interlock_barrier_only ? nullptr : &last_update_transfers_[rt_bit_index]);
+    if (!interlock_barrier_only && REXCVAR_GET(rt_skip_overwritten_transfers) &&
+        !last_update_transfers_[rt_bit_index].empty() &&
+        DrawOverwritesRange(rt_keys[rt_bit_index], rt_bit_index, last_update_transfers_[rt_bit_index],
+                            normalized_depth_control, normalized_color_mask)) {
+      static uint32_t skipped = 0;
+      if ((++skipped & 1023) == 1) {
+        REXGPU_INFO("rt_skip_overwritten_transfers: {} copies skipped so far (slot {})", skipped, rt_bit_index);
+      }
+      last_update_transfers_[rt_bit_index].clear();
+    }
     static int32_t transfers_logged = 0;
     if (!interlock_barrier_only && transfers_logged < REXCVAR_GET(log_rt_transfers) &&
         !last_update_transfers_[rt_bit_index].empty()) {
@@ -1278,6 +1292,77 @@ bool RenderTargetCache::WouldOwnershipChangeRequireTransfers(RenderTargetKey des
     }
   }
   return false;
+}
+
+bool RenderTargetCache::DrawOverwritesRange(RenderTargetKey key, uint32_t rt_bit_index,
+                                            const std::vector<Transfer>& transfers,
+                                            reg::RB_DEPTHCONTROL depth_control,
+                                            uint32_t color_mask) const {
+  const RegisterFile& regs = register_file();
+  auto initiator = regs.Get<reg::VGT_DRAW_INITIATOR>();
+  if (initiator.prim_type != xenos::PrimitiveType::kRectangleList || initiator.num_indices != 3) {
+    return false;
+  }
+  if (rt_bit_index) {
+    if (((color_mask >> (4 * (rt_bit_index - 1))) & 0xF) != 0xF ||
+        regs.Get<reg::RB_BLENDCONTROL>(reg::RB_BLENDCONTROL::rt_register_indices[rt_bit_index - 1]).value !=
+            0x00010001) {
+      return false;
+    }
+    if (regs.Get<reg::RB_COLORCONTROL>().alpha_test_enable) {
+      return false;
+    }
+  } else {
+    if (!depth_control.z_enable || !depth_control.z_write_enable ||
+        depth_control.zfunc != xenos::CompareFunction::kAlways || !depth_control.stencil_enable ||
+        depth_control.stencilfunc != xenos::CompareFunction::kAlways ||
+        depth_control.stencilzpass != xenos::StencilOp::kReplace ||
+        regs.Get<reg::RB_STENCILREFMASK>().stencilwritemask != 0xFF) {
+      return false;
+    }
+  }
+  // The range copied, in guest pixels of this render target.
+  const uint32_t msaa_x_log2 = uint32_t(key.msaa_samples >= xenos::MsaaSamples::k4X);
+  const uint32_t msaa_y_log2 = uint32_t(key.msaa_samples >= xenos::MsaaSamples::k2X);
+  const uint32_t pitch_tiles = key.GetPitchTiles();
+  if (!pitch_tiles) return false;
+  uint32_t start = UINT32_MAX, end = 0;
+  for (const Transfer& t : transfers) {
+    start = std::min(start, t.start_tiles);
+    end = std::max(end, t.end_tiles);
+  }
+  const uint32_t row_first = (start - key.base_tiles) / pitch_tiles;
+  const uint32_t row_end = (end - key.base_tiles + pitch_tiles - 1) / pitch_tiles;
+  const float need_x1 = float((key.pitch_tiles_at_32bpp * xenos::kEdramTileWidthSamples) >> msaa_x_log2);
+  const float need_y0 = float((row_first * xenos::kEdramTileHeightSamples) >> msaa_y_log2);
+  const float need_y1 = float((row_end * xenos::kEdramTileHeightSamples) >> msaa_y_log2);
+  // The viewport (the clear rectangle's vertices are -1...1 in it) and the scissor must both cover it.
+  auto vte = regs.Get<reg::PA_CL_VTE_CNTL>();
+  if (!vte.vport_x_scale_ena || !vte.vport_y_scale_ena || !vte.vport_x_offset_ena ||
+      !vte.vport_y_offset_ena) {
+    return false;
+  }
+  float add_x = 0.0f, add_y = 0.0f;
+  if (regs.Get<reg::PA_SU_SC_MODE_CNTL>().vtx_window_offset_enable) {
+    auto window_offset = regs.Get<reg::PA_SC_WINDOW_OFFSET>();
+    add_x = float(window_offset.window_x_offset);
+    add_y = float(window_offset.window_y_offset);
+  }
+  const float sx = std::abs(regs.Get<float>(XE_GPU_REG_PA_CL_VPORT_XSCALE));
+  const float sy = std::abs(regs.Get<float>(XE_GPU_REG_PA_CL_VPORT_YSCALE));
+  const float ox = regs.Get<float>(XE_GPU_REG_PA_CL_VPORT_XOFFSET) + add_x;
+  const float oy = regs.Get<float>(XE_GPU_REG_PA_CL_VPORT_YOFFSET) + add_y;
+  if (ox - sx > 0.5f || ox + sx < need_x1 - 0.5f || oy - sy > need_y0 + 0.5f || oy + sy < need_y1 - 0.5f) {
+    return false;
+  }
+  draw_util::Scissor scissor;
+  draw_util::GetScissor(regs, scissor);
+  if (scissor.offset[0] > 0 || scissor.offset[1] > uint32_t(need_y0) ||
+      float(scissor.offset[0] + scissor.extent[0]) < need_x1 ||
+      float(scissor.offset[1] + scissor.extent[1]) < need_y1) {
+    return false;
+  }
+  return true;
 }
 
 void RenderTargetCache::ChangeOwnership(RenderTargetKey dest, uint32_t start_tiles_base_relative,
