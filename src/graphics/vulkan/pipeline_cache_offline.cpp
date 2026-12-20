@@ -1265,7 +1265,8 @@ void VulkanPipelineCache::ShutdownOfflineBackground() {
   offline_optimized_links_done_pending_.store(false, std::memory_order_relaxed);
 }
 
-void VulkanPipelineCache::PrepareOfflineLibraries() {
+void VulkanPipelineCache::PrepareOfflineLibraries(
+    const std::vector<PipelineStoredDescription>& stored_pipelines) {
   const auto start = std::chrono::steady_clock::now();
   std::vector<VulkanShader*> shaders;
   shaders.reserve(shaders_.size());
@@ -1311,6 +1312,17 @@ void VulkanPipelineCache::PrepareOfflineLibraries() {
     description.render_pass_key.depth_and_color_used = 0b1;
     GetOrCreateOfflineLibrary(OfflineLibraryType::kFragmentShader, description,
                               creation_arguments, false);
+  }
+  // Fragment output libraries for the render states of the stored pipelines, including those whose
+  // shaders the game compiles while it runs: the output library depends only on the render state
+  // (attachment formats, blend, sample count), not on the shader microcode, so it can be made now
+  // and the first draw of a game-compiled shader makes no library at all.
+  {
+    PipelineCreationArguments creation_arguments;
+    for (const PipelineStoredDescription& stored : stored_pipelines) {
+      GetOrCreateOfflineLibrary(OfflineLibraryType::kFragmentOutput, stored.description,
+                                creation_arguments, false);
+    }
   }
   if (shaders.empty()) {
     return;

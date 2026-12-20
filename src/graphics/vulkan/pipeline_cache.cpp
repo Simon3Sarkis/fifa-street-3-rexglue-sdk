@@ -672,7 +672,7 @@ void VulkanPipelineCache::InitializeShaderStorage(const std::filesystem::path& c
 
   if (offline_) {
     CollectOfflineStoredCentroidMasks(pipeline_stored_descriptions);
-    PrepareOfflineLibraries();
+    PrepareOfflineLibraries(pipeline_stored_descriptions);
     SaveDriverPipelineCache();
   }
 

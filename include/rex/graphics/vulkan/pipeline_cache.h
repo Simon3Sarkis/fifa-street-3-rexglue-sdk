@@ -521,7 +521,7 @@ class VulkanPipelineCache {
   void GetOfflinePredictedModifications(const Shader& shader,
                                         std::vector<uint64_t>& modifications_out) const;
   // Prepares the libraries of every loaded shader, on several threads (blocking).
-  void PrepareOfflineLibraries();
+  void PrepareOfflineLibraries(const std::vector<PipelineStoredDescription>& stored_pipelines);
   uint32_t PrepareOfflineShader(VulkanShader& shader, SpirvShaderTranslator& translator,
                                 string::StringBuffer& disasm_buffer, bool during_play);
   VkPipelineLayout GetOfflineLibraryLayout(bool is_vertex, size_t texture_count,
