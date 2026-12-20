@@ -144,7 +144,7 @@ REXCVAR_DEFINE_STRING(ui_squeeze_vs, "", "GPU",
                       "only that pixel shader's draws. HASH:m "
                       "says where its position transform is, for ui_wide_fill / ui_wide_hud: e = an "
                       "element's matrix in c12-c15 (row vectors), t = row vectors in c0-c3, s = screen "
-                      "rows in c0 (clip x = dot(c0, pos)), p = positions in clip space, f = pictures (full-frame "
+                      "rows in c0 / c1 (clip x = dot(c0, pos), clip y = dot(c1, pos)), p = positions in clip space, f = pictures (full-frame "
                       "copies of the GPU's own frames drawn across, others squeezed around the frame's "
                       "centre); none = centred only")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
@@ -4524,7 +4524,13 @@ bool VulkanCommandProcessor::ReadUiExtents(const Shader& vertex_shader, uint32_t
   const auto format = attr->fetch_instr.attributes.data_format;
   const bool half = format == xenos::VertexFormat::k_16_16_FLOAT ||
                     format == xenos::VertexFormat::k_16_16_16_16_FLOAT;
-  if (!half && format != xenos::VertexFormat::k_32_32_FLOAT &&
+  // 16-bit integer positions (Scaleform's shapes and masks): signed or not, normalized unless integer, times
+  // 2^exp_adjust, as the fetch reads them.
+  const bool short16 = format == xenos::VertexFormat::k_16_16 || format == xenos::VertexFormat::k_16_16_16_16;
+  const auto& fa = attr->fetch_instr.attributes;
+  const float short_scale = std::ldexp(
+      fa.is_integer ? 1.0f : (fa.is_signed ? 1.0f / 32767.0f : 1.0f / 65535.0f), fa.exp_adjust);
+  if (!half && !short16 && format != xenos::VertexFormat::k_32_32_FLOAT &&
       format != xenos::VertexFormat::k_32_32_32_FLOAT && format != xenos::VertexFormat::k_32_32_32_32_FLOAT) {
     return false;
   }
@@ -4549,12 +4555,17 @@ bool VulkanCommandProcessor::ReadUiExtents(const Shader& vertex_shader, uint32_t
       }
     }
     const uint32_t at = base + (index + index_offset) * stride + offset;
-    if (at + (half ? 4u : 8u) > buffer_end) {
+    if (at + (half || short16 ? 4u : 8u) > buffer_end) {
       return false;
     }
     const uint32_t* w = memory_->TranslatePhysical<const uint32_t*>(at);
     float x, y;
-    if (half) {
+    if (short16) {
+      const uint32_t word = xenos::GpuSwap(w[0], fetch.endian);
+      const uint16_t hx = uint16_t(word >> 16), hy = uint16_t(word & 0xFFFF);
+      x = (fa.is_signed ? float(int16_t(hx)) : float(hx)) * short_scale;
+      y = (fa.is_signed ? float(int16_t(hy)) : float(hy)) * short_scale;
+    } else if (half) {
       // Two halves in one word: x in the upper 16 bits (as the guest reads it, big-endian).
       const uint32_t word = xenos::GpuSwap(w[0], fetch.endian);
       x = rex::xenos_half_to_float(uint16_t(word >> 16));
@@ -4649,7 +4660,9 @@ void VulkanCommandProcessor::PlaceUiDraw(const Shader& vertex_shader, char mode,
       m_x = c(0);
       m_y = c(1);
       m_w = c(3);
-      has_y = false;
+      n_x = c(4);  // clip y = dot(c1, pos)
+      n_y = c(5);
+      n_w = c(7);
     } else if (mode == 'p') {
       m_x = 1.0f;  // positions already in clip space
       m_y = 0.0f;
@@ -4755,7 +4768,12 @@ void VulkanCommandProcessor::LogUiExtents(const Shader& vertex_shader, uint32_t 
                                           const IndexBufferInfo* index_buffer_info) {
   float min_x, max_x, min_y, max_y;
   if (!ReadUiExtents(vertex_shader, index_count, index_buffer_info, min_x, max_x, min_y, max_y)) {
-    REXGPU_INFO("[ui extents] vs={:016X} not read", vertex_shader.ucode_data_hash());
+    const auto& bindings = vertex_shader.vertex_bindings();
+    const int fmt = bindings.empty() || bindings[0].attributes.empty()
+                        ? -1
+                        : int(bindings[0].attributes[0].fetch_instr.attributes.data_format);
+    REXGPU_INFO("[ui extents] vs={:016X} not read (first attribute format {}, {} bindings)",
+                vertex_shader.ucode_data_hash(), fmt, bindings.size());
     return;
   }
   const uint32_t* r = register_file_->values;
