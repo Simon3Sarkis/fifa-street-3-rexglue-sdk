@@ -26,6 +26,15 @@ Queue: `run_locked.ps1` (wait file `_shared\locks\wait\sdk.txt`, one waiter at a
      -Name2 cwA4 -GameArgs2 ($w + @('--wide_projection_vs=4','--wide_projection_x=0.75'))`
      (rebuild first, for 5a266e60: `.\run_locked.ps1 -Both -BuildOnly -BuildCmd '"<work>\build_graw.bat"' -Name grBuild3`).
      Then python gpu_buckets.py runs/cwB4.log runs/cwA4.log.
+   - GRAW (its answer, 18:5x; paused too): GRAW's campaign no longer needs wide_projection_vs. It widens at the
+     source: sub_821820C8(view) takes aspect = u16 view+604 / view+606 and, for perspective views, calls
+     sub_8212B1B0(out, vertical FOV, aspect, near, far); its hook gives the aspect the picture's shape for 16:9
+     viewports, so the game's culling matches (GRAW NOTES 51, runs cwide2 / cwin2). That is the catch with widening
+     at draw time: the game still culls by its 16:9 frustum, so objects only in the added sides can be missing.
+     Check that in cwA pictures (edges) before offering wide_projection_vs to a port; prefer a source hook where one
+     is found. GRAW's 3D VS constants: c0-c2 world-view rows, c4-c7 the projection, uploaded by sub_82181730 via
+     SetVertexShaderConstantF sub_824C8788 (4 registers from view+332); 2D pages orthographic c4 / c5.z 0.0035-0.094;
+     HUD / menus VS 163102E6 (mode s, c0 = 1/640 0 0 -1). Logs: GRAW\work\runs\vsw3, vsw4, vproj1, chud1.log.
    - GRAW 2 (its answer, 18:4x; GRAW 2 paused too): the same pure projection in c4-c7 of every 3D draw, rows z-up
      (1.33044 / 2.36522 = 16:9, near 0.1), c0-c3 the world matrix; so `--wide_projection_vs=4` with x =
      (16/9) / aspect. Its 2D layer (VS BC85A0722BC60F1F, 5E86638787777C19) has c4-c7 (1.125 / 2 / w row 0 0 0 1):
