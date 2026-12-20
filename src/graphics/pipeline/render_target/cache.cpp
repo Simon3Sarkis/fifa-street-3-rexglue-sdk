@@ -28,10 +28,12 @@
 #include <rex/logging.h>
 #include <rex/math.h>
 
-REXCVAR_DEFINE_BOOL(rt_skip_overwritten_transfers, false, "GPU",
+REXCVAR_DEFINE_BOOL(rt_skip_overwritten_transfers, true, "GPU",
                     "Host render targets: skip an ownership transfer (copy) when the draw that needs it is a "
                     "clear that overwrites the whole copied range (a 3-vertex rectangle list, all colour channels "
-                    "without blending / depth and stencil always replaced, viewport and scissor over the range)");
+                    "without blending / depth and stencil always replaced, viewport and scissor over the range). "
+                    "Default on for Forza 3 (Deck: RtTransfer 4.95 -> 3.83 ms, GPU span 15.24 -> 14.91 ms, "
+                    "APU 14.2 -> 13.9 W; PC and venue/menu sweeps picture-checked)");
 REXCVAR_DEFINE_INT32(log_rt_transfers, 0, "GPU",
                      "Debug: log this many render target ownership transfers (destination, tile range, "
                      "source), to see why the host render target path copies (0 = off)");
