@@ -692,6 +692,24 @@ bool RenderTargetCache::Update(bool is_rasterization_done,
     ChangeOwnership(rt_keys[rt_bit_index], 0, rt_lengths_tiles[i],
                     interlock_barrier_only ? nullptr : &last_update_transfers_[rt_bit_index]);
     static int32_t transfers_logged = 0;
+    if (!interlock_barrier_only && transfers_logged < REXCVAR_GET(log_rt_transfers) &&
+        !last_update_transfers_[rt_bit_index].empty()) {
+      // The draw that made the copy: does it read what the copy brings (blending, depth / stencil
+      // test, partial colour mask), and how much of the target can it cover (primitive, scissor)?
+      auto initiator = regs.Get<reg::VGT_DRAW_INITIATOR>();
+      draw_util::Scissor scissor;
+      draw_util::GetScissor(regs, scissor);
+      const uint32_t blend =
+          rt_bit_index ? regs.Get<reg::RB_BLENDCONTROL>(reg::RB_BLENDCONTROL::rt_register_indices[rt_bit_index - 1]).value : 0;
+      REXGPU_INFO("rt pass: slot {} prim {} indices {} scissor {}x{} at {},{} color mask {:X} blend {:08X} "
+                  "z_enable {} zfunc {} z_write {} stencil {}",
+                  rt_bit_index, uint32_t(initiator.prim_type), uint32_t(initiator.num_indices),
+                  scissor.extent[0], scissor.extent[1], scissor.offset[0], scissor.offset[1],
+                  (normalized_color_mask >> (4 * (rt_bit_index ? rt_bit_index - 1 : 0))) & 0xF, blend,
+                  uint32_t(normalized_depth_control.z_enable), uint32_t(normalized_depth_control.zfunc),
+                  uint32_t(normalized_depth_control.z_write_enable),
+                  uint32_t(normalized_depth_control.stencil_enable));
+    }
     if (!interlock_barrier_only && transfers_logged < REXCVAR_GET(log_rt_transfers)) {
       for (const Transfer& t : last_update_transfers_[rt_bit_index]) {
         if (transfers_logged++ >= REXCVAR_GET(log_rt_transfers)) break;
