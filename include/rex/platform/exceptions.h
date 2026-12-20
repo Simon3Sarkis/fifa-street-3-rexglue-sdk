@@ -144,7 +144,11 @@ class SehGuard {
 
 #define SEH_CATCH catch (const ::rex::SehException&)
 
-#define SEH_CATCH_ALL catch (...)
+// Only the faults the signal handler turns into SehException, as the Windows filter above takes only
+// hardware exceptions. catch (...) also caught glibc's unwind for pthread_exit (a guest thread's
+// ExTerminateThread): the catch blocks then wrote the guest registers of a thread whose XThread (and
+// PPCContext) the unwind had just freed, which corrupted the heap (Knights Contract, NOTES 45).
+#define SEH_CATCH_ALL catch (const ::rex::SehException&)
 
 #define SEH_RETHROW throw
 

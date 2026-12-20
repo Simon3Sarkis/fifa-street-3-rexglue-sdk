@@ -12,6 +12,11 @@
 static_assert(REX_PLATFORM_LINUX || REX_PLATFORM_MAC, "This file is POSIX-only");
 
 #include <signal.h>
+#include <ucontext.h>
+#include <dlfcn.h>
+#include <unistd.h>
+#include <atomic>
+#include <cstdio>
 #include <cstdlib>  // std::abort()
 
 #include <rex/platform/exceptions.h>
@@ -31,7 +36,28 @@ int seh_filter(uint32_t /*code*/, void* /*ep*/) {
 }
 
 /// Signal handler for SIGSEGV/SIGBUS/SIGFPE/SIGILL
-static void signal_handler(int sig, siginfo_t* info, void* /*ucontext*/) {
+static std::atomic<int> g_seh_reports{0};
+
+/// The first faults turned into exceptions, on stderr (write(2): safe in a signal handler). Windows
+/// never shows which instruction faulted inside an SEH scope either, but there a fault is rare.
+static void report_fault(int sig, uintptr_t address, void* ucontext) {
+  if (g_seh_reports.fetch_add(1, std::memory_order_relaxed) >= 16) return;
+  uintptr_t ip = 0;
+#if defined(__x86_64__) && REX_PLATFORM_LINUX
+  if (ucontext) ip = uintptr_t(static_cast<ucontext_t*>(ucontext)->uc_mcontext.gregs[REG_RIP]);
+#endif
+  Dl_info dl{};  // which module and offset, for addr2line (a diagnostic: dladdr is not signal-safe)
+  const bool found = ip && dladdr(reinterpret_cast<void*>(ip), &dl) && dl.dli_fname;
+  char line[512];
+  const int n = snprintf(line, sizeof(line),
+                         "seh: signal %d at address 0x%llx, instruction 0x%llx (%s +0x%llx)\n", sig,
+                         (unsigned long long)address, (unsigned long long)ip,
+                         found ? dl.dli_fname : "?",
+                         found ? (unsigned long long)(ip - uintptr_t(dl.dli_fbase)) : 0ull);
+  if (n > 0) (void)!write(2, line, size_t(n));
+}
+
+static void signal_handler(int sig, siginfo_t* info, void* ucontext) {
   // Only handle if we're in SEH-protected code
   if (!tls_seh_active) {
     // Not in SEH region - restore default handler and re-raise
@@ -67,6 +93,8 @@ static void signal_handler(int sig, siginfo_t* info, void* /*ucontext*/) {
   tls_seh_state.code = static_cast<uint32_t>(code);
   tls_seh_state.info[0] = 0;
   tls_seh_state.info[1] = address;
+
+  report_fault(sig, address, ucontext);
 
   // Use libunwind to throw from signal context
   // This works because libunwind can unwind through signal frames

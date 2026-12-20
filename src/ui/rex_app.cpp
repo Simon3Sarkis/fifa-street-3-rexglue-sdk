@@ -34,6 +34,7 @@
 #include <rex/input/input_system.h>
 #include <rex/kernel/init.h>
 #include <rex/string/numeric.h>
+#include <rex/string/utf8.h>
 #include <rex/system.h>
 #include <rex/system/achievement_manager.h>
 #include <rex/system/gpu_plugin.h>
@@ -729,6 +730,26 @@ bool ReXApp::ConstructRuntime(const PathConfig& paths) {
     std::string host_tail{tail};
     std::replace(host_tail.begin(), host_tail.end(), '\\', '/');
     auto xex_host = paths.game_data_root / host_tail;
+    // As the game's own file device (HostPathDevice) finds it: each part matched without case when the
+    // exact name isn't there (a disc's Default.xex on a case-sensitive Linux file system).
+    if (!std::filesystem::is_regular_file(xex_host)) {
+      std::filesystem::path found = paths.game_data_root;
+      std::error_code ec;
+      for (const auto& part : std::filesystem::path(host_tail)) {
+        std::filesystem::path next = found / part;
+        if (!std::filesystem::exists(next, ec)) {
+          for (const auto& e : std::filesystem::directory_iterator(found, ec)) {
+            if (rex::string::utf8_equal_case(rex::path_to_utf8(e.path().filename()),
+                                             rex::path_to_utf8(part))) {
+              next = e.path();
+              break;
+            }
+          }
+        }
+        found = next;
+      }
+      if (std::filesystem::is_regular_file(found, ec)) xex_host = found;
+    }
     if (!std::filesystem::is_regular_file(xex_host)) {
       auto msg = fmt::format("Entrypoint XEX not found: {}", xex_host.string());
       REXLOG_ERROR("{}", msg);
