@@ -6644,11 +6644,14 @@ bool VulkanCommandProcessor::IssueCopy_ReadbackResolvePath() {
     if (!ConsumeResolveDecisionLogBudget()) {
       return;
     }
+    // dest = RB_COPY_DEST_PITCH's pitch x height, the size readback_resolve_force_size matches.
+    const auto dest_pitch = register_file_->Get<reg::RB_COPY_DEST_PITCH>();
     REXGPU_WARN(
         "Vulkan resolve diagnostic: frame={}, mode={}, path=readback, decision={}, "
-        "address={:08X}, length={:X}, scaled={}, cache_miss={}, should_copy={}, extra={:X}",
+        "address={:08X}, length={:X}, dest={}x{}, scaled={}, cache_miss={}, should_copy={}, extra={:X}",
         frame_current_, ReadbackResolveModeName(mode), decision, written_address, written_length,
-        is_scaled, cache_miss, should_copy, extra);
+        uint32_t(dest_pitch.copy_dest_pitch), uint32_t(dest_pitch.copy_dest_height), is_scaled, cache_miss,
+        should_copy, extra);
   };
 
   if (!written_length) {
