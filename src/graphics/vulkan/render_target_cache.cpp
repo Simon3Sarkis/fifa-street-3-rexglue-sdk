@@ -43,6 +43,13 @@ REXCVAR_DEFINE_STRING(render_target_path_vulkan, "", "GPU/Vulkan",
                       "Vulkan render target implementation path")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
+REXCVAR_DEFINE_BOOL(vulkan_fsi_amd_host, false, "GPU/Vulkan",
+                    "With render_target_path_vulkan = fsi: an AMD GPU uses host render targets instead (RDNA's "
+                    "fragment shader interlock is slow: Steam Deck, Top Spin 3 match 39 vs 54 FPS)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(vulkan_depth_unorm24_off, false, "GPU/Vulkan",
+                    "Debug: treat VK_FORMAT_D24_UNORM_S8_UINT as unsupported (as on AMD, e.g. the Steam Deck), so a "
+                    "24-bit depth buffer uses the 32-bit float fallback; to reproduce AMD-only depth issues on NVIDIA");
 REXCVAR_DEFINE_BOOL(vulkan_direct_resolve_fast32, false, "GPU/Vulkan",
                     "Resolve single-sampled 32bpp color render targets with a single compute "
                     "dispatch reading the host render target directly, instead of the render "
@@ -228,7 +235,11 @@ bool VulkanRenderTargetCache::Initialize(uint32_t shared_memory_binding_count) {
       device_properties.fragmentStoresAndAtomics && device_properties.sampleRateShading &&
       device_properties.standardSampleLocations &&
       shared_memory_binding_count < device_properties.maxPerStageDescriptorStorageBuffers;
-  if (REXCVAR_GET(render_target_path_vulkan) == "fsi") {
+  if (REXCVAR_GET(render_target_path_vulkan) == "fsi" &&
+      REXCVAR_GET(vulkan_fsi_amd_host) && device_properties.vendorID == 0x1002) {
+    REXGPU_INFO("VulkanRenderTargetCache: AMD GPU, host render targets instead of FSI (vulkan_fsi_amd_host)");
+    path_ = Path::kHostRenderTargets;
+  } else if (REXCVAR_GET(render_target_path_vulkan) == "fsi") {
     path_ = Path::kPixelShaderInterlock;
   } else {
     path_ = Path::kHostRenderTargets;
@@ -271,7 +282,8 @@ bool VulkanRenderTargetCache::Initialize(uint32_t shared_memory_binding_count) {
   ifn.vkGetPhysicalDeviceFormatProperties(physical_device, VK_FORMAT_D24_UNORM_S8_UINT,
                                           &depth_unorm24_properties);
   depth_unorm24_vulkan_format_supported_ = (depth_unorm24_properties.optimalTilingFeatures &
-                                            kUsedDepthFormatFeatures) == kUsedDepthFormatFeatures;
+                                            kUsedDepthFormatFeatures) == kUsedDepthFormatFeatures &&
+                                           !REXCVAR_GET(vulkan_depth_unorm24_off);
   VkFormatProperties color_rg16_snorm_properties;
   ifn.vkGetPhysicalDeviceFormatProperties(physical_device, VK_FORMAT_R16G16_SNORM,
                                           &color_rg16_snorm_properties);
