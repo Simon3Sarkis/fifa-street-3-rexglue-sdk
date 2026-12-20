@@ -112,6 +112,8 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
   void DebugLogLastUpdateRenderTargetsForTeamProfileBackgroundDraw(uint64_t frame) const;
   // Whether the last Resolve copied to a destination size listed in readback_resolve_force_size.
   bool last_resolve_force_readback() const { return last_resolve_force_readback_; }
+  // Diagnostics (debug_log_vram_budget_interval_frames): live host render target allocation bytes.
+  void LogVramStatistics();
 
   bool Update(bool is_rasterization_done, reg::RB_DEPTHCONTROL normalized_depth_control,
               uint32_t normalized_color_mask, const Shader& vertex_shader) override;
@@ -328,6 +330,8 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
     ~VulkanRenderTarget();
 
     VkImage image() const { return image_; }
+    // Diagnostics: size of the dedicated device memory allocation backing this render target.
+    VkDeviceSize allocation_size = 0;
 
     VkImageView view_depth_color() const { return view_depth_color_; }
     VkImageView view_depth_stencil() const { return view_depth_stencil_; }
@@ -933,6 +937,9 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
   std::vector<VulkanRenderTarget*> deferred_clear_render_targets_;
   // Temporary storage for FlushDeferredResolveClearsBeforeEdramRead.
   std::vector<VulkanRenderTarget*> flush_deferred_clear_temp_;
+  // Live host render target memory (diagnostics, vram log).
+  uint64_t debug_render_target_bytes_ = 0;
+  uint32_t debug_render_target_count_ = 0;
   // Deferred resolve clear statistics, logged periodically for diagnostics.
   uint64_t deferred_clear_stat_deferred_ = 0;
   uint64_t deferred_clear_stat_pass_entry_flushed_ = 0;

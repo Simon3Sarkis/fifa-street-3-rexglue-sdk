@@ -2000,6 +2000,8 @@ VkFormat VulkanRenderTargetCache::GetColorOwnershipTransferVulkanFormat(
 }
 
 VulkanRenderTargetCache::VulkanRenderTarget::~VulkanRenderTarget() {
+  render_target_cache_.debug_render_target_bytes_ -= allocation_size;
+  --render_target_cache_.debug_render_target_count_;
   const ui::vulkan::VulkanDevice* const vulkan_device =
       render_target_cache_.command_processor_.GetVulkanDevice();
   const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
@@ -2090,9 +2092,10 @@ RenderTargetCache::RenderTarget* VulkanRenderTargetCache::CreateRenderTarget(Ren
   }
   VkImage image;
   VkDeviceMemory memory;
+  VkDeviceSize memory_size = 0;
   if (!ui::vulkan::util::CreateDedicatedAllocationImage(
           vulkan_device, image_create_info, ui::vulkan::util::MemoryPurpose::kDeviceLocal, image,
-          memory)) {
+          memory, nullptr, &memory_size)) {
     REXGPU_ERROR(
         "VulkanRenderTarget: Failed to create a {}x{} {}xMSAA {} render target "
         "image",
@@ -2254,9 +2257,18 @@ RenderTargetCache::RenderTarget* VulkanRenderTargetCache::CreateRenderTarget(Ren
   }
   dfn.vkUpdateDescriptorSets(device, key.is_depth ? 2 : 1, descriptor_set_write, 0, nullptr);
 
-  return new VulkanRenderTarget(key, *this, image, memory, view_depth_color, view_depth_stencil,
-                                view_stencil, view_srgb, view_color_transfer_separate,
-                                descriptor_set_index_transfer_source);
+  VulkanRenderTarget* render_target = new VulkanRenderTarget(
+      key, *this, image, memory, view_depth_color, view_depth_stencil, view_stencil, view_srgb,
+      view_color_transfer_separate, descriptor_set_index_transfer_source);
+  render_target->allocation_size = memory_size;
+  debug_render_target_bytes_ += memory_size;
+  ++debug_render_target_count_;
+  return render_target;
+}
+
+void VulkanRenderTargetCache::LogVramStatistics() {
+  REXLOG_INFO("vram targets: count={} bytes={}MB", debug_render_target_count_,
+              (unsigned long long)(debug_render_target_bytes_ >> 20));
 }
 
 bool VulkanRenderTargetCache::IsHostDepthEncodingDifferent(

@@ -1098,6 +1098,12 @@ VulkanPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(Surface& new_su
     paint_context_.DestroySwapchainAndVulkanSurface();
     return SurfacePaintConnectResult::kFailure;
   }
+  REXLOG_INFO("VulkanPresenter: swapchain has {} images of {}x{} (~{} MB if 32bpp)",
+              paint_context_.swapchain_images.size(), paint_context_.swapchain_extent.width,
+              paint_context_.swapchain_extent.height,
+              (uint64_t(paint_context_.swapchain_images.size()) *
+               paint_context_.swapchain_extent.width * paint_context_.swapchain_extent.height * 4) >>
+                  20);
 
   // Create the image views and the framebuffers.
   assert_true(paint_context_.swapchain_framebuffers.empty());
@@ -1695,6 +1701,8 @@ bool VulkanPresenter::GuestOutputImage::Initialize() {
     REXLOG_ERROR("VulkanPresenter: Failed to create a guest output image");
     return false;
   }
+  REXLOG_INFO("VulkanPresenter: created a {}x{} guest output image (~{} MB)", extent_.width,
+              extent_.height, (uint64_t(extent_.width) * extent_.height * 4) >> 20);
 
   const VulkanDevice::Functions& dfn = vulkan_device_->functions();
   const VkDevice device = vulkan_device_->device();

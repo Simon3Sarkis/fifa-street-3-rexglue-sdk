@@ -8162,6 +8162,7 @@ void VulkanCommandProcessor::CheckSubmissionFenceAndDeviceLoss(uint64_t await_su
     if (++vram_log_counter >= vram_log_interval) {
       vram_log_counter = 0;
       texture_cache_->LogVramStatistics();
+      render_target_cache_->LogVramStatistics();
     }
   }
 
@@ -8870,6 +8871,8 @@ bool VulkanCommandProcessor::EnsureSwapFxaaSourceImage(uint32_t width, uint32_t 
     return false;
   }
 
+  REXGPU_INFO("VulkanCommandProcessor: created FXAA source image {}x{} ({} MB, RGBA16F)", width,
+              height, (uint64_t(width) * height * 8) >> 20);
   swap_fxaa_source_image_width_ = width;
   swap_fxaa_source_image_height_ = height;
   swap_fxaa_source_image_submission_ = 0;

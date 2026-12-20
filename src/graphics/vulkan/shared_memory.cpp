@@ -26,6 +26,13 @@
 REXCVAR_DEFINE_BOOL(vulkan_sparse_shared_memory, true, "GPU/Vulkan",
                     "Use sparse shared memory on Vulkan")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_INT32(vulkan_sparse_host_gpu_memory_chunk_log2, 22, "GPU/Vulkan",
+                     "Log2 of the size of each sparse device-local allocation of the guest RAM "
+                     "shared memory buffer (default 22 = 4 MB; smaller chunks allocate fewer "
+                     "unused tail bytes per touched range, at the cost of more vkAllocateMemory "
+                     "calls)")
+    .range(16, 29)
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
 namespace rex::graphics::vulkan {
 
@@ -76,9 +83,11 @@ bool VulkanSharedMemory::Initialize() {
           // Maximum of 1024 allocations in the worst case for all of the
           // buffer because of the overall 4096 allocation count limit on
           // Windows drivers.
-          InitializeSparseHostGpuMemory(std::max(
-              allocation_size_log2,
-              std::max(kHostGpuMemoryOptimalSparseAllocationLog2, kBufferSizeLog2 - uint32_t(10))));
+          const uint32_t chunk_log2 = std::min(
+              uint32_t(std::max<int32_t>(REXCVAR_GET(vulkan_sparse_host_gpu_memory_chunk_log2),
+                                         16)),
+              kBufferSizeLog2);
+          InitializeSparseHostGpuMemory(std::max(allocation_size_log2, chunk_log2));
         } else {
           // Shouldn't happen on any real platform, but no point allocating the
           // buffer sparsely.
