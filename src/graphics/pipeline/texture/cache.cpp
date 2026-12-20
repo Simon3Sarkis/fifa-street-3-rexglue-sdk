@@ -13,7 +13,9 @@
 #include <cmath>
 #include <array>
 #include <cstdint>
+#include <cstring>
 #include <string_view>
+#include <vector>
 #include <utility>
 
 #include <rex/assert.h>
@@ -22,6 +24,7 @@
 #include <rex/dbg.h>
 #include <rex/graphics/flags.h>
 #include <rex/graphics/pipeline/texture/cache.h>
+#include <rex/logging/macros.h>
 #include <rex/graphics/pipeline/texture/info.h>
 #include <rex/graphics/pipeline/texture/util.h>
 #include <rex/graphics/register_file.h>
@@ -127,6 +130,19 @@ REXCVAR_DEFINE_INT32(vulkan_debug_log_team_profile_background_bindings_remaining
     .lifecycle(rex::cvar::Lifecycle::kHotReload)
     .debug_only();
 
+REXCVAR_DEFINE_BOOL(texture_reload_written_during_upload, true, "GPU",
+                    "Load a texture again at its next draw when the game wrote its memory while "
+                    "it was being uploaded (otherwise it keeps the old data for good)");
+
+REXCVAR_DEFINE_BOOL(texture_skip_unchanged_reloads, false, "GPU",
+                    "Skip reloading an outdated texture part when the guest bytes are byte-identical "
+                    "to its last upload (compared in guest memory; only for textures loaded more than "
+                    "once and never written by the GPU such as resolves)")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_INT32(debug_log_texture_skips, 0, "GPU/Debug",
+                     "Log this many unchanged texture reloads skipped by texture_skip_unchanged_reloads");
+REXCVAR_DEFINE_INT32(debug_log_texture_invalidations, 0, "GPU/Debug",
+                     "Log this many texture watch invalidations (address range, CPU or GPU write)");
 REXCVAR_DEFINE_BOOL(pre_mask_resolve_l2_block, true, "GPU",
                     "Pre-mask scaled resolve L2 blocks to the write range before iterating");
 
@@ -441,6 +457,7 @@ bool TextureCache::PrepareTextureLoad(Texture& texture, PendingTextureLoad& pend
   bool mips_outdated = false;
   {
     auto global_lock = global_critical_region_.Acquire();
+    texture.DiscardUnchangedOutdatedParts(global_lock);
     if (outdated_mask & Texture::kOutdatedBitBase) {
       base_outdated = texture.base_outdated(global_lock);
     }
@@ -528,6 +545,10 @@ bool TextureCache::CommitPreparedTextureLoad(const PendingTextureLoad& pending_l
   // regular texture or a vertex buffer, and thus the scaled resolve version is
   // not up to date anymore.
   texture.MakeUpToDateAndWatch(global_critical_region_.Acquire());
+  if (REXCVAR_GET(texture_skip_unchanged_reloads)) {
+    texture.UpdateUnchangedReloadSnapshot(global_critical_region_.Acquire(),
+                                          pending_load.load_base, pending_load.load_mips);
+  }
   texture.LogAction("Loaded");
   DebugLogTeamProfileBackgroundTextureCandidate("loaded", UINT32_MAX, texture);
 
@@ -1242,25 +1263,164 @@ TextureCache::Texture::~Texture() {
   }
 
   texture_cache_.UpdateTexturesTotalHostMemoryUsage(0, host_memory_usage_);
+  texture_cache_.unchanged_snapshot_bytes_ -=
+      base_snapshot_.size() + mips_snapshot_.size();
 }
 
 void TextureCache::Texture::MakeUpToDateAndWatch(
     const std::unique_lock<std::recursive_mutex>& global_lock) {
   SharedMemory& shared_memory = texture_cache().shared_memory();
-  if (base_outdated_) {
+  // A CPU write between the upload and here has already fired the watches (this texture had
+  // none) and unprotected the page, so no later write would be seen either: the texture would
+  // keep the old picture for good (Top Spin 3's movies: one of Bink's two frame sets kept the
+  // legal screen, flashing on every other frame). Such a range stays outdated and is loaded
+  // again at its next draw.
+  auto written_during_upload = [&](uint32_t start, uint32_t size) {
+    if (!REXCVAR_GET(texture_reload_written_during_upload) ||
+        shared_memory.IsRangeValid(start, size)) {
+      return false;
+    }
+    static uint32_t logged = 0;
+    if (logged < 20) {
+      ++logged;
+      REXGPU_INFO("[textures] {:08X} ({} bytes) was written while it was uploaded: loaded again "
+                  "at its next draw",
+                  start, size);
+    }
+    return true;
+  };
+  if (base_outdated_ && written_during_upload(key().base_page << 12, GetGuestBaseSize())) {
+    // Stays outdated.
+  } else if (base_outdated_) {
     assert_not_zero(GetGuestBaseSize());
     base_outdated_ = false;
     base_watch_handle_ = shared_memory.WatchMemoryRange(
         key().base_page << 12, GetGuestBaseSize(), TextureCache::WatchCallback, this, nullptr, 0);
     outdated_mask_.fetch_and(~kOutdatedBitBase, std::memory_order_release);
   }
-  if (mips_outdated_) {
+  if (mips_outdated_ && written_during_upload(key().mip_page << 12, GetGuestMipsSize())) {
+    // Stays outdated.
+  } else if (mips_outdated_) {
     assert_not_zero(GetGuestMipsSize());
     mips_outdated_ = false;
     mips_watch_handle_ = shared_memory.WatchMemoryRange(
         key().mip_page << 12, GetGuestMipsSize(), TextureCache::WatchCallback, this, nullptr, 1);
     outdated_mask_.fetch_and(~kOutdatedBitMips, std::memory_order_release);
   }
+}
+
+void TextureCache::Texture::DiscardUnchangedOutdatedParts(
+    const std::unique_lock<std::recursive_mutex>& global_lock) {
+  (void)global_lock;
+  if (!REXCVAR_GET(texture_skip_unchanged_reloads) ||
+      !(outdated_mask_.load(std::memory_order_acquire) & (kOutdatedBitBase | kOutdatedBitMips))) {
+    return;
+  }
+  // Resolves (scaled or not) are written by the host GPU; their guest memory isn't the source.
+  TextureKey texture_key = key();
+  if (texture_key.scaled_resolve) {
+    return;
+  }
+  SharedMemory& shared_memory = texture_cache().shared_memory();
+  auto unchanged = [&](uint32_t page, uint32_t size, const std::vector<uint8_t>& snapshot,
+                       bool gpu_written) {
+    if (gpu_written || snapshot.empty() || snapshot.size() != size || !size) {
+      return false;
+    }
+    const uint8_t* guest = shared_memory.DebugTranslatePhysical(page << 12);
+    return guest != nullptr && std::memcmp(guest, snapshot.data(), size) == 0;
+  };
+  uint32_t skipped_parts = 0;
+  if (base_outdated_ &&
+      unchanged(texture_key.base_page, GetGuestBaseSize(), base_snapshot_, base_gpu_written_)) {
+    base_outdated_ = false;
+    base_watch_handle_ = shared_memory.WatchMemoryRange(
+        texture_key.base_page << 12, GetGuestBaseSize(), TextureCache::WatchCallback, this, nullptr,
+        0);
+    outdated_mask_.fetch_and(~kOutdatedBitBase, std::memory_order_release);
+    skipped_parts |= 1;
+  }
+  if (mips_outdated_ &&
+      unchanged(texture_key.mip_page, GetGuestMipsSize(), mips_snapshot_, mips_gpu_written_)) {
+    mips_outdated_ = false;
+    mips_watch_handle_ = shared_memory.WatchMemoryRange(
+        texture_key.mip_page << 12, GetGuestMipsSize(), TextureCache::WatchCallback, this, nullptr,
+        1);
+    outdated_mask_.fetch_and(~kOutdatedBitMips, std::memory_order_release);
+    skipped_parts |= 2;
+  }
+  if (skipped_parts) {
+    if (const int32_t skip_log_remaining = REXCVAR_GET(debug_log_texture_skips);
+        skip_log_remaining > 0) {
+      REXCVAR_SET(debug_log_texture_skips, skip_log_remaining - 1);
+      REXGPU_INFO("[texture skip] {:08X}+{:X} {}x{} {}: {} unchanged, reload skipped",
+                  texture_key.base_page << 12, GetGuestBaseSize(), texture_key.GetWidth(),
+                  texture_key.GetHeight(), FormatInfo::Get(texture_key.format)->name,
+                  skipped_parts == 3 ? "base+mips" : (skipped_parts == 1 ? "base" : "mips"));
+    }
+  }
+}
+
+void TextureCache::Texture::UpdateUnchangedReloadSnapshot(
+    const std::unique_lock<std::recursive_mutex>& global_lock, bool loaded_base,
+    bool loaded_mips) {
+  (void)global_lock;
+  TextureKey texture_key = key();
+  if (texture_key.scaled_resolve) {
+    return;
+  }
+  const bool first_commit = unchanged_reload_load_count_ == 0;
+  ++unchanged_reload_load_count_;
+  SharedMemory& shared_memory = texture_cache().shared_memory();
+  auto update_part = [&](bool loaded, uint32_t page, uint32_t size, bool& gpu_written,
+                         bool still_outdated, std::vector<uint8_t>& snapshot) {
+    if (!loaded) {
+      return;
+    }
+    // Snapshot only content uploaded from guest RAM on a reload, never GPU-written content and
+    // never a load that a CPU write raced with (the part is still outdated, and the snapshot
+    // could differ from what the GPU actually holds).
+    if (first_commit || gpu_written || still_outdated || !size) {
+      if (!snapshot.empty()) {
+        texture_cache().unchanged_snapshot_bytes_ -= snapshot.size();
+        snapshot.clear();
+        snapshot.shrink_to_fit();
+      }
+      if (!still_outdated) {
+        gpu_written = false;
+      }
+      return;
+    }
+    const uint8_t* guest = shared_memory.DebugTranslatePhysical(page << 12);
+    if (!guest) {
+      if (!snapshot.empty()) {
+        texture_cache().unchanged_snapshot_bytes_ -= snapshot.size();
+        snapshot.clear();
+      }
+      gpu_written = false;
+      return;
+    }
+    if (snapshot.size() != size) {
+      constexpr uint64_t kMaxUnchangedSnapshotBytes = 128ull << 20;
+      if (texture_cache().unchanged_snapshot_bytes_ - snapshot.size() + size >
+          kMaxUnchangedSnapshotBytes) {
+        if (!snapshot.empty()) {
+          texture_cache().unchanged_snapshot_bytes_ -= snapshot.size();
+          snapshot.clear();
+        }
+        gpu_written = false;
+        return;
+      }
+      texture_cache().unchanged_snapshot_bytes_ += size - snapshot.size();
+      snapshot.resize(size);
+    }
+    std::memcpy(snapshot.data(), guest, size);
+    gpu_written = false;
+  };
+  update_part(loaded_base, texture_key.base_page, GetGuestBaseSize(), base_gpu_written_,
+              base_outdated_, base_snapshot_);
+  update_part(loaded_mips, texture_key.mip_page, GetGuestMipsSize(), mips_gpu_written_,
+              mips_outdated_, mips_snapshot_);
 }
 
 void TextureCache::Texture::MarkAsUsed() {
@@ -1297,6 +1457,22 @@ void TextureCache::Texture::WatchCallback(
       invalidated_by_gpu ? (is_mip ? "invalidate-gpu-mips" : "invalidate-gpu-base")
                          : (is_mip ? "invalidate-cpu-mips" : "invalidate-cpu-base"),
       UINT32_MAX, *this);
+  if (invalidated_by_gpu) {
+    if (is_mip) {
+      mips_gpu_written_ = true;
+    } else {
+      base_gpu_written_ = true;
+    }
+  }
+  if (const int32_t invalidate_log_remaining = REXCVAR_GET(debug_log_texture_invalidations);
+      invalidate_log_remaining > 0) {
+    REXCVAR_SET(debug_log_texture_invalidations, invalidate_log_remaining - 1);
+    const TextureKey watch_key = key();
+    REXGPU_INFO("[texture invalidate] {} {} {:08X}+{:X} {}x{}", invalidated_by_gpu ? "gpu" : "cpu",
+                is_mip ? "mips" : "base", (is_mip ? watch_key.mip_page : watch_key.base_page) << 12,
+                is_mip ? GetGuestMipsSize() : GetGuestBaseSize(), watch_key.GetWidth(),
+                watch_key.GetHeight());
+  }
   if (is_mip) {
     assert_not_zero(GetGuestMipsSize());
     mips_outdated_ = true;

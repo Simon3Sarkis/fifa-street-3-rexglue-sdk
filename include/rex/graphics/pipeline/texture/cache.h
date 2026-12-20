@@ -271,6 +271,12 @@ class TextureCache {
     void WatchCallback(const std::unique_lock<std::recursive_mutex>& global_lock, bool is_mip,
                        bool invalidated_by_gpu);
 
+    // texture_skip_unchanged_reloads: guest bytes of the last upload, per part, for textures loaded
+    // more than once, to skip a reload whose bytes are identical (cache.cpp).
+    void DiscardUnchangedOutdatedParts(const std::unique_lock<std::recursive_mutex>& global_lock);
+    void UpdateUnchangedReloadSnapshot(const std::unique_lock<std::recursive_mutex>& global_lock,
+                                       bool loaded_base, bool loaded_mips);
+
     // For LRU caching - updates the last usage frame and moves the texture to
     // the end of the usage queue. Must be called any time the texture is
     // referenced by any GPU work in the implementation to make sure it's not
@@ -314,6 +320,14 @@ class TextureCache {
     // Watch handles for the memory ranges.
     SharedMemory::WatchHandle base_watch_handle_ = nullptr;
     SharedMemory::WatchHandle mips_watch_handle_ = nullptr;
+
+    // texture_skip_unchanged_reloads: the last uploaded bytes of each part (only for textures that
+    // have been loaded at least twice and whose content comes from CPU-written guest memory).
+    std::vector<uint8_t> base_snapshot_;
+    std::vector<uint8_t> mips_snapshot_;
+    uint32_t unchanged_reload_load_count_ = 0;
+    bool base_gpu_written_ = false;
+    bool mips_gpu_written_ = false;
   };
 
   // Rules of data access in load shaders:
@@ -668,6 +682,8 @@ class TextureCache {
   std::unordered_map<TextureKey, std::unique_ptr<Texture>, TextureKey::Hasher> textures_;
 
   uint64_t textures_total_host_memory_usage_ = 0;
+  // texture_skip_unchanged_reloads: bytes kept in textures' upload snapshots.
+  uint64_t unchanged_snapshot_bytes_ = 0;
 
   Texture* texture_used_first_ = nullptr;
   Texture* texture_used_last_ = nullptr;
