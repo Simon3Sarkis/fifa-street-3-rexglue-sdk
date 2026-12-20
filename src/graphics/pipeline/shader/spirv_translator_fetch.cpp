@@ -47,6 +47,11 @@ REXCVAR_DEFINE_BOOL(spirv_texture_integer_num_format, true, "GPU/Shader",
                     "normalized value, before the exponent adjustment. FM3 reads its car shadow "
                     "height map (k_16_16, signed integer, exp_adjust -15) this way.")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(vulkan_offline_vertex_fetch_needed_words, false, "GPU/Vulkan",
+                    "vulkan_offline_vertex_fetch: each fetch reads only the words its format has "
+                    "(1 for 8_8_8_8, 2 for 16_16_16_16, ...), in the format's case, instead of 4 "
+                    "words for every fetch")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
 namespace rex::graphics {
 
@@ -616,24 +621,37 @@ void SpirvShaderTranslator::ProcessVertexFetchInstructionRuntime(
                            address_full);
   builder_->createStore(address, var_main_vfetch_address_);
 
-  // Load 4 words from the offset (the largest format) and swap their endianness.
+  // Load the words from the offset and swap their endianness: 4 (the largest format) here, or with
+  // vulkan_offline_vertex_fetch_needed_words, only the format's words in its case of the switch.
   address = builder_->createBinOp(spv::OpIAdd, type_int_, address, bits_s(word_2, 8, 23));
-  spv::Id loaded_words[4];
-  for (int32_t i = 0; i < 4; ++i) {
-    loaded_words[i] = LoadUint32FromSharedMemory(
-        i ? builder_->createBinOp(spv::OpIAdd, type_int_, address, int_const(i)) : address);
-  }
-  id_vector_temp_.clear();
-  id_vector_temp_.insert(id_vector_temp_.cend(), loaded_words, loaded_words + 4);
-  spv::Id words = builder_->createCompositeConstruct(type_uint4_, id_vector_temp_);
-  words = EndianSwap32Uint(
-      words, builder_->createBinOp(spv::OpBitwiseAnd, type_uint_, fetch_constant_word_1,
-                                   uint_const(0b11)));
-  spv::Id word_values[4];
-  spv::Id word_values_signed[4];
-  for (uint32_t i = 0; i < 4; ++i) {
-    word_values[i] = builder_->createCompositeExtract(words, type_uint_, i);
-    word_values_signed[i] = builder_->createUnaryOp(spv::OpBitcast, type_int_, word_values[i]);
+  const spv::Id endian =
+      builder_->createBinOp(spv::OpBitwiseAnd, type_uint_, fetch_constant_word_1, uint_const(0b11));
+  const bool needed_words_only = REXCVAR_GET(vulkan_offline_vertex_fetch_needed_words);
+  spv::Id word_values[4] = {};
+  spv::Id word_values_signed[4] = {};
+  auto load_words = [&](uint32_t count) {
+    for (uint32_t i = 0; i < count; ++i) {
+      spv::Id word = LoadUint32FromSharedMemory(
+          i ? builder_->createBinOp(spv::OpIAdd, type_int_, address, int_const(int32_t(i)))
+            : address);
+      word_values[i] = EndianSwap32Uint(word, endian);
+      word_values_signed[i] = builder_->createUnaryOp(spv::OpBitcast, type_int_, word_values[i]);
+    }
+  };
+  if (!needed_words_only) {
+    spv::Id loaded_words[4];
+    for (int32_t i = 0; i < 4; ++i) {
+      loaded_words[i] = LoadUint32FromSharedMemory(
+          i ? builder_->createBinOp(spv::OpIAdd, type_int_, address, int_const(i)) : address);
+    }
+    id_vector_temp_.clear();
+    id_vector_temp_.insert(id_vector_temp_.cend(), loaded_words, loaded_words + 4);
+    spv::Id words = builder_->createCompositeConstruct(type_uint4_, id_vector_temp_);
+    words = EndianSwap32Uint(words, endian);
+    for (uint32_t i = 0; i < 4; ++i) {
+      word_values[i] = builder_->createCompositeExtract(words, type_uint_, i);
+      word_values_signed[i] = builder_->createUnaryOp(spv::OpBitcast, type_int_, word_values[i]);
+    }
   }
 
   // Convert by the format, in a switch (the same case for every invocation of the draw).
@@ -677,6 +695,31 @@ void SpirvShaderTranslator::ProcessVertexFetchInstructionRuntime(
   for (int format_index = 0; format_index < kFormatCount; ++format_index) {
     builder_->nextSwitchSegment(segment_blocks, format_index);
     const RuntimeFormat& format = kFormats[format_index];
+    if (needed_words_only) {
+      uint32_t word_count;
+      switch (format.format) {
+        case xenos::VertexFormat::k_16_16_FLOAT:
+        case xenos::VertexFormat::k_16_16_16_16_FLOAT:
+          word_count = format.component_count / 2;
+          break;
+        case xenos::VertexFormat::k_32:
+        case xenos::VertexFormat::k_32_32:
+        case xenos::VertexFormat::k_32_32_32_32:
+        case xenos::VertexFormat::k_32_FLOAT:
+        case xenos::VertexFormat::k_32_32_FLOAT:
+        case xenos::VertexFormat::k_32_32_32_32_FLOAT:
+        case xenos::VertexFormat::k_32_32_32_FLOAT:
+          word_count = format.component_count;
+          break;
+        default:
+          word_count = 1;
+          for (uint32_t i = 0; i < format.component_count; ++i) {
+            word_count = std::max(word_count, uint32_t(format.packed[i][0]) + 1);
+          }
+          break;
+      }
+      load_words(word_count);
+    }
     spv::Id components[4] = {const_float_0_, const_float_0_, const_float_0_, const_float_0_};
     switch (format.format) {
       case xenos::VertexFormat::k_16_16_FLOAT:

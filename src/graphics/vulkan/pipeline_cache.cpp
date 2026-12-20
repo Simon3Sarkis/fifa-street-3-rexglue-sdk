@@ -84,8 +84,10 @@ REXCVAR_DEFINE_STRING(shader_build_progress_file, "", "GPU/Vulkan",
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
 REXCVAR_DECLARE(bool, vulkan_offline_pipelines);
+REXCVAR_DECLARE(bool, vulkan_offline_vertex_fetch_baked);
 REXCVAR_DECLARE(bool, vulkan_dynamic_rendering);
 REXCVAR_DECLARE(bool, vulkan_offline_vertex_fetch);
+REXCVAR_DECLARE(bool, vulkan_offline_param_gen_variants);
 REXCVAR_DECLARE(bool, vulkan_offline_lto_background);
 REXCVAR_DECLARE(int32_t, vulkan_offline_dynamic_state3);
 
@@ -425,6 +427,9 @@ bool VulkanPipelineCache::Initialize() {
       offline_amd_lto_ = properties.driverID == VK_DRIVER_ID_AMD_PROPRIETARY;
       offline_lto_background_ = REXCVAR_GET(vulkan_offline_lto_background);
       offline_vertex_fetch_ = REXCVAR_GET(vulkan_offline_vertex_fetch);
+      offline_vertex_fetch_baked_ =
+          offline_vertex_fetch_ && REXCVAR_GET(vulkan_offline_vertex_fetch_baked);
+      offline_param_gen_variants_ = REXCVAR_GET(vulkan_offline_param_gen_variants);
       REXGPU_INFO(
           "[offline] Pipelines from shader libraries: fast linking {}, dynamic polygon mode {}, "
           "depth clamp {}, samples {}, sample mask {}, blending {}, AMD depth-only LTO {} (background {}), "
