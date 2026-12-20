@@ -56,10 +56,11 @@
 #include <rex/ui/renderdoc_api.h>
 
 REXCVAR_DEFINE_BOOL(vsync, false, "GPU", "Enable vertical sync");
-REXCVAR_DEFINE_BOOL(gpu_batch_type0_writes, false, "GPU",
+REXCVAR_DEFINE_BOOL(gpu_batch_type0_writes, true, "GPU",
                     "Type-0 packets that write a run of registers go through WriteRegistersFromMem (the "
                     "backend's batched path: shader constants copied at once, one invalidation per run) "
-                    "instead of one WriteRegister call per register");
+                    "instead of one WriteRegister call per register. Default on (Forza 3 Deck A/B: "
+                    "55.1/55.5 -> 59.0/58.6 FPS, command thread 16.9/16.2 -> 14.1/14.2 ms a frame)");
 REXCVAR_DEFINE_BOOL(debug_log_shader_loads, false, "GPU/Debug",
                     "Log the first load of each shader: hash, size, and whether its words come from guest memory "
                     "(IM_LOAD, with the address) or inline in the command stream (IM_LOAD_IMMEDIATE)");
