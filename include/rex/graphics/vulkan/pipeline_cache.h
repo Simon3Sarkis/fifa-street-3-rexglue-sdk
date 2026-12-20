@@ -101,6 +101,9 @@ class VulkanPipelineCache {
   // whose shaders were not in the shader storage yet) is translated there and built on the
   // creation threads, so its first draw finds it ready.
   void PrepareGuestShader(xenos::ShaderType type, const uint32_t* ucode, uint32_t dword_count);
+  // Loads the shaders handed to PrepareGuestShader now instead of at the next submission end, so a
+  // draw in the very first frame after loading (before any submission has ended) finds them.
+  void FlushPreparedShaders();
 
   // vulkan_offline_pipelines: guest pipelines depend only on the shaders and the render target
   // formats. Render state is dynamic (VK_EXT_extended_dynamic_state 1, 2, 3), and each pipeline
