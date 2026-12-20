@@ -50,9 +50,15 @@
 #include <rex/system/kernel_state.h>
 #include <rex/system/user_module.h>
 #include <rex/thread.h>
+
+#include <mutex>
+#include <unordered_set>
 #include <rex/ui/renderdoc_api.h>
 
 REXCVAR_DEFINE_BOOL(vsync, false, "GPU", "Enable vertical sync");
+REXCVAR_DEFINE_BOOL(debug_log_shader_loads, false, "GPU/Debug",
+                    "Log the first load of each shader: hash, size, and whether its words come from guest memory "
+                    "(IM_LOAD, with the address) or inline in the command stream (IM_LOAD_IMMEDIATE)");
 
 REXCVAR_DEFINE_INT32(wait_reg_mem_spin_us, 2000, "GPU",
                      "WAIT_REG_MEM: poll with yields for this long before sleeping between polls "
@@ -1941,6 +1947,22 @@ bool CommandProcessor::ExecutePacketType3_SET_SHADER_CONSTANTS(memory::RingBuffe
   return true;
 }
 
+void CommandProcessor::LogShaderLoad(Shader* shader, xenos::ShaderType type, uint32_t guest_address,
+                                     uint32_t dwords, bool immediate) {
+  if (!REXCVAR_GET(debug_log_shader_loads) || !shader) {
+    return;
+  }
+  static std::mutex lock;
+  static std::unordered_set<uint64_t> seen;
+  std::lock_guard<std::mutex> guard(lock);
+  if (!seen.insert(shader->ucode_data_hash()).second) {
+    return;
+  }
+  REXGPU_INFO("[shader load] {} {:016X} {} words {}", type == xenos::ShaderType::kVertex ? "vs" : "ps",
+              shader->ucode_data_hash(), dwords,
+              immediate ? std::string("inline (IM_LOAD_IMMEDIATE)") : fmt::format("at {:08X}", guest_address));
+}
+
 bool CommandProcessor::ExecutePacketType3_IM_LOAD(memory::RingBuffer* reader, uint32_t packet,
                                                   uint32_t count) {
   SCOPE_profile_cpu_f("gpu");
@@ -1956,6 +1978,7 @@ bool CommandProcessor::ExecutePacketType3_IM_LOAD(memory::RingBuffer* reader, ui
 
   auto shader =
       LoadShader(shader_type, addr, memory_->TranslatePhysical<uint32_t*>(addr), size_dwords);
+  LogShaderLoad(shader, shader_type, addr, size_dwords, false);
   switch (shader_type) {
     case xenos::ShaderType::kVertex:
       active_vertex_shader_ = shader;
@@ -1986,6 +2009,7 @@ bool CommandProcessor::ExecutePacketType3_IM_LOAD_IMMEDIATE(memory::RingBuffer* 
   assert_true(count - 2 >= size_dwords);
   auto shader = LoadShader(shader_type, uint32_t(reader->read_ptr()),
                            reinterpret_cast<uint32_t*>(reader->read_ptr()), size_dwords);
+  LogShaderLoad(shader, shader_type, 0, size_dwords, true);
   switch (shader_type) {
     case xenos::ShaderType::kVertex:
       active_vertex_shader_ = shader;

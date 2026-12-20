@@ -243,6 +243,8 @@ class CommandProcessor {
                                             uint32_t count);
   bool ExecutePacketType3_SET_SHADER_CONSTANTS(memory::RingBuffer* reader, uint32_t packet,
                                                uint32_t count);
+  void LogShaderLoad(Shader* shader, xenos::ShaderType type, uint32_t guest_address, uint32_t dwords,
+                     bool immediate);
   bool ExecutePacketType3_IM_LOAD(memory::RingBuffer* reader, uint32_t packet, uint32_t count);
   bool ExecutePacketType3_IM_LOAD_IMMEDIATE(memory::RingBuffer* reader,
 

@@ -79,6 +79,8 @@ REXCVAR_DEFINE_STRING(shader_build_progress_file, "", "GPU/Vulkan",
                       "to this file")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
+REXCVAR_DEFINE_BOOL(vulkan_log_new_pipelines, false, "GPU/Vulkan",
+                    "Log each pipeline made at a draw (none stored matched): its shaders' hashes and sizes");
 REXCVAR_DEFINE_BOOL(vulkan_tessellation_wireframe, false, "GPU/Vulkan",
                     "Render tessellation as wireframe")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
@@ -1333,6 +1335,14 @@ bool VulkanPipelineCache::ConfigurePipeline(
   }
 
   // Create the pipeline if not already existing.
+  if (REXCVAR_GET(vulkan_log_new_pipelines)) {
+    // Which shaders a pipeline made at a draw has (no description in storage matched): for preparing them.
+    REXGPU_INFO("[new pipeline] vs {:016X} ({} words) ps {:016X} ({} words) prim {} rt mask {:X}",
+                vertex_shader->shader().ucode_data_hash(), vertex_shader->shader().ucode_dword_count(),
+                pixel_shader ? pixel_shader->shader().ucode_data_hash() : 0,
+                pixel_shader ? pixel_shader->shader().ucode_dword_count() : 0,
+                uint32_t(primitive_processing_result.host_primitive_type), normalized_color_mask);
+  }
   auto& pipeline = *pipelines_.emplace(description, Pipeline()).first;
   PipelineCreationArguments creation_arguments_real;
   if (!TryGetPipelineCreationArgumentsForDescription(description, &pipeline,
