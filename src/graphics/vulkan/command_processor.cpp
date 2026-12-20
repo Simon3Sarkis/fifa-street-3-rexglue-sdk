@@ -199,6 +199,12 @@ REXCVAR_DEFINE_BOOL(gpu_skip_unchanged_fetch_constant_writes, false, "GPU/Vulkan
                     "residency when the guest rewrites a fetch constant with the value it already "
                     "has")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(gpu_fast_state_register_writes, false, "GPU/Vulkan",
+                    "Store runs and single writes of plain state registers (not shader float, bool, "
+                    "loop or fetch constants, and not the scratch, COHER or gamma ramp LUT registers) "
+                    "straight into the register file, instead of through the per-register checks in "
+                    "CommandProcessor::WriteRegister")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_INT32(debug_log_frame_timing, 0, "GPU/Debug",
                      "Log this many frames' timing: '[frame cpu]' (swap interval, command processor "
                      "waits) and '[frame gpu]' (GPU span; needs GPU timestamps, e.g. "
@@ -2634,7 +2640,45 @@ void VulkanCommandProcessor::ShutdownContext() {
   CommandProcessor::ShutdownContext();
 }
 
+namespace {
+// Registers whose writes are plain stores into the register file: no shader/fetch constant buffer
+// invalidation, no scratch writeback, no gamma ramp LUT sequence and no out-of-range storage.
+inline bool IsPlainStateRegisterIndex(uint32_t index) {
+  if (index >= RegisterFile::kRegisterCount) {
+    return false;
+  }
+  if (index >= XE_GPU_REG_SHADER_CONSTANT_000_X && index <= XE_GPU_REG_SHADER_CONSTANT_511_W) {
+    return false;
+  }
+  if (index >= XE_GPU_REG_SHADER_CONSTANT_BOOL_000_031 &&
+      index <= XE_GPU_REG_SHADER_CONSTANT_LOOP_31) {
+    return false;
+  }
+  if (index >= XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0 &&
+      index <= XE_GPU_REG_SHADER_CONSTANT_FETCH_31_5) {
+    return false;
+  }
+  if (index >= XE_GPU_REG_SCRATCH_REG0 && index <= XE_GPU_REG_SCRATCH_REG7) {
+    return false;
+  }
+  switch (index) {
+    case XE_GPU_REG_COHER_STATUS_HOST:
+    case XE_GPU_REG_DC_LUT_RW_INDEX:
+    case XE_GPU_REG_DC_LUT_SEQ_COLOR:
+    case XE_GPU_REG_DC_LUT_PWL_DATA:
+    case XE_GPU_REG_DC_LUT_30_COLOR:
+      return false;
+    default:
+      return true;
+  }
+}
+}  // namespace
+
 void VulkanCommandProcessor::WriteRegister(uint32_t index, uint32_t value) {
+  if (REXCVAR_GET(gpu_fast_state_register_writes) && IsPlainStateRegisterIndex(index)) {
+    register_file_->values[index] = value;
+    return;
+  }
   const bool is_fetch_constant =
       index >= XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0 && index <= XE_GPU_REG_SHADER_CONSTANT_FETCH_31_5;
   const uint32_t old_value = is_fetch_constant ? register_file_->values[index] : 0;
@@ -2785,6 +2829,26 @@ void VulkanCommandProcessor::WriteRegistersFromMem(uint32_t start_index, uint32_
       texture_cache_->TextureFetchConstantsWritten(first_fetch_dword / 6, last_fetch_dword / 6);
     }
     InvalidateVertexBufferResidencyRange(first_fetch_dword / 2, last_fetch_dword / 2);
+    return;
+  }
+
+  if (REXCVAR_GET(gpu_fast_state_register_writes)) {
+    uint32_t plain_run_start = 0;
+    for (uint32_t i = 0; i < num_registers; ++i) {
+      if (IsPlainStateRegisterIndex(start_index + i)) {
+        continue;
+      }
+      if (i > plain_run_start) {
+        memory::copy_and_swap(register_file_->values + start_index + plain_run_start,
+                              base + plain_run_start, i - plain_run_start);
+      }
+      WriteRegister(start_index + i, memory::load_and_swap<uint32_t>(base + i));
+      plain_run_start = i + 1;
+    }
+    if (num_registers > plain_run_start) {
+      memory::copy_and_swap(register_file_->values + start_index + plain_run_start,
+                            base + plain_run_start, num_registers - plain_run_start);
+    }
     return;
   }
 
