@@ -530,7 +530,8 @@ bool ReXApp::SetupEnvironment() {
                                         log_level_str, category_levels);
   if (log_file_cvar.empty()) {
     log_config.app_name = std::string(GetName());
-    log_config.log_dir = (exe_dir / "logs").string();
+    log_config.log_dir =
+        (resolved_defaults_.log_root.empty() ? exe_dir / "logs" : resolved_defaults_.log_root).string();
   }
 
   rex::InitLogging(log_config);

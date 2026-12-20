@@ -49,6 +49,8 @@ struct PathConfig {
   std::filesystem::path cache_root;
   std::filesystem::path metadata_root;
   std::filesystem::path config_path;
+  // Where the log files go; empty = logs/ in the app's folder (a launcher's data folder, for one).
+  std::filesystem::path log_root;
 };
 
 namespace ui {
