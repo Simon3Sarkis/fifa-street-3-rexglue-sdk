@@ -1213,7 +1213,15 @@ bool CommandProcessor::ExecutePacketType3_XE_SWAP(memory::RingBuffer* reader, ui
   {
     PROFILE_SCOPE_COUNTER(kCpuSwapUs);
     ScopedWaitStat swap_stat(WaitStat::kSwap);
+    const auto swap_start = std::chrono::steady_clock::now();
     IssueSwap(frontbuffer_ptr, frontbuffer_width, frontbuffer_height);
+    // A single slow swap (100 ms or more, rare): always logged, with the presenter's own slow-step lines.
+    const auto swap_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::steady_clock::now() - swap_start)
+                             .count();
+    if (swap_ms >= 100) {
+      REXGPU_WARN("Slow swap: {} ms in IssueSwap (frame {})", swap_ms, counter_);
+    }
   }
 
 #ifdef REXGLUE_ENABLE_PERF_COUNTERS

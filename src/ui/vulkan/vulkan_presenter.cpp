@@ -128,6 +128,14 @@ void AccumulateAndMaybeLogPresentTiming(bool execute_ui_drawers, uint64_t acquir
                                         uint64_t end_command_buffer_us, uint64_t submit_us,
                                         uint64_t present_us, uint64_t total_us) {
   static VulkanPresentTimingStats stats;
+  // A single slow paint (50 ms or more, rare): always logged, to name the step a present stall is in.
+  if (total_us >= 50000) {
+    REXLOG_WARN(
+        "VulkanPresenter: slow paint {} ms (acquire {} ms, record {} ms, end {} ms, submit {} ms, "
+        "present {} ms)",
+        total_us / 1000, acquire_us / 1000, consume_and_record_us / 1000, end_command_buffer_us / 1000,
+        submit_us / 1000, present_us / 1000);
+  }
   if (!REXCVAR_GET(vulkan_present_timing_log)) {
     stats = {};
     return;
@@ -1213,7 +1221,12 @@ bool VulkanPresenter::RefreshGuestOutputImpl(
   VulkanGuestOutputRefreshContext context(is_8bpc_out_ref, image_instance.image->image(),
                                           image_instance.image->view(), image_instance.version,
                                           image_instance.ever_successfully_refreshed);
+  const auto refresher_start = std::chrono::steady_clock::now();
   bool refresher_succeeded = refresher(context);
+  const uint64_t refresher_us = ElapsedUs(refresher_start, std::chrono::steady_clock::now());
+  if (refresher_us >= 50000) {
+    REXLOG_WARN("VulkanPresenter: guest output refresher took {} ms", refresher_us / 1000);
+  }
   if (refresher_succeeded) {
     image_instance.ever_successfully_refreshed = true;
   }
@@ -1232,8 +1245,14 @@ bool VulkanPresenter::RefreshGuestOutputImpl(
   {
     VulkanSubmissionTracker::FenceAcquisition fence_acqusition(
         guest_output_image_refresher_submission_tracker_.AcquireFenceToAdvanceSubmission());
+    const auto queue_wait_start = std::chrono::steady_clock::now();
     const VulkanDevice::Queue::Acquisition queue_acquisition =
         vulkan_device_->AcquireQueue(vulkan_device_->queue_family_graphics_compute(), 0);
+    const uint64_t queue_wait_us = ElapsedUs(queue_wait_start, std::chrono::steady_clock::now());
+    if (queue_wait_us >= 50000) {
+      REXLOG_WARN("VulkanPresenter: guest output refresh waited {} ms for the graphics queue",
+                  queue_wait_us / 1000);
+    }
     if (dfn.vkQueueSubmit(queue_acquisition.queue(), 0, nullptr, fence_acqusition.fence()) !=
         VK_SUCCESS) {
       fence_acqusition.SubmissionSucceededSignalFailed();
