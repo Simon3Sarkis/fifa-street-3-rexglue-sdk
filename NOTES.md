@@ -66,6 +66,17 @@ Queue: `run_locked.ps1` (wait file `_shared\locks\wait\sdk.txt`, one waiter at a
      view, medians interval 17.1 ms, wait_reg_mem 9.1 ms, submit 2.6 ms, swap 1.4 ms, 3,287 draws, 59 copies
      (runs\g2P0.log; not split by stretch yet).
    - Not started: the 39 ms vkQueueSubmit (GRAW 2's frame 2234, hitch3_m04).
+- Messages while paused, for the restart:
+   - GRAW (un-paused for glitches / shader stutter) asked for the graw + offline-shaders merge as a pushed branch;
+     told it how to resolve the two conflicts itself (adjacent cvar blocks, keep both) and to leave the three switches
+     off. Its cold campaign run at defaults (graw 7efeacb1, cold6_train / cold6_miss, 1868 libraries / 154 shaders):
+     18 libraries in play per tour, 0 first-use pipelines; at the campaign menu (62 ms frame) pre-raster vs 3D778461 /
+     4174C674 with ps 3445071A/0002400000000003 gs 3 (61 / 83 ms), vs BBF18A9A with ps B92B8AA0/0002400000000001 gs 3
+     (42 ms), fragment 3445071A/...3 (17), 25BED702/...3 (19), B92B8AA0/0002000000000001 (11), 2E372EA2/
+     0002400000010001 and /0002400000000001 (8 each); at Training's first frame (193.5 / 160.7 ms) vs 4174C674 with
+     ps 3445071A/0002400000000003 gs 0 (63 ms), vs 7F2F85DF without ps (33 ms), fragment 3445071A/0002000000000003
+     (24 ms). So gs 3 (point sprite / rect list) pre-raster libraries and early-hint variants of stored pixel shaders
+     aren't prepared at boot. Logs GRAW\work\runs\cold6_train.log, cold6_miss.log; its cold mp lines to follow.
 4. Branch state: offline-shaders, perf-overlay, forza3-squeeze-y, wide-projection pushed; graw-offline-test,
    kc-offline-test, graw2-cp local test merges only.
 
