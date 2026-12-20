@@ -28,6 +28,9 @@
 #include <rex/logging.h>
 #include <rex/math.h>
 
+REXCVAR_DEFINE_INT32(log_rt_transfers, 0, "GPU",
+                     "Debug: log this many render target ownership transfers (destination, tile range, "
+                     "source), to see why the host render target path copies (0 = off)");
 REXCVAR_DEFINE_BOOL(mrt_edram_used_range_clamp_to_min, true, "GPU",
                     "Clamp MRT EDRAM used range to minimum");
 
@@ -688,6 +691,16 @@ bool RenderTargetCache::Update(bool is_rasterization_done,
     uint32_t rt_bit_index = rt_base_index.second;
     ChangeOwnership(rt_keys[rt_bit_index], 0, rt_lengths_tiles[i],
                     interlock_barrier_only ? nullptr : &last_update_transfers_[rt_bit_index]);
+    static int32_t transfers_logged = 0;
+    if (!interlock_barrier_only && transfers_logged < REXCVAR_GET(log_rt_transfers)) {
+      for (const Transfer& t : last_update_transfers_[rt_bit_index]) {
+        if (transfers_logged++ >= REXCVAR_GET(log_rt_transfers)) break;
+        REXGPU_INFO("rt transfer: to {} (slot {}) tiles {}-{} from {}{}{}", rt_keys[rt_bit_index].GetDebugName(),
+                    rt_bit_index, t.start_tiles, t.end_tiles, t.source->key().GetDebugName(),
+                    t.host_depth_source ? ", host depth from " : "",
+                    t.host_depth_source ? t.host_depth_source->key().GetDebugName() : "");
+      }
+    }
   }
 
   if (interlock_barrier_only) {
