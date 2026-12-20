@@ -4810,6 +4810,11 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
                                        IndexBufferInfo* index_buffer_info,
                                        bool major_mode_explicit) {
   frame_work_.draws.fetch_add(1, std::memory_order_relaxed);
+  // Shaders the game handed over during loading (before the first frame's submission ended) must be
+  // loaded and their libraries started before this draw waits for them.
+  if (pipeline_cache_) {
+    pipeline_cache_->FlushPreparedShaders();
+  }
   ScopedWaitStat draw_stat(WaitStat::kDraw);
 #if XE_GPU_FINE_GRAINED_DRAW_SCOPES
   SCOPE_profile_cpu_f("gpu");

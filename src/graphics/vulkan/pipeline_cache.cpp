@@ -4021,6 +4021,10 @@ void VulkanPipelineCache::PrepareGuestShader(xenos::ShaderType type, const uint3
   prepare_pending_.store(true, std::memory_order_release);
 }
 
+void VulkanPipelineCache::FlushPreparedShaders() {
+  ProcessPreparedShaders();
+}
+
 void VulkanPipelineCache::ProcessPreparedShaders() {
   if (!prepare_pending_.load(std::memory_order_acquire) && !waiting_pipelines_changed_) {
     return;
@@ -4039,7 +4043,14 @@ void VulkanPipelineCache::ProcessPreparedShaders() {
   size_t new_shaders = 0;
   for (auto& [type, ucode] : batch) {
     const uint64_t hash = XXH3_64bits(ucode.data(), ucode.size() * sizeof(uint32_t));
-    if (shaders_.count(hash)) {
+    if (auto existing_it = shaders_.find(hash); existing_it != shaders_.end()) {
+      // Already loaded by a draw before this queue was processed (the game hands over its shaders
+      // during loading and draws in the first frame): its pipeline libraries still have to be made.
+      VulkanShader* existing = existing_it->second;
+      if (offline_ && !existing->offline_prepared() &&
+          !existing->offline_preparing().load(std::memory_order_acquire)) {
+        PrepareOfflineShaderInBackground(*existing);
+      }
       continue;
     }
     VulkanShader* shader = LoadShader(type, ucode.data(), uint32_t(ucode.size()), hash);
