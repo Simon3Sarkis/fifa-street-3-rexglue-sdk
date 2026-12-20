@@ -68,9 +68,12 @@ REXCVAR_DEFINE_BOOL(debug_log_shader_loads, false, "GPU/Debug",
 REXCVAR_DEFINE_INT32(wait_reg_mem_spin_us, 2000, "GPU",
                      "WAIT_REG_MEM: poll with yields for this long before sleeping between polls "
                      "(0 = always sleep, the old behaviour)");
-REXCVAR_DEFINE_INT32(gpu_command_thread_cpu, -1, "GPU",
+REXCVAR_DEFINE_INT32(gpu_command_thread_cpu, 0, "GPU",
                      "Linux: pin the GPU command processor thread to this CPU and keep the other "
-                     "threads of the process off that CPU's core (-1 = off)");
+                     "threads of the process off that CPU's core (-1 = off). Default 0 on Forza 3 "
+                     "(Deck A/B with the other new defaults: 59.2 -> 59.4 fps, 78% -> 89% of seconds "
+                     "at 60, command thread 14.9 -> 14.0 ms a frame); ignored on Windows and with "
+                     "fewer than 4 CPUs");
 REXCVAR_DEFINE_INT32(wait_reg_mem_spin_wine_us, 0, "GPU",
                      "wait_reg_mem_spin_us to use under Wine / Proton and on Linux (0 = the same). "
                      "On the Steam Deck a long spin keeps the CPU clock up; on native Windows with "
