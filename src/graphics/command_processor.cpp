@@ -56,6 +56,10 @@
 #include <rex/ui/renderdoc_api.h>
 
 REXCVAR_DEFINE_BOOL(vsync, false, "GPU", "Enable vertical sync");
+REXCVAR_DEFINE_BOOL(gpu_batch_type0_writes, false, "GPU",
+                    "Type-0 packets that write a run of registers go through WriteRegistersFromMem (the "
+                    "backend's batched path: shader constants copied at once, one invalidation per run) "
+                    "instead of one WriteRegister call per register");
 REXCVAR_DEFINE_BOOL(debug_log_shader_loads, false, "GPU/Debug",
                     "Log the first load of each shader: hash, size, and whether its words come from guest memory "
                     "(IM_LOAD, with the address) or inline in the command stream (IM_LOAD_IMMEDIATE)");
@@ -897,6 +901,12 @@ bool CommandProcessor::ExecutePacketType0(memory::RingBuffer* reader, uint32_t p
 
   uint32_t base_index = (packet & 0x7FFF);
   uint32_t write_one_reg = (packet >> 15) & 0x1;
+  if (!write_one_reg && count > 1 && REXCVAR_GET(gpu_batch_type0_writes)) {
+    // The same registers in the same order; WriteRegistersFromMem falls back to WriteRegister for runs
+    // the backend has no batched form of.
+    WriteRegisterRangeFromRing(reader, base_index, count);
+    return true;
+  }
   for (uint32_t m = 0; m < count; m++) {
     uint32_t reg_data = reader->ReadAndSwap<uint32_t>();
     uint32_t target_index = write_one_reg ? base_index : base_index + m;
