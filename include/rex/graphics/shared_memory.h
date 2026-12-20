@@ -85,6 +85,14 @@ class SharedMemory {
     return memory_.TranslatePhysical<const uint8_t*>(address);
   }
 
+  // Diagnostics: device-local sparse host GPU memory currently committed for guest RAM.
+  uint32_t host_gpu_memory_sparse_allocations() const {
+    return host_gpu_memory_sparse_allocations_;
+  }
+  uint32_t host_gpu_memory_sparse_used_bytes() const {
+    return host_gpu_memory_sparse_used_bytes_;
+  }
+
   // Marks the range and, if not exact_range, potentially its surroundings
   // (to up to the first GPU-written page, as an access violation exception
   // count optimization) as modified by the CPU, also invalidating GPU-written

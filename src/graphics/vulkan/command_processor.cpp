@@ -232,6 +232,11 @@ REXCVAR_DEFINE_INT32(debug_log_frame_timing, 0, "GPU/Debug",
                      "waits) and '[frame gpu]' (GPU span; needs GPU timestamps, e.g. "
                      "vulkan_gpu_timestamp_buckets) lines, joined by frame number")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_INT32(debug_log_vram_budget_interval_frames, 0, "GPU/Debug",
+                     "Every this many completed submissions, log VMA heap usage, live texture / "
+                     "render target allocation bytes, texture cache host memory usage and sparse "
+                     "shared memory committed in device-local memory (0 = off)")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_INT32(debug_log_memexport_remaining, 0, "GPU/Debug",
                      "Log this many memexport-capable draws (shaders, destination ranges, whether "
                      "a render pass is open)");
@@ -8123,6 +8128,15 @@ void VulkanCommandProcessor::CheckSubmissionFenceAndDeviceLoss(uint64_t await_su
   render_target_cache_->CompletedSubmissionUpdated();
 
   texture_cache_->CompletedSubmissionUpdated(submission_completed_);
+
+  if (const int32_t vram_log_interval = REXCVAR_GET(debug_log_vram_budget_interval_frames);
+      vram_log_interval > 0) {
+    static int32_t vram_log_counter = 0;
+    if (++vram_log_counter >= vram_log_interval) {
+      vram_log_counter = 0;
+      texture_cache_->LogVramStatistics();
+    }
+  }
 
   ProcessGpuTimestampResults();
 

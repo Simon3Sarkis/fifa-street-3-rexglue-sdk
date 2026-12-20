@@ -593,6 +593,10 @@ class TextureCache {
   virtual void UpdateTextureBindingsImpl(uint32_t /*fetch_constant_mask*/) {}
   bool DebugIsTeamProfileBackgroundTexture(const Texture& texture) const;
 
+  // Diagnostics.
+  uint64_t textures_total_host_memory_usage() const { return textures_total_host_memory_usage_; }
+  size_t texture_count() const { return textures_.size(); }
+
  private:
   struct PendingTextureLoad {
     Texture* texture = nullptr;

@@ -3333,6 +3333,39 @@ void VulkanTextureCache::UseScaledResolveBufferForWrite(uint64_t written_start_s
       std::make_pair(combined_start, combined_end - combined_start);
 }
 
+void VulkanTextureCache::LogVramStatistics() {
+  VmaTotalStatistics stats = {};
+  vmaCalculateStatistics(vma_allocator_, &stats);
+  VmaBudget budgets[VK_MAX_MEMORY_HEAPS] = {};
+  vmaGetHeapBudgets(vma_allocator_, budgets);
+  const VkPhysicalDeviceMemoryProperties* mem_props = nullptr;
+  vmaGetMemoryProperties(vma_allocator_, &mem_props);
+  char heaps[256];
+  size_t heaps_len = 0;
+  for (uint32_t i = 0; i < mem_props->memoryHeapCount && i < VK_MAX_MEMORY_HEAPS; ++i) {
+    const bool device_local =
+        (mem_props->memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0;
+    if (heaps_len + 80 >= sizeof(heaps)) {
+      break;
+    }
+    heaps_len += std::snprintf(heaps + heaps_len, sizeof(heaps) - heaps_len,
+                               "%sheap%u%s use=%lluMB budget=%lluMB", i ? " | " : "", i,
+                               device_local ? "(DL)" : "",
+                               (unsigned long long)(budgets[i].usage >> 20),
+                               (unsigned long long)(budgets[i].budget >> 20));
+  }
+  REXLOG_INFO(
+      "vram: {} | vma alloc={}MB block={}MB allocs={} blocks={} | textures={} cache_host={}MB | "
+      "shared sparse={}MB ({} allocs)",
+      heaps, (unsigned long long)(stats.total.statistics.allocationBytes >> 20),
+      (unsigned long long)(stats.total.statistics.blockBytes >> 20),
+      (unsigned long long)stats.total.statistics.allocationCount,
+      (unsigned long long)stats.total.statistics.blockCount, texture_count(),
+      (unsigned long long)((textures_total_host_memory_usage() + ((UINT64_C(1) << 20) - 1)) >> 20),
+      (unsigned long long)(shared_memory().host_gpu_memory_sparse_used_bytes() >> 20),
+      shared_memory().host_gpu_memory_sparse_allocations());
+}
+
 bool VulkanTextureCache::Initialize() {
   const ui::vulkan::VulkanDevice* const vulkan_device = command_processor_.GetVulkanDevice();
   const ui::vulkan::VulkanInstance::Functions& ifn = vulkan_device->vulkan_instance()->functions();

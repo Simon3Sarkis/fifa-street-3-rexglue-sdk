@@ -60,6 +60,10 @@ class VulkanTextureCache final : public TextureCache {
     bool operator!=(const SamplerParameters& parameters) const { return value != parameters.value; }
   };
 
+  // Diagnostics: logs VMA heap budgets / live allocation bytes, the texture cache's tracked
+  // host memory usage, and the sparse shared memory committed in device-local memory.
+  void LogVramStatistics();
+
   // Transient descriptor set layouts must be initialized in the command
   // processor.
   static std::unique_ptr<VulkanTextureCache> Create(
