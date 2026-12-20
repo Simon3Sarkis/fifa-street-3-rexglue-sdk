@@ -1092,6 +1092,16 @@ uint32_t VulkanPipelineCache::PrepareOfflineShaderNow(VulkanShader& shader) {
   return PrepareOfflineShader(prepared, *shader_translator_, ucode_disasm_buffer_, false);
 }
 
+void VulkanPipelineCache::PrepareLoadedShaderInBackground(VulkanShader& shader) {
+  if (!offline_) {
+    return;
+  }
+  if (shader.offline_prepared() || shader.offline_preparing().load(std::memory_order_acquire)) {
+    return;
+  }
+  PrepareOfflineShaderInBackground(shader);
+}
+
 void VulkanPipelineCache::PrepareOfflineShaderInBackground(VulkanShader& shader) {
   if (!offline_) {
     return;
