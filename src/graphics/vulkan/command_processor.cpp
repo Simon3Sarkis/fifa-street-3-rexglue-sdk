@@ -4700,9 +4700,9 @@ void VulkanCommandProcessor::LogUiExtents(const Shader& vertex_shader, uint32_t 
     return v;
   };
   REXGPU_INFO("[ui extents] vs={:016X} n={} x {:.2f}..{:.2f} y {:.2f}..{:.2f} | c0 {:.5f} {:.5f} {:.5f} {:.5f} "
-              "| c12.x {:.5f} c13.x {:.5f} c15 {:.5f} {:.5f}",
+              "| c12.x {:.5f} c13.x {:.5f} c15 {:.5f} {:.5f} | c1.x {:.5f} c3.x {:.5f} c3.y {:.5f}",
               vertex_shader.ucode_data_hash(), index_count, min_x, max_x, min_y, max_y, c(0), c(1), c(2), c(3),
-              c(48), c(52), c(60), c(61));
+              c(48), c(52), c(60), c(61), c(4), c(12), c(13));
 }
 
 bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t index_count,
