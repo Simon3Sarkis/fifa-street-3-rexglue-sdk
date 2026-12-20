@@ -36,6 +36,10 @@
 #include <rex/ui/vulkan/util.h>
 
 REXCVAR_DEFINE_BOOL(non_seamless_cube_map, false, "GPU", "Use non-seamless cube map sampling");
+REXCVAR_DEFINE_INT32(debug_log_texture_loads, 0, "GPU/Debug",
+                     "Log this many texture loads into host textures (guest address, size, key: "
+                     "dimensions, format, tiled, scaled resolve), to see what uploads cost per frame")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_BOOL(vulkan_scaled_resolve_write_barrier_overlap_only, false, "GPU/Vulkan",
                     "Skip consecutive scaled resolve write barriers when destination ranges do "
                     "not overlap")
@@ -1771,6 +1775,47 @@ bool VulkanTextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture,
   VulkanCommandProcessor::frame_work_.texture_loads.fetch_add(1, std::memory_order_relaxed);
   VulkanTexture& vulkan_texture = static_cast<VulkanTexture&>(texture);
   TextureKey texture_key = vulkan_texture.key();
+  if (const int32_t load_log_remaining = REXCVAR_GET(debug_log_texture_loads);
+      load_log_remaining > 0) {
+    REXCVAR_SET(debug_log_texture_loads, load_log_remaining - 1);
+    auto guest_content_hash = [](const uint8_t* data, uint32_t size) -> uint64_t {
+      uint64_t h = 0xCBF29CE484222325ull;
+      if (!data) {
+        return 0;
+      }
+      for (uint32_t i = 0; i + 8 <= size; i += 8) {
+        uint64_t w;
+        std::memcpy(&w, data + i, 8);
+        h ^= w;
+        h *= 0x9E3779B97F4A7C15ull;
+        h ^= h >> 29;
+      }
+      for (uint32_t i = size & ~uint32_t(7); i < size; ++i) {
+        h ^= data[i];
+        h *= 0x100000001B3ull;
+      }
+      return h;
+    };
+    const uint64_t base_content_hash =
+        texture_key.scaled_resolve ? 0
+                                   : guest_content_hash(shared_memory().DebugTranslatePhysical(
+                                                            texture_key.base_page << 12),
+                                                        vulkan_texture.GetGuestBaseSize());
+    const uint64_t mips_content_hash =
+        texture_key.scaled_resolve ? 0
+                                   : guest_content_hash(shared_memory().DebugTranslatePhysical(
+                                                            texture_key.mip_page << 12),
+                                                        vulkan_texture.GetGuestMipsSize());
+    REXGPU_INFO("[texture load] {} {}x{}x{} {} tiled={} scaled={} base={:08X}+{:X} mips={:08X}+{:X} "
+                "load_base={} load_mips={} base_hash={:016X} mips_hash={:016X}",
+                texture_key.scaled_resolve ? "scaled-resolve" : "shared-memory",
+                texture_key.GetWidth(), texture_key.GetHeight(), texture_key.GetDepthOrArraySize(),
+                FormatInfo::Get(texture_key.format)->name, bool(texture_key.tiled),
+                bool(texture_key.scaled_resolve), texture_key.base_page << 12,
+                vulkan_texture.GetGuestBaseSize(), texture_key.mip_page << 12,
+                vulkan_texture.GetGuestMipsSize(), load_base, load_mips, base_content_hash,
+                mips_content_hash);
+  }
   DebugLogTeamProfileBackgroundGpuEvent("load-enter", UINT32_MAX, texture);
 
   // Get the pipeline.
