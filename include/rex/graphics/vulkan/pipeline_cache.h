@@ -104,6 +104,9 @@ class VulkanPipelineCache {
   // Loads the shaders handed to PrepareGuestShader now instead of at the next submission end, so a
   // draw in the very first frame after loading (before any submission has ended) finds them.
   void FlushPreparedShaders();
+  // vulkan_offline_pipelines: a shader the guest loaded for a draw that no compile hook handed over
+  // (a path the game's hooks don't see): start its libraries now, before its first draw.
+  void PrepareLoadedShaderInBackground(VulkanShader& shader);
 
   // vulkan_offline_pipelines: guest pipelines depend only on the shaders and the render target
   // formats. Render state is dynamic (VK_EXT_extended_dynamic_state 1, 2, 3), and each pipeline
