@@ -5239,7 +5239,8 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
           "[draw state] frame={} vs={:016X} ps={:016X} prim={} idx={} | SURFACE_INFO={:08X} "
           "COLOR_INFO={:08X},{:08X},{:08X},{:08X} DEPTH_INFO={:08X} MODECONTROL={:08X} "
           "COLOR_MASK={:08X} COLORCONTROL={:08X} DEPTHCONTROL={:08X} STENCILREFMASK={:08X} "
-          "STENCILREFMASK_BF={:08X} BLEND0={:08X} BLEND1={:08X} WINDOW_OFFSET={:08X} norm_mask={:X}",
+          "STENCILREFMASK_BF={:08X} BLEND0={:08X} BLEND1={:08X} WINDOW_OFFSET={:08X} norm_mask={:X} "
+          "WSCISSOR={:08X},{:08X} SSCISSOR={:08X},{:08X}",
           frame_current_, vertex_shader->ucode_data_hash(), debug_ps_hash, uint32_t(prim_type),
           index_count, r[XE_GPU_REG_RB_SURFACE_INFO], r[XE_GPU_REG_RB_COLOR_INFO],
           r[XE_GPU_REG_RB_COLOR1_INFO], r[XE_GPU_REG_RB_COLOR2_INFO], r[XE_GPU_REG_RB_COLOR3_INFO],
@@ -5247,7 +5248,9 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
           r[XE_GPU_REG_RB_COLORCONTROL], r[XE_GPU_REG_RB_DEPTHCONTROL],
           r[XE_GPU_REG_RB_STENCILREFMASK], r[XE_GPU_REG_RB_STENCILREFMASK_BF],
           r[XE_GPU_REG_RB_BLENDCONTROL0], r[XE_GPU_REG_RB_BLENDCONTROL1],
-          r[XE_GPU_REG_PA_SC_WINDOW_OFFSET], normalized_color_mask);
+          r[XE_GPU_REG_PA_SC_WINDOW_OFFSET], normalized_color_mask, r[XE_GPU_REG_PA_SC_WINDOW_SCISSOR_TL],
+          r[XE_GPU_REG_PA_SC_WINDOW_SCISSOR_BR], r[XE_GPU_REG_PA_SC_SCREEN_SCISSOR_TL],
+          r[XE_GPU_REG_PA_SC_SCREEN_SCISSOR_BR]);
       auto f = [r](uint32_t reg) {
         float v;
         std::memcpy(&v, &r[reg], 4);
@@ -5487,6 +5490,32 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
       if (ui_squeeze_y_on) {
         PlaceUiDrawY(*vertex_shader, ui_mode, float(ui_squeeze_y_raw), index_count, index_buffer_info,
                      place_ay, place_by);
+        if (place_ay != 1.0f || place_by != 0.0f) {
+          // Applied to the NDC transform, before clipping, not to the viewport: a viewport shifted out of the
+          // target (predicated tiling's bands 2 and 3, window offsets -256 / -512) is clamped by
+          // GetHostViewportInfo with the rest in ndc_scale / ndc_offset, so geometry squeezed into the band's
+          // first rows came from outside the clip volume and was clipped (rows 256-265 empty, wd_e0h_16x10).
+          // Rows p of the target -> C + (p - C) * a + b * s, C and s from the guest frame (viewport y offset
+          // plus window offset, viewport y scale); with p = vy + (ndc + 1) * vh / 2 that is ndc -> A ndc + B.
+          const auto vte = regs.Get<reg::PA_CL_VTE_CNTL>();
+          float guest_offset_y =
+              vte.vport_y_offset_ena ? regs.Get<float>(XE_GPU_REG_PA_CL_VPORT_YOFFSET) : 0.0f;
+          const float guest_scale_y =
+              vte.vport_y_scale_ena ? regs.Get<float>(XE_GPU_REG_PA_CL_VPORT_YSCALE) : 1.0f;
+          if (regs.Get<reg::PA_SU_SC_MODE_CNTL>().vtx_window_offset_enable) {
+            guest_offset_y += float(regs.Get<reg::PA_SC_WINDOW_OFFSET>().window_y_offset);
+          }
+          const float scale_y = float(texture_cache_->draw_resolution_scale_y());
+          const float c = guest_offset_y * scale_y, sy = guest_scale_y * scale_y;
+          const float vy = float(viewport_info.xy_offset[1]), vh = float(viewport_info.xy_extent[1]);
+          if (vh > 0.0f) {
+            const float a_y = place_ay;
+            const float b_y = place_ay - 1.0f + 2.0f * (c * (1.0f - place_ay) + (place_ay - 1.0f) * vy +
+                                                       place_by * sy) / vh;
+            viewport_info.ndc_scale[1] *= a_y;
+            viewport_info.ndc_offset[1] = viewport_info.ndc_offset[1] * a_y + b_y;
+          }
+        }
       }
       static bool logged = false;
       if (!logged) {
@@ -8767,18 +8796,36 @@ void VulkanCommandProcessor::UpdateDynamicState(const draw_util::ViewportInfo& v
     scissor_rect.extent.width = uint32_t(std::max(0.0f, std::ceil(right) - float(scissor_rect.offset.x)));
   }
   if ((place_ay != 1.0f || place_by != 0.0f) && viewport.height > 1.0f) {
-    // ui_squeeze_y: clip y -> a * y + b, the scissor with it. Clip y goes up or down the target as the
-    // translated vertex shader's y scale (ndc_scale[1]) says.
-    const float center = viewport.y + viewport.height * 0.5f;
-    const float half = viewport.height * 0.5f * (viewport_info.ndc_scale[1] < 0.0f ? -1.0f : 1.0f);
-    auto map = [&](float py) { return center + (py - center) * place_ay + place_by * half; };
-    viewport.height *= place_ay;
-    viewport.y = center + place_by * half - viewport.height * 0.5f;
-    const float y0 = map(float(scissor_rect.offset.y));
-    const float y1 = map(float(scissor_rect.offset.y) + float(scissor_rect.extent.height));
-    const float top = std::min(y0, y1), bottom = std::max(y0, y1);
-    scissor_rect.offset.y = std::max(int32_t(0), int32_t(std::floor(top)));
-    scissor_rect.extent.height = uint32_t(std::max(0.0f, std::ceil(bottom) - float(scissor_rect.offset.y)));
+    // ui_squeeze_y: clip y -> a * y + b, the scissor with it, as an affine map of the target's rows around
+    // the guest frame's centre: the guest viewport's y offset plus the window offset (predicated tiling: Forza
+    // 3 draws its 2D layer in three bands, rows 256 and 512 moved to 0 by window offsets -256 / -512). Not the
+    // host viewport's centre: GetHostViewportInfo clamps a viewport shifted out of the target and moves the
+    // rest into ndc_scale / ndc_offset, so each band was squeezed around another row and the bands no
+    // longer met (the loading screen's labels and logo cut at rows 256 / 512, tl5). Clip y goes up or down
+    // the target as the guest viewport's y scale says.
+    const auto vte = regs.Get<reg::PA_CL_VTE_CNTL>();
+    float guest_offset_y = vte.vport_y_offset_ena ? regs.Get<float>(XE_GPU_REG_PA_CL_VPORT_YOFFSET) : 0.0f;
+    const float guest_scale_y = vte.vport_y_scale_ena ? regs.Get<float>(XE_GPU_REG_PA_CL_VPORT_YSCALE) : 1.0f;
+    if (regs.Get<reg::PA_SU_SC_MODE_CNTL>().vtx_window_offset_enable) {
+      guest_offset_y += float(regs.Get<reg::PA_SC_WINDOW_OFFSET>().window_y_offset);
+    }
+    const float center = guest_offset_y * float(draw_resolution_scale_y);
+    const float half = -guest_scale_y * float(draw_resolution_scale_y);  // clip y +1 at center - guest_scale_y
+    auto map = [&](float py) { return center + (py - center) * place_ay - place_by * half; };
+    // The geometry itself is squeezed in the NDC transform (IssueDraw), the viewport stays.
+    // A scissor across the target's whole width is a tile band (resolved by its own rows), not a clip
+    // rectangle of the 2D layer: its rows stay, so each band draws the squeezed geometry that lands in it
+    // (mapped, the bands' last rows were never drawn: "Rewind" cut at row 512, wd_e0f_16x10).
+    const uint32_t surface_pitch = regs.Get<reg::RB_SURFACE_INFO>().surface_pitch * draw_resolution_scale_x;
+    const bool tile_band = scissor_rect.offset.x == 0 && surface_pitch > 0 &&
+                           scissor_rect.extent.width + 1 >= surface_pitch;
+    if (!tile_band) {
+      const float y0 = map(float(scissor_rect.offset.y));
+      const float y1 = map(float(scissor_rect.offset.y) + float(scissor_rect.extent.height));
+      const float top = std::min(y0, y1), bottom = std::max(y0, y1);
+      scissor_rect.offset.y = std::max(int32_t(0), int32_t(std::floor(top)));
+      scissor_rect.extent.height = uint32_t(std::max(0.0f, std::ceil(bottom) - float(scissor_rect.offset.y)));
+    }
   }
   SetViewport(viewport);
   SetScissor(scissor_rect);
