@@ -1099,6 +1099,16 @@ void VulkanPipelineCache::PrepareLoadedShaderInBackground(VulkanShader& shader) 
   if (shader.offline_prepared() || shader.offline_preparing().load(std::memory_order_acquire)) {
     return;
   }
+  // A vertex shader's libraries are made for its cleared-fetch template: when the template is
+  // already prepared, so is this layout.
+  if (shader.type() == xenos::ShaderType::kVertex) {
+    VulkanShader* template_shader = GetOfflineVertexFetchTemplate(shader);
+    VulkanShader& prepared = template_shader ? *template_shader : shader;
+    if (prepared.offline_prepared() ||
+        prepared.offline_preparing().load(std::memory_order_acquire)) {
+      return;
+    }
+  }
   PrepareOfflineShaderInBackground(shader);
 }
 
