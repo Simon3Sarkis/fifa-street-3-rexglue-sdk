@@ -655,6 +655,9 @@ class RenderTargetCache {
                                             uint32_t length_tiles) const;
   // Updates ownership_ranges_, adds the transfers needed for the ownership
   // change to transfers_append_out if it's not null.
+  // rt_skip_overwritten_transfers: the current draw overwrites everything these transfers would copy.
+  bool DrawOverwritesRange(RenderTargetKey key, uint32_t rt_bit_index, const std::vector<Transfer>& transfers,
+                           reg::RB_DEPTHCONTROL depth_control, uint32_t color_mask) const;
   void ChangeOwnership(RenderTargetKey dest, uint32_t start_tiles_base_relative,
                        uint32_t length_tiles, std::vector<Transfer>* transfers_append_out,
                        const Transfer::Rectangle* resolve_clear_cutout = nullptr);
