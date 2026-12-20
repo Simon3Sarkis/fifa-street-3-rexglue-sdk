@@ -615,7 +615,7 @@ class VulkanCommandProcessor : public CommandProcessor {
   uint32_t debug_frame_resolve_ranges_ = 0;
   uint32_t debug_frame_scaled_resolve_ranges_ = 0;
   uint64_t debug_frame_resolve_bytes_ = 0;
-  static constexpr uint32_t kDebugFrameResolveRangeSamples = 6;
+  static constexpr uint32_t kDebugFrameResolveRangeSamples = 24;
   std::array<uint32_t, kDebugFrameResolveRangeSamples> debug_frame_resolve_addresses_ = {};
   std::array<uint32_t, kDebugFrameResolveRangeSamples> debug_frame_resolve_lengths_ = {};
   std::array<bool, kDebugFrameResolveRangeSamples> debug_frame_resolve_scaled_ = {};

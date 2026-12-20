@@ -2928,6 +2928,18 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontb
           debug_frame_resolve_scaled_[4] ? "s" : "",
           debug_frame_resolve_addresses_[5], debug_frame_resolve_lengths_[5],
           debug_frame_resolve_scaled_[5] ? "s" : "", skip_present_due_async_placeholder);
+      if (debug_frame_resolve_ranges_ > 6) {
+        std::string extra;
+        const uint32_t extra_end =
+            std::min(debug_frame_resolve_ranges_, kDebugFrameResolveRangeSamples);
+        for (uint32_t i = 6; i < extra_end; ++i) {
+          extra += fmt::format(" {}={:08X}+{:X}{}", i, debug_frame_resolve_addresses_[i],
+                               debug_frame_resolve_lengths_[i],
+                               debug_frame_resolve_scaled_[i] ? "s" : "");
+        }
+        REXGPU_WARN("Vulkan debug frame summary extra resolves: frame={},{}", frame_current_,
+                    extra);
+      }
     }
     REXCVAR_SET(vulkan_debug_log_frame_summaries_remaining, remaining - 1);
   };
@@ -7331,6 +7343,9 @@ void VulkanCommandProcessor::ProcessGpuTimestampResults() {
     uint64_t bucket_draw_us = 0;
     uint64_t bucket_resolve_us = 0;
     uint64_t bucket_dump_us = 0;
+    // debug_log_frame_timing: this frame's own time per bucket (with the [frame gpu] line).
+    uint64_t frame_bucket_us[size_t(rex::perf::DrawBucket::kCount)] = {};
+    uint32_t frame_bucket_n[size_t(rex::perf::DrawBucket::kCount)] = {};
     for (uint32_t i = 0; i < frame.buckets.size() && i < frame.bucket_start_queries.size() &&
                          i < frame.bucket_end_queries.size();
          ++i) {
@@ -7363,6 +7378,8 @@ void VulkanCommandProcessor::ProcessGpuTimestampResults() {
       if (size_t(frame.buckets[i]) < size_t(rex::perf::DrawBucket::kCount)) {
         gpu_profile_bucket_us_[size_t(frame.buckets[i])] += uint64_t(elapsed_us);
         ++gpu_profile_bucket_n_[size_t(frame.buckets[i])];
+        frame_bucket_us[size_t(frame.buckets[i])] += uint64_t(elapsed_us);
+        ++frame_bucket_n[size_t(frame.buckets[i])];
       }
       rex::perf::CounterId counter_id;
       switch (frame.buckets[i]) {
@@ -7411,6 +7428,16 @@ void VulkanCommandProcessor::ProcessGpuTimestampResults() {
       }
       rex::perf::IncrementCounter(counter_id, elapsed_us);
       rex::perf::IncrementCounter(rex::perf::CounterId::kGpuTimestampedDraws);
+    }
+    if (REXCVAR_GET(debug_log_frame_timing) > 0) {
+      std::string line;
+      for (size_t b = 0; b < size_t(rex::perf::DrawBucket::kCount); ++b) {
+        if (frame_bucket_us[b]) {
+          line += fmt::format(" {}={}({})", rex::perf::DrawBucketName(rex::perf::DrawBucket(b)),
+                              frame_bucket_us[b], frame_bucket_n[b]);
+        }
+      }
+      REXGPU_INFO("[frame buckets] {} |{}", frame.frame, line);
     }
     if (ui::Presenter* presenter = graphics_system_->presenter()) {
       // Zeros when bucket timestamps are disabled, which hides the breakdown
