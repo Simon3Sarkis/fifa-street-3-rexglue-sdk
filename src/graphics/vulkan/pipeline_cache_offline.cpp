@@ -70,6 +70,13 @@ REXCVAR_DEFINE_BOOL(vulkan_offline_geometry_variants, true, "GPU/Vulkan",
                     "SDK adds for them)")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
+REXCVAR_DEFINE_INT32(vulkan_offline_clip_plane_variants, 0, "GPU/Vulkan",
+                     "vulkan_offline_pipelines: at start, also make every vertex shader's "
+                     "libraries for 1 to N user clip planes (PA_CL_CLIP_CNTL ucp_ena, clipping, not "
+                     "cull-only; triangle lists only). 0 = none: a draw with clip planes makes its "
+                     "library while playing (Knights Contract's water and mirrors: up to 750 ms)")
+    .range(0, 6)
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 REXCVAR_DEFINE_BOOL(vulkan_offline_param_gen_variants, false, "GPU/Vulkan",
                     "vulkan_offline_pipelines: at start, also make every pixel shader's library "
                     "without the per-draw pixel parameters and input count (draws that need neither "
@@ -951,6 +958,14 @@ void VulkanPipelineCache::GetOfflinePredictedModifications(
         uint32_t(device_properties.shaderCullDistance &&
                  (shader.writes_point_size_edge_flag_kill_vertex() & 0b100));
     modifications_out.push_back(modification.value);
+    // vulkan_offline_clip_plane_variants: with 1...N user clip planes (clip distances, not culling).
+    const int32_t clip_plane_variants = REXCVAR_GET(vulkan_offline_clip_plane_variants);
+    for (int32_t planes = 1; planes <= clip_plane_variants; ++planes) {
+      SpirvShaderTranslator::Modification clipped(modification.value);
+      clipped.vertex.user_clip_plane_count = uint32_t(planes);
+      clipped.vertex.user_clip_plane_cull = 0;
+      modifications_out.push_back(clipped.value);
+    }
     if (shader.writes_point_size_edge_flag_kill_vertex() & 0b001) {
       // Point lists with the size from the shader.
       modification.vertex.output_point_parameters = 1;
@@ -1070,7 +1085,10 @@ uint32_t VulkanPipelineCache::PrepareOfflineShader(VulkanShader& shader,
       creation_arguments.vertex_shader = translation;
       PipelineGeometryShader geometry_shaders[4] = {PipelineGeometryShader::kNone};
       uint32_t geometry_shader_count = 1;
-      if (device_properties.geometryShader && REXCVAR_GET(vulkan_offline_geometry_variants)) {
+      if (modification.vertex.user_clip_plane_count) {
+        // vulkan_offline_clip_plane_variants: triangle lists only.
+      } else if (device_properties.geometryShader &&
+                 REXCVAR_GET(vulkan_offline_geometry_variants)) {
         if (modification.vertex.output_point_parameters) {
           // The point size variant is only for point lists.
           geometry_shaders[0] = PipelineGeometryShader::kPointList;
