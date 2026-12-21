@@ -1564,6 +1564,27 @@ void TextureCache::UpdateTexturesTotalHostMemoryUsage(uint64_t add, uint64_t sub
       uint32_t((textures_total_host_memory_usage_ + ((UINT32_C(1) << 20) - 1)) >> 20));
 }
 
+std::vector<std::pair<uint32_t, uint32_t>> TextureCache::ScaledResolvedRanges() {
+  std::vector<std::pair<uint32_t, uint32_t>> ranges;
+  if (!IsDrawResolutionScaled()) {
+    return ranges;
+  }
+  auto global_lock = global_critical_region_.Acquire();
+  constexpr uint32_t kPages = SharedMemory::kBufferSize >> 12;
+  uint32_t run_start = UINT32_MAX;
+  for (uint32_t page = 0; page <= kPages; ++page) {
+    const bool scaled =
+        page < kPages && (scaled_resolve_pages_[page >> 5] & (UINT32_C(1) << (page & 31)));
+    if (scaled && run_start == UINT32_MAX) {
+      run_start = page;
+    } else if (!scaled && run_start != UINT32_MAX) {
+      ranges.emplace_back(run_start << 12, (page - run_start) << 12);
+      run_start = UINT32_MAX;
+    }
+  }
+  return ranges;
+}
+
 bool TextureCache::IsRangeScaledResolved(uint32_t start_unscaled, uint32_t length_unscaled) {
   if (!IsDrawResolutionScaled()) {
     return false;

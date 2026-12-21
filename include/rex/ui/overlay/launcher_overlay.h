@@ -35,6 +35,9 @@ class SettingsModel {
       std::string tooltip;  // launcher
       // A preset (GameOption::cvar empty): the values it gives other game options.
       std::vector<std::pair<std::string, std::string>> sets;
+      // Set and returns a text: this PC can't use the value now, and why. It is shown greyed out
+      // and can't be picked.
+      std::function<std::string()> unavailable;
     };
     std::string key;   // Row::key
     std::string cvar;  // empty: a preset, which shows "Custom" when none of its values match
@@ -43,6 +46,8 @@ class SettingsModel {
     std::string help;
     bool restart = false;  // read by the game only at start
     std::vector<Value> values;
+    // Set and true: a change needs a restart now, though the option is read live otherwise.
+    std::function<bool()> restart_if;
   };
   struct Config {
     std::filesystem::path settings_path;  // the player's settings file
@@ -50,7 +55,24 @@ class SettingsModel {
     std::string update_check_cvar;        // saved with the rest when set
     bool in_game = false;                 // the game runs: restart settings only go to the file
     std::vector<GameOption> game_options;
+    // In game: rebuilds the guest GPU's host state (IGraphicsSystem::RequestContextReset). When set
+    // and it succeeds, a new render scale at the same resolution preset applies at once
+    // (draw_resolution_scale_x / _y set now) instead of at the next start.
+    std::function<bool()> reset_gpu_context;
+    // In game: applies the aspect_ratio cvar now (the game's own wide-picture setup). When set, a new
+    // picture shape applies at once instead of at the next start.
+    std::function<void()> apply_aspect_ratio;
+    // Restore defaults: values that win over the shipped file's and the built-in ones (cvar name,
+    // value), e.g. the resolution of the player's display.
+    std::function<std::map<std::string, std::string>()> default_values;
   };
+  // The game's video mode and render scale whose picture is the smallest that covers a display
+  // (within 7%, so 1366 x 768 gets 1280 x 720), drawn in the display's shape; else the largest.
+  struct DisplayFit {
+    std::string resolution;  // the `resolution` cvar
+    int scale = 1;           // draw_resolution_scale_x / _y
+  };
+  static DisplayFit ResolutionForDisplay(int width, int height);
   // One setting for a game's own menu: short texts, its choices and the current one.
   struct Row {
     std::string key;    // stable id, e.g. "screen_mode"
@@ -60,6 +82,8 @@ class SettingsModel {
     bool restart = false;  // takes effect the next time the game starts
     std::vector<std::string> choices;
     int index = 0;
+    // Per choice, why it can't be picked on this PC (empty: it can). Empty list: all can.
+    std::vector<std::string> unavailable;
   };
 
   SettingsModel(Window* window, Config config);
@@ -75,10 +99,28 @@ class SettingsModel {
   // Saves the choices to the player's settings file.
   void SaveAll();
 
+  // Pending changes, for a settings page the game draws itself (call from the UI thread):
+  //   HoldChanges(true) when the page opens: from then on Choose() and RestoreDefaults() only change
+  //   the choices (Rows() shows them); nothing is applied or saved.
+  //   HasPendingChanges(): a choice differs from what was applied (ask "Apply these settings?").
+  //   ApplyChanges(): applies every pending choice at once, live where it can be, and saves them.
+  //   RevertChanges(): puts the applied choices back ("No" on leaving the page).
+  //   HoldChanges(false) when the page closes.
+  // NeedsRestart(key): the row's setting takes effect only at the next start (Row::restart).
+  using Snapshot = std::vector<std::pair<std::string, int>>;  // every row's key and choice
+  Snapshot TakeSnapshot() const;
+  void RestoreSnapshot(const Snapshot& snapshot);
+  void HoldChanges(bool hold);
+  bool HasPendingChanges() const;
+  void ApplyChanges();
+  void RevertChanges();
+  bool NeedsRestart(std::string_view key) const;
+
  protected:
   struct Choice {
     std::string label;
     std::string tooltip;
+    std::string unavailable;  // why it can't be picked (empty: it can)
   };
 
   void LoadFromSettings();
@@ -93,6 +135,16 @@ class SettingsModel {
   void SetGameOptionCvar(const GameOption& option, int index);
   // Its choices as the launcher shows them ("Custom" last for a preset nothing matches).
   std::vector<Choice> GameOptionChoices(size_t option) const;
+  // The display cvars' values for the current choices.
+  void DisplayValues(std::string& monitor, std::string& mode, std::string& refresh,
+                     std::string& fullscreen) const;
+  // In game, after SaveForNextStart: what the running game can take now (render scale, frame rate,
+  // picture shape, vsync, new shaders, speakers, DualSense haptics) is set at once.
+  void ApplyNow();
+  // A row's restart flag as it is in game: false for what ApplyNow (or the live cvars) applies.
+  bool RestartInGame(std::string_view key, bool restart) const;
+  bool hold_ = false;   // HoldChanges: ApplyDisplay / ApplyLive do nothing
+  Snapshot applied_;    // the choices last applied (HoldChanges, ApplyChanges)
   // The options that change while the game runs (upscaling filter, sharpening, texture
   // filtering, FXAA, FPS counter, controller, volume): set their cvars now.
   void ApplyLive();
@@ -128,7 +180,7 @@ class SettingsModel {
   int vsync_index_ = 0;        // 0 off, 1 on
   int resolution_index_ = 0;   // see kResolutions in the .cpp
   int scale_index_ = 0;        // render scale - 1 (1x..4x)
-  int aspect_index_ = 0;       // see kAspects in the .cpp (0 = 16:9, the original)
+  int aspect_index_ = 0;       // see kAspects in the .cpp (0 = auto)
   bool has_button_pictures_ = false;  // the game defines the button_pictures cvar
   int button_pictures_index_ = 0;     // see kButtonPictures
   bool has_aspect_ = false;    // the game defines the aspect_ratio cvar

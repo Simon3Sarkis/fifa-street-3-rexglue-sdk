@@ -1071,6 +1071,9 @@ VulkanTextureCache::SamplerParameters VulkanTextureCache::GetSamplerParameters(
     parameters.mip_linear = 1;
   }
   parameters.aniso_filter = aniso_filter;
+  if (has_mips && !parameters.mip_base_map) {
+    parameters.host_mip_bias = host_mip_bias_;
+  }
 
   return parameters;
 }
@@ -1181,7 +1184,8 @@ VkSampler VulkanTextureCache::UseSampler(SamplerParameters parameters, bool& has
   sampler_create_info.addressModeU = kAddressModeMap[uint32_t(parameters.clamp_x)];
   sampler_create_info.addressModeV = kAddressModeMap[uint32_t(parameters.clamp_y)];
   sampler_create_info.addressModeW = kAddressModeMap[uint32_t(parameters.clamp_z)];
-  // LOD biasing is performed in shaders.
+  // The game's LOD biasing is performed in shaders.
+  sampler_create_info.mipLodBias = float(parameters.host_mip_bias) * -0.25f;
   if (parameters.aniso_filter != xenos::AnisoFilter::kDisabled) {
     sampler_create_info.anisotropyEnable = VK_TRUE;
     sampler_create_info.maxAnisotropy =

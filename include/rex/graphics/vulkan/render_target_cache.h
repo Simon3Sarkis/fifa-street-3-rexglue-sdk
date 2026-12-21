@@ -121,6 +121,25 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
                                          uint32_t* color_attachment_count_out,
                                          VkRenderingAttachmentInfo* depth_attachment,
                                          VkRenderingAttachmentInfo* stencil_attachment) const;
+  // A render target the last Update bound (attachment 0 depth, 1 + n colour n), host render target
+  // path only: for host effects that read the guest's targets between draws (the temporal
+  // upscaler). The layout fields are its current usage, which the reader must restore.
+  struct HostTargetView {
+    VkImage image = VK_NULL_HANDLE;
+    VkImageView view = VK_NULL_HANDLE;  // depth aspect of a depth target
+    VkFormat format = VK_FORMAT_UNDEFINED;
+    VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
+    uint32_t width = 0, height = 0;  // host pixels
+    uint32_t edram_base_tiles = 0;
+    VkPipelineStageFlags stage_mask = 0;
+    VkAccessFlags access_mask = 0;
+    VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
+  };
+  using HostTargetHandle = const void*;
+  HostTargetHandle GetLastUpdateHostTarget(uint32_t attachment) const;  // nullptr = none
+  // Its state now; the handle must be from the same frame.
+  bool GetHostTargetView(HostTargetHandle target, HostTargetView& out) const;
+
   // To be called by the command processor right after entering the render pass
   // for guest draws - replays the deferred resolve clears pending on the bound
   // render targets with vkCmdClearAttachments inside that render pass.

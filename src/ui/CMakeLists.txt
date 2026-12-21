@@ -12,6 +12,7 @@ set(REXUI_CORE_SOURCES
     immediate_drawer.cpp
     keybinds.cpp
     menu_item.cpp
+    native_setup.cpp
     presenter.cpp
     renderdoc_api.cpp
     sdl_virtual_key.cpp
@@ -47,6 +48,8 @@ set(REXUI_VULKAN_SOURCES
     vulkan/single_layout_descriptor_set_pool.cpp
     vulkan/spirv_tools_context.cpp
     vulkan/ui_samplers.cpp
+    vulkan/ngx.cpp
+    vulkan/upscaler_sdk.cpp
     vulkan/vulkan_device.cpp
     vulkan/vulkan_immediate_drawer.cpp
     vulkan/vulkan_instance.cpp
@@ -181,6 +184,8 @@ endif()
 
 if(WIN32)
     target_link_libraries(rexui PUBLIC dxgi dxguid)
+    # native_setup.cpp: the setup window (Direct2D, DirectWrite, DWM, WIC, shell pickers and shortcuts).
+    target_link_libraries(rexui PUBLIC d2d1 dwrite dwmapi windowscodecs ole32 shell32 uuid)
 endif()
 
 # D3D12 backend dependencies (dxgi/dxguid linked unconditionally on Windows above)

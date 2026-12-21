@@ -81,6 +81,9 @@ class TextureCache {
   virtual void BeginFrame();
 
   void MarkRangeAsResolved(uint32_t start_unscaled, uint32_t length_unscaled);
+  // Runs of 4 KB pages whose current data is a resolve at the draw resolution scale (it lives only
+  // in the scaled resolve memory): {start, length} in bytes, unscaled.
+  std::vector<std::pair<uint32_t, uint32_t>> ScaledResolvedRanges();
   // Ensures the memory backing the range in the scaled resolve address space is
   // allocated and returns whether it is.
   virtual bool EnsureScaledResolveMemoryCommitted(uint32_t /*start_unscaled*/,

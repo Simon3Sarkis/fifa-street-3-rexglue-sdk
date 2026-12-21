@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <deque>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -21,6 +22,7 @@
 #include <rex/platform.h>
 #include <rex/string.h>
 #include <rex/ui/vulkan/device.h>
+#include <rex/ui/vulkan/upscaler_sdk.h>
 
 REXCVAR_DEFINE_BOOL(vulkan_require_fragment_stores_and_atomics, true, "UI/Vulkan",
                     "Deprecated and ignored for parity; fragmentStoresAndAtomics is always "
@@ -256,6 +258,19 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
 #undef XE_UI_VULKAN_STRUCT_PROMOTED_EXTENSION
 #undef XE_UI_VULKAN_LOCAL_PROMOTED_EXTENSION
 
+  // What the temporal upscalers next to the program need (none there: nothing).
+  const bool with_upscalers = with_gpu_emulation && get_physical_device_properties2_supported &&
+                              properties.apiVersion >= VK_MAKE_API_VERSION(0, 1, 3, 0) &&
+                              upscaler_sdk::AnyRuntime();
+  std::deque<bool> upscaler_extension_enabled;
+  if (with_upscalers) {
+    std::vector<std::string> names;
+    upscaler_sdk::AddDeviceExtensions(*vulkan_instance, physical_device, names);
+    for (const std::string& name : names) {
+      requested_extensions.emplace(name, &upscaler_extension_enabled.emplace_back(false));
+    }
+  }
+
   std::vector<const char*> enabled_extensions;
   {
     uint32_t supported_extension_count = 0;
@@ -310,6 +325,9 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
 
   VkPhysicalDeviceFeatures2 supported_features_2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
 
+  VulkanFeatures<VkPhysicalDeviceVulkan11Features,
+                 VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES>
+      features_1_1;  // (only with the upscalers)
   VulkanFeatures<VkPhysicalDeviceVulkan12Features,
                  VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES>
       features_1_2;
@@ -345,6 +363,9 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
       features_EXT_robustness2;
 
   if (get_physical_device_properties2_supported) {
+    if (with_upscalers) {
+      features_1_1.Link(supported_features_2, device_create_info);
+    }
     if (properties.apiVersion >= VK_MAKE_API_VERSION(0, 1, 2, 0)) {
       features_1_2.Link(supported_features_2, device_create_info);
     }
@@ -671,6 +692,8 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
     XE_UI_VULKAN_FEATURE(shaderCullDistance)
     XE_UI_VULKAN_FEATURE(sparseBinding)
     XE_UI_VULKAN_FEATURE(sparseResidencyBuffer)
+    XE_UI_VULKAN_FEATURE(shaderStorageImageExtendedFormats)
+    XE_UI_VULKAN_FEATURE(shaderStorageImageWriteWithoutFormat)
   }
 
   if (properties.apiVersion >= VK_MAKE_API_VERSION(0, 1, 2, 0)) {
@@ -765,6 +788,18 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
 #undef XE_UI_VULKAN_PROPERTY_2
 #undef XE_UI_VULKAN_ENUM_PROPERTY_2
 #undef XE_UI_VULKAN_FEATURE_2
+
+  if (with_upscalers) {
+    const upscaler_sdk::FeatureSet supported = {&supported_features, &features_1_1.supported,
+                                                &features_1_2.supported, &features_1_3.supported};
+    const upscaler_sdk::FeatureSet enabled = {&enabled_features, &features_1_1.enabled,
+                                              &features_1_2.enabled, &features_1_3.enabled};
+    if (void* extra = upscaler_sdk::EnableFeatures(supported, enabled)) {
+      static_cast<VkBaseOutStructure*>(extra)->pNext =
+          static_cast<VkBaseOutStructure*>(const_cast<void*>(device_create_info.pNext));
+      device_create_info.pNext = extra;
+    }
+  }
 
   // Create the device.
 
@@ -886,11 +921,16 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
                 uint32_t(memory_properties.memoryHeaps[heap_index].flags));
   }
 
+  if (with_upscalers) {
+    upscaler_sdk::StartDetection(*device);
+  }
+
   return device;
 }
 
 VulkanDevice::~VulkanDevice() {
   if (device_) {
+    upscaler_sdk::Shutdown();
     vulkan_instance_->functions().vkDestroyDevice(device_, nullptr);
   }
 }

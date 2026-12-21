@@ -111,6 +111,10 @@ class ReXApp : public ui::WindowedApp, public ui::WindowListener, public ui::Win
   /// Called after runtime is fully initialized, before window creation.
   virtual void OnPostSetup() {}
 
+  // build_shaders runs only: the GPU settings exist, nothing is set up yet. Set here what
+  // OnFinalizePaths (not called then) sets for the game, so the same shaders are built.
+  virtual void OnBuildShaders() {}
+
   /// Called after ImGui drawer is created. Add custom dialogs here.
   virtual void OnCreateDialogs(ui::ImGuiDrawer* drawer) { (void)drawer; }
 

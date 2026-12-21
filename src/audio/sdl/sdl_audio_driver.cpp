@@ -13,7 +13,9 @@
 #include <array>
 #include <chrono>
 #include <cstring>
+#include <mutex>
 #include <string>
+#include <vector>
 
 #include <rex/assert.h>
 #include <rex/audio/conversion.h>
@@ -58,6 +60,10 @@ REXCVAR_DEFINE_INT32(audio_device_sample_frames, 0, "Audio",
 
 namespace {
 
+// The open drivers, for the speakers setting's change callback.
+std::mutex g_live_mutex;
+std::vector<rex::audio::sdl::SDLAudioDriver*> g_live_drivers;
+
 uint64_t AudioNowNs() {
   return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
                       std::chrono::steady_clock::now().time_since_epoch())
@@ -95,6 +101,45 @@ bool SDLAudioDriver::Initialize() {
   }
   sdl_initialized_ = true;
 
+  if (!OpenStream()) {
+    return false;
+  }
+  SDL_AudioDeviceID sdl_device = SDL_GetAudioStreamDevice(sdl_stream_);
+  {
+    std::lock_guard lock(g_live_mutex);
+    g_live_drivers.push_back(this);
+  }
+  // Speakers (audio_force_stereo) apply while the game runs: the output is opened again with the
+  // new channel count. The queued guest frames stay; the gap is a few milliseconds.
+  static std::once_flag registered;
+  std::call_once(registered, []() {
+    rex::cvar::RegisterChangeCallback("audio_force_stereo", [](std::string_view, std::string_view) {
+      std::lock_guard lock(g_live_mutex);
+      for (SDLAudioDriver* driver : g_live_drivers) {
+        driver->ReopenStream();
+      }
+    });
+  });
+
+  // Publish the buffer length the backend chose so the settings UI can show
+  // what "auto" resolves to, only meaningful when no explicit size was
+  // requested (the device otherwise just reflects the request). Queried
+  // after the stereo fallback so it reflects the device actually in use.
+  if (requested_sample_frames <= 0) {
+    SDL_AudioSpec active_spec = {};
+    int device_sample_frames = 0;
+    if (SDL_GetAudioDeviceFormat(sdl_device, &active_spec, &device_sample_frames) &&
+        device_sample_frames > 0) {
+      SetAutoDeviceSampleFrames(device_sample_frames);
+    }
+  }
+
+  return true;
+}
+
+// Opens the default output with the guest's 5.1, or stereo (a stereo device, or
+// audio_force_stereo), and starts it.
+bool SDLAudioDriver::OpenStream() {
   SDL_AudioSpec desired_spec = {};
   SDL_AudioSpec obtained_spec = {};
   desired_spec.freq = frame_frequency_;
@@ -156,20 +201,22 @@ bool SDLAudioDriver::Initialize() {
     return false;
   }
 
-  // Publish the buffer length the backend chose so the settings UI can show
-  // what "auto" resolves to, only meaningful when no explicit size was
-  // requested (the device otherwise just reflects the request). Queried
-  // after the stereo fallback so it reflects the device actually in use.
-  if (requested_sample_frames <= 0) {
-    SDL_AudioSpec active_spec = {};
-    int device_sample_frames = 0;
-    if (SDL_GetAudioDeviceFormat(sdl_device, &active_spec, &device_sample_frames) &&
-        device_sample_frames > 0) {
-      SetAutoDeviceSampleFrames(device_sample_frames);
-    }
-  }
-
   return true;
+}
+
+void SDLAudioDriver::ReopenStream() {
+  if (!sdl_stream_) {
+    return;
+  }
+  // Unbinding waits for a callback in progress; none runs on the old stream after this.
+  SDL_DestroyAudioStream(sdl_stream_);
+  sdl_stream_ = nullptr;
+  if (!OpenStream()) {
+    REXAPU_ERROR("Audio: couldn't open the output again after the speakers setting changed");
+    return;
+  }
+  REXAPU_INFO("Audio: output opened again for the new speakers setting ({} ch)",
+              static_cast<int>(sdl_device_channels_));
 }
 
 void SDLAudioDriver::SubmitFrame(uint32_t frame_ptr) {
@@ -204,6 +251,11 @@ void SDLAudioDriver::SubmitFrame(uint32_t frame_ptr) {
 }
 
 void SDLAudioDriver::Shutdown() {
+  {
+    std::lock_guard lock(g_live_mutex);
+    g_live_drivers.erase(std::remove(g_live_drivers.begin(), g_live_drivers.end(), this),
+                         g_live_drivers.end());
+  }
   if (sdl_stream_) {
     SDL_DestroyAudioStream(sdl_stream_);
     sdl_stream_ = nullptr;

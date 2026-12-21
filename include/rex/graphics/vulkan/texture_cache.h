@@ -46,6 +46,8 @@ class VulkanTextureCache final : public TextureCache {
       xenos::AnisoFilter aniso_filter : 3;  // 17
       uint32_t mip_min_level : 4;           // 21
       uint32_t mip_base_map : 1;            // 22
+      // A host effect's bias towards the larger mips, quarters of a level (SetSamplerMipBias).
+      uint32_t host_mip_bias : 4;           // 26
       // Maximum mip level is in the texture resource itself, but mip_base_map
       // can be used to limit fetching to mip_min_level.
     };
@@ -93,6 +95,12 @@ class VulkanTextureCache final : public TextureCache {
                                               xenos::FetchOpDimension dimension, bool is_signed);
 
   SamplerParameters GetSamplerParameters(const VulkanShader::SamplerBinding& binding) const;
+  // For the draws from here on: mip levels (0 to about -2) added to what textures with mips are
+  // sampled at, for a scene drawn smaller than it will be shown (the temporal upscaler).
+  void SetSamplerMipBias(float levels) {
+    const float quarters = levels * -4.0f + 0.5f;
+    host_mip_bias_ = quarters > 0.0f ? (quarters < 8.0f ? uint32_t(quarters) : 8) : 0;
+  }
 
   // Must be called for every used sampler at least once in a single submission,
   // and a submission must be open for this to be callable.
@@ -443,6 +451,7 @@ class VulkanTextureCache final : public TextureCache {
   };
   uint8_t unsupported_format_features_used_[64] = {};
 
+  uint32_t host_mip_bias_ = 0;
   uint32_t sampler_max_count_;
 
   xenos::AnisoFilter max_anisotropy_;

@@ -150,6 +150,10 @@ class VulkanCommandProcessor : public CommandProcessor {
   void InvalidateGpuMemory() override;
   void InitializeShaderStorage(const std::filesystem::path& cache_root, uint32_t title_id,
                                bool blocking) override;
+  bool RequestContextReset() override {
+    context_reset_requested_ = true;
+    return true;
+  }
 
   ui::vulkan::VulkanDevice* GetVulkanDevice() const {
     return static_cast<const ui::vulkan::VulkanProvider*>(graphics_system_->provider())
@@ -266,6 +270,11 @@ class VulkanCommandProcessor : public CommandProcessor {
  protected:
   bool SetupContext() override;
   void ShutdownContext() override;
+  // RequestContextReset, at the end of a swap.
+  void ResetContext();
+  std::atomic<bool> context_reset_requested_{false};
+  std::filesystem::path shader_storage_root_;
+  uint32_t shader_storage_title_id_ = 0;
 
   void WriteRegister(uint32_t index, uint32_t value) override;
   void WriteRegistersFromMem(uint32_t start_index, uint32_t* base, uint32_t num_registers) override;
@@ -288,6 +297,38 @@ class VulkanCommandProcessor : public CommandProcessor {
 
  private:
   friend class VulkanTextureCache;
+
+  // ---- Temporal upscaling of the 3D scene (command_processor_upscaler.cpp).
+  struct Upscaler;
+  struct UpscalerDeleter {
+    void operator()(Upscaler* upscaler) const;
+  };
+  std::unique_ptr<Upscaler, UpscalerDeleter> upscaler_;
+  bool upscaler_scene_draw_ = false;  // the current draw is one of the scene's
+  void UpscalerOnDraw(reg::RB_DEPTHCONTROL normalized_depth_control,
+                      uint32_t normalized_color_mask);
+  void UpscalerOnTargets();
+  void UpscalerOnViewport(const draw_util::ViewportInfo& viewport_info, VkViewport& viewport,
+                          VkRect2D& scissor);
+  // An indexed draw of the scene as it was issued: noted when it's of a moving object.
+  void UpscalerOnMesh(const Shader& vertex_shader, uint32_t guest_indices,
+                      uint32_t guest_index_count, bool triangle_list, xenos::Endian index_endian,
+                      VkBuffer index_buffer, VkDeviceSize index_offset, VkIndexType index_type,
+                      uint32_t index_count);
+  bool UpscalerMakeMotionPipeline();
+  bool UpscalerReadPart(uint32_t guest_w, uint32_t guest_h);
+  // True: the resolve is held back, for later.
+  bool UpscalerOnResolve();
+  bool IssueCopyNow();
+  void UpscalerStateLost();
+  bool UpscalerTargets(void* color_view, void* depth_view);  // (HostTargetView)
+  bool UpscalerCollectPart();
+  bool UpscalerUpscale();
+  void UpscalerComposePart(bool upscaled);
+  void UpscalerEndFrame();
+  void UpscalerFinishScene();
+  bool UpscalerMakeResources(VkFormat color_format);
+  void UpscalerShutdown();
 
   struct CommandBuffer {
     VkCommandPool pool;

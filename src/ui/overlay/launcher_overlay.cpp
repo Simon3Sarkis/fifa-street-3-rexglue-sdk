@@ -137,11 +137,11 @@ struct AspectChoice {
   const char* tooltip;
 };
 const AspectChoice kAspects[] = {
-    {"16:9", "16:9 (original)", "The console's picture."},
     {"auto", "Auto (your display)", "The shape of the display the game is on."},
-    {"16:10", "16:10", "Taller picture (Steam Deck, many laptops); the menus keep 16:9."},
-    {"21:9", "21:9 (ultrawide)", "Wider view of the pitch; the menus and HUD keep 16:9."},
-    {"32:9", "32:9 (super ultrawide)", "Widest view; the menus and HUD keep 16:9."},
+    {"16:9", "16:9 (original)", "The console's picture."},
+    {"16:10", "16:10", "Taller picture (Steam Deck, many laptops)."},
+    {"21:9", "21:9 (ultrawide)", "Shows more of the pitch at the sides."},
+    {"32:9", "32:9 (super ultrawide)", "Shows the most of the pitch at the sides."},
 };
 
 // Button pictures for games that define the button_pictures cvar.
@@ -560,9 +560,10 @@ void SettingsModel::LoadFromSettings() {
     }
   }
 
+  // Performance overlay: 0 off, 1 Basic (show_fps_counter_detail 0), 2 Advanced (1 or 2).
   fps_index_ = !Setting<bool>("show_fps_counter")
                    ? 0
-                   : 1 + std::clamp(Setting<int32_t>("show_fps_counter_detail"), 0, 2);
+                   : 1 + std::clamp(Setting<int32_t>("show_fps_counter_detail"), 0, 1);
 
   has_controls_ = rex::cvar::GetFlagInfo("hid_trigger_effect") != nullptr;
   if (has_controls_) {
@@ -645,6 +646,28 @@ T SettingsModel::Setting(std::string_view name) const {
   }
 }
 
+SettingsModel::DisplayFit SettingsModel::ResolutionForDisplay(int width, int height) {
+  DisplayFit best{kResolutions[0].resolution, 1};
+  double best_pixels = 0.0;
+  bool best_covers = false;
+  const double aspect = width > 0 && height > 0 ? double(width) / double(height) : 0.0;
+  for (int p = 0; p < kFirstLowEndResolution; ++p) {
+    for (int scale = 1; scale <= kMaxRenderScale; ++scale) {
+      int w = 0, h = 0;
+      DrawnSizeFor(kResolutions[p], aspect, scale, w, h);
+      const bool covers = w >= width * 0.93 && h >= height * 0.93;
+      const double pixels = double(w) * h;
+      if (best_pixels == 0.0 || (covers && !best_covers) ||
+          (covers == best_covers && (covers ? pixels < best_pixels : pixels > best_pixels))) {
+        best = {kResolutions[p].resolution, scale};
+        best_pixels = pixels;
+        best_covers = covers;
+      }
+    }
+  }
+  return best;
+}
+
 void SettingsModel::RestoreDefaults() {
   // The shipped file's values (any table), else the built-in default.
   toml::table shipped;
@@ -694,6 +717,11 @@ void SettingsModel::RestoreDefaults() {
     }
   }
   defaults_["monitor"] = std::to_string(display_index_ + 1);  // stays
+  if (config_.default_values) {
+    for (const auto& [name, value] : config_.default_values()) {
+      defaults_[name] = value;
+    }
+  }
   LoadFromSettings();
   defaults_.clear();
   ApplyLive();
@@ -702,6 +730,9 @@ void SettingsModel::RestoreDefaults() {
 }
 
 void SettingsModel::ApplyLive() {
+  if (hold_) {
+    return;
+  }
   const auto& level = kSharpness[std::clamp(sharpness_index_, 0, int(std::size(kSharpness)) - 1)];
   const std::string_view effect = kUpscalers[upscale_index_].cvar;
   // Sharpening first, so the filter switch below already paints with it. Only the active
@@ -772,7 +803,8 @@ std::vector<SettingsModel::Choice> SettingsModel::GameOptionChoices(size_t optio
   const GameOption& o = config_.game_options[option];
   std::vector<Choice> choices;
   for (const auto& v : o.values) {
-    choices.push_back({v.label, v.tooltip.empty() ? o.help : v.tooltip});
+    choices.push_back({v.label, v.tooltip.empty() ? o.help : v.tooltip,
+                       v.unavailable ? v.unavailable() : std::string()});
   }
   if (GameOptionIndex(option) >= int(o.values.size())) {
     choices.push_back({"Custom", "Your own mix of the settings below."});
@@ -788,6 +820,9 @@ void SettingsModel::ChooseGameOption(size_t option, int index) {
   const GameOption& o = config_.game_options[option];
   if (index < 0 || index >= int(o.values.size())) {
     return;  // "Custom" isn't something to pick
+  }
+  if (o.values[index].unavailable && !o.values[index].unavailable().empty()) {
+    return;
   }
   if (!o.cvar.empty()) {
     game_option_index_[option] = index;
@@ -1013,7 +1048,22 @@ void LauncherDialog::PollPicker() {
   }
 }
 
+void SettingsModel::DisplayValues(std::string& monitor, std::string& mode, std::string& refresh,
+                                  std::string& fullscreen) const {
+  monitor = std::to_string(display_index_ + 1);
+  mode = screen_mode_index_ == 2 ? "exclusive" : "borderless";
+  refresh = "0";
+  const auto& rates = displays_[display_index_].refresh_rates;
+  if (screen_mode_index_ == 2 && refresh_index_ > 0 && refresh_index_ <= int(rates.size())) {
+    refresh = fmt::format("{:.3f}", rates[refresh_index_ - 1]);
+  }
+  fullscreen = screen_mode_index_ != 0 ? "true" : "false";
+}
+
 void SettingsModel::ApplyDisplay() {
+  if (hold_) {
+    return;
+  }
   std::string monitor = std::to_string(display_index_ + 1);
   std::string mode = screen_mode_index_ == 2 ? "exclusive" : "borderless";
   std::string refresh = "0";
@@ -1113,6 +1163,19 @@ void SettingsModel::SaveForNextStart() {
         table.insert_or_assign(o.cvar, int64_t(std::strtoll(value.c_str(), nullptr, 10)));
     }
   }
+  // The display as chosen: ApplyDisplay sets those cvars a moment later, on the UI thread, so their
+  // values here may still be the old ones (a new screen mode was applied but not kept).
+  {
+    std::string monitor, mode, refresh, fullscreen;
+    DisplayValues(monitor, mode, refresh, fullscreen);
+    // monitor 0 (the primary display) stays 0 while the first display is chosen.
+    if (!(rex::cvar::Query<int32_t>("monitor") <= 0 && display_index_ == 0)) {
+      table.insert_or_assign("monitor", int64_t(std::atoi(monitor.c_str())));
+    }
+    table.insert_or_assign("fullscreen", fullscreen == "true");
+    table.insert_or_assign("fullscreen_mode", mode);
+    table.insert_or_assign("fullscreen_refresh_rate", std::strtod(refresh.c_str(), nullptr));
+  }
   std::error_code ec;
   const auto temp = config_.settings_path.string() + ".tmp";
   {
@@ -1132,6 +1195,7 @@ void SettingsModel::SaveForNextStart() {
 void SettingsModel::SaveAll() {
   if (config_.in_game) {
     SaveForNextStart();
+    ApplyNow();
     return;
   }
   const bool vsync = vsync_index_ == 1;
@@ -1364,8 +1428,11 @@ bool LauncherDialog::DrawCombo(const char* id, int& index, const std::vector<Cho
                        ImGui::IsKeyPressed(ImGuiKey_GamepadDpadRight, true) ||
                        ImGui::IsKeyPressed(ImGuiKey_GamepadLStickRight, true);
     const int step = right ? 1 : (left ? -1 : 0);
-    const int next = std::clamp(index + step, 0, int(choices.size()) - 1);
-    if (next != index) {
+    int next = index + step;
+    while (next >= 0 && next < int(choices.size()) && !choices[next].unavailable.empty()) {
+      next += step;  // past the ones this PC can't use
+    }
+    if (step && next >= 0 && next < int(choices.size())) {
       index = next;
       changed = true;
     }
@@ -1373,15 +1440,18 @@ bool LauncherDialog::DrawCombo(const char* id, int& index, const std::vector<Cho
   if (open) {
     for (int i = 0; i < int(choices.size()); ++i) {
       const bool selected = i == index;
-      if (ImGui::Selectable(choices[i].label.c_str(), selected)) {
+      const bool usable = choices[i].unavailable.empty();
+      if (ImGui::Selectable(choices[i].label.c_str(), selected,
+                            usable ? 0 : ImGuiSelectableFlags_Disabled)) {
         changed = i != index;
         index = i;
       }
       if (selected) {
         ImGui::SetItemDefaultFocus();
       }
-      if (!choices[i].tooltip.empty() && ImGui::IsItemHovered()) {
-        ImGui::SetTooltip("%s", choices[i].tooltip.c_str());
+      const std::string& tip = usable ? choices[i].tooltip : choices[i].unavailable;
+      if (!tip.empty() && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+        ImGui::SetTooltip("%s", tip.c_str());
       }
     }
     ImGui::EndCombo();
@@ -1411,11 +1481,23 @@ std::vector<SettingsModel::ResolutionOption> SettingsModel::ResolutionOptions() 
     }
   }
   const int presets = has_render_height_ ? int(std::size(kResolutions)) : kFirstLowEndResolution;
+  // In game with a GPU state rebuild: only the sizes of the mode the game runs in. A render scale
+  // applies at once; another mode can't (the game sets up its buffers for its mode at start).
+  const bool running_mode_only = config_.in_game && bool(config_.reset_gpu_context);
+  const std::string running_resolution =
+      running_mode_only ? rex::cvar::Query<std::string>("resolution") : std::string();
+  const int running_height =
+      running_mode_only && has_render_height_ ? rex::cvar::Query<int32_t>("render_height") : 0;
   std::vector<ResolutionOption> out;
   for (int p = 0; p < presets; ++p) {
     // Low-end sizes only at 1x: scaled up they are just a slower way to an existing size.
     const int max_scale = p >= kFirstLowEndResolution ? 1 : kMaxRenderScale;
     for (int scale = 1; scale <= max_scale; ++scale) {
+      if (running_mode_only &&
+          (running_resolution != kResolutions[p].resolution ||
+           (has_render_height_ && running_height != kResolutions[p].render_height))) {
+        break;  // not the running mode
+      }
       int w = 0, h = 0;
       DrawnSizeFor(kResolutions[p], aspect, scale, w, h);
       ResolutionOption o;
@@ -1545,12 +1627,14 @@ std::vector<SettingsModel::Row> SettingsModel::Rows() const {
   // The game's own, first on their pages.
   for (size_t i = 0; i < config_.game_options.size(); ++i) {
     const GameOption& o = config_.game_options[i];
-    std::vector<std::string> values;
+    std::vector<std::string> values, unavailable;
     for (auto& choice : GameOptionChoices(i)) {
       values.push_back(std::move(choice.label));
+      unavailable.push_back(std::move(choice.unavailable));
     }
-    add(o.page.c_str(), o.key.c_str(), o.label.c_str(), o.help, o.restart, std::move(values),
-        GameOptionIndex(i));
+    add(o.page.c_str(), o.key.c_str(), o.label.c_str(), o.help,
+        o.restart || (o.restart_if && o.restart_if()), std::move(values), GameOptionIndex(i));
+    rows.back().unavailable = std::move(unavailable);
   }
 
   // Display.
@@ -1590,11 +1674,12 @@ std::vector<SettingsModel::Row> SettingsModel::Rows() const {
       aspects.push_back(std::string_view(a.value) == "auto" ? std::string("Auto") : a.value);
     }
     add("Display", "aspect_ratio", "Aspect ratio",
-        "Wider shapes show more of the pitch; the menus stay 16:9. Auto: your display's shape.",
+        "Wider shapes show more of the pitch. Auto: your display's shape.",
         true, std::move(aspects), aspect_index_);
   }
-  add("Display", "fps_counter", "FPS counter", "Frames per second in the top right corner.",
-      false, {"Off", "FPS", "FPS + frame time", "Detailed"}, fps_index_);
+  add("Display", "fps_counter", "Performance overlay",
+      "Basic: frame rate. Advanced: also frame time, CPU, GPU, memory, temperatures and power.",
+      false, {"Off", "Basic", "Advanced"}, fps_index_);
 
   // Graphics.
   {
@@ -1648,7 +1733,7 @@ std::vector<SettingsModel::Row> SettingsModel::Rows() const {
   add("Graphics", "texture_filtering", "Texture filtering",
       "Anisotropic filtering: sharper ground and walls at shallow angles.", false,
       {"Game default", "2x", "4x", "8x", "16x"}, aniso_index_);
-  add("Graphics", "upscaling", "Upscaling",
+  add("Graphics", "upscaling", "Screen scaling",
       "How the picture is fitted to the screen: a plain stretch, AMD FSR 1 or AMD CAS.", false,
       {"Bilinear", "AMD FSR 1", "AMD CAS"}, upscale_index_);
   add("Graphics", "sharpening", "Sharpening", "With AMD FSR 1 or AMD CAS: 1 softest, 5 sharpest.",
@@ -1715,6 +1800,9 @@ std::vector<SettingsModel::Row> SettingsModel::Rows() const {
         "Asks GitHub once at start whether a newer version is out.", false, {"Off", "On"},
         update_check_index_);
   }
+  for (Row& row : rows) {
+    row.restart = RestartInGame(row.key, row.restart);
+  }
   return rows;
 }
 
@@ -1743,7 +1831,7 @@ bool SettingsModel::Choose(std::string_view key, int index) {
   } else if (key == "aspect_ratio") {
     pick(aspect_index_, int(std::size(kAspects)));
   } else if (key == "fps_counter") {
-    pick(fps_index_, 4);
+    pick(fps_index_, 3);
     ApplyLive();
   } else if (key == "resolution") {
     if (index < 0 || index >= int(resolution_rows_.size())) {
@@ -1812,6 +1900,172 @@ bool SettingsModel::Choose(std::string_view key, int index) {
   return true;
 }
 
+bool SettingsModel::RestartInGame(std::string_view key, bool restart) const {
+  if (!config_.in_game) {
+    return restart;
+  }
+  if (key == "vsync" || key == "frame_rate" || key == "new_shaders" || key == "speakers" ||
+      key == "hd_haptics") {
+    return false;
+  }
+  if (key == "resolution") {
+    return !config_.reset_gpu_context;
+  }
+  if (key == "aspect_ratio") {
+    return !config_.apply_aspect_ratio;
+  }
+  return restart;
+}
+
+void SettingsModel::ApplyNow() {
+  const int scale = scale_index_ + 1;
+  // A new render scale at the resolution preset the game runs at: the GPU's host state is rebuilt
+  // with it after the current frame (the game's own resolution still needs a restart).
+  const auto& running_preset = kResolutions[resolution_index_];
+  if (config_.reset_gpu_context &&
+      rex::cvar::Query<std::string>("resolution") == running_preset.resolution &&
+      (!has_render_height_ ||
+       rex::cvar::Query<int32_t>("render_height") == running_preset.render_height) &&
+      (rex::cvar::Query<int32_t>("draw_resolution_scale_x") != scale ||
+       rex::cvar::Query<int32_t>("draw_resolution_scale_y") != scale)) {
+    const std::string old_x = rex::cvar::GetFlagByName("draw_resolution_scale_x");
+    const std::string old_y = rex::cvar::GetFlagByName("draw_resolution_scale_y");
+    rex::cvar::SetFlagByName("draw_resolution_scale_x", std::to_string(scale));
+    rex::cvar::SetFlagByName("draw_resolution_scale_y", std::to_string(scale));
+    if (config_.reset_gpu_context()) {
+      REXLOG_INFO("Options: render scale {} applied now", scale);
+    } else {
+      rex::cvar::SetFlagByName("draw_resolution_scale_x", old_x);
+      rex::cvar::SetFlagByName("draw_resolution_scale_y", old_y);
+    }
+  }
+  // The frame rate: the guest vblank follows video_mode_refresh_rate.
+  {
+    const bool match = frame_rate_ == 0;
+    const bool even = frame_rate_ == kAutomaticFrameRate;
+    const double rate = frame_rate_ > 0 ? double(frame_rate_) : 60.0;
+    if (rex::cvar::Query<bool>("frame_rate_match_display") != match ||
+        rex::cvar::Query<bool>("frame_rate_even") != even ||
+        (!match && !even &&
+         std::abs(rex::cvar::Query<double>("video_mode_refresh_rate") - rate) > 0.01)) {
+      rex::cvar::SetFlagByName("frame_rate_match_display", match ? "true" : "false");
+      rex::cvar::SetFlagByName("frame_rate_even", even ? "true" : "false");
+      rex::cvar::SetFlagByName("video_mode_refresh_rate", fmt::format("{}", rate));
+      ResolveFrameRateForDisplay();
+      REXLOG_INFO("Options: frame rate {:.2f} FPS applied now",
+                  rex::cvar::Query<double>("video_mode_refresh_rate"));
+    }
+  }
+  // The picture shape, when the game can apply it now.
+  if (has_aspect_ && config_.apply_aspect_ratio &&
+      rex::cvar::Query<std::string>("aspect_ratio") != kAspects[aspect_index_].value) {
+    rex::cvar::SetFlagByName("aspect_ratio", kAspects[aspect_index_].value);
+    config_.apply_aspect_ratio();
+    REXLOG_INFO("Options: picture shape {} applied now", kAspects[aspect_index_].value);
+  }
+  // New pipelines read async_shader_compilation as they are made; the present mode is picked when
+  // the presenter reconnects to the window (a new swapchain).
+  rex::cvar::SetFlagByName("async_shader_compilation", async_shaders_index_ == 1 ? "true" : "false");
+  const bool vsync = vsync_index_ == 1;
+  if (rex::cvar::Query<bool>("vulkan_allow_present_mode_immediate") == vsync) {
+    rex::cvar::SetFlagByName("vulkan_allow_present_mode_immediate", vsync ? "false" : "true");
+    rex::cvar::SetFlagByName("vulkan_allow_present_mode_mailbox", vsync ? "false" : "true");
+    if (window_) {
+      Window* window = window_;
+      window->app_context().CallInUIThreadDeferred([window]() { window->ReconnectPresenter(); });
+    }
+  }
+  // Speakers and DualSense haptics: their change callbacks reopen the sound output
+  // (sdl_audio_driver) and attach or detach the pad's haptics (dualsense_haptics).
+  if (rex::cvar::Query<bool>("audio_force_stereo") != (speakers_index_ == 0)) {
+    rex::cvar::SetFlagByName("audio_force_stereo", speakers_index_ == 0 ? "true" : "false");
+    REXLOG_INFO("Options: speakers {} applied now", speakers_index_ == 0 ? "stereo" : "5.1");
+  }
+  if (has_controls_ && rex::cvar::GetFlagInfo("hid_dualsense_hd_haptics") &&
+      rex::cvar::Query<bool>("hid_dualsense_hd_haptics") != (hd_haptics_index_ == 1)) {
+    rex::cvar::SetFlagByName("hid_dualsense_hd_haptics", hd_haptics_index_ == 1 ? "true" : "false");
+  }
+}
+
+SettingsModel::Snapshot SettingsModel::TakeSnapshot() const {
+  Snapshot snapshot;
+  for (const Row& row : Rows()) {
+    snapshot.emplace_back(row.key, row.index);
+  }
+  return snapshot;
+}
+
+void SettingsModel::RestoreSnapshot(const Snapshot& snapshot) {
+  // Twice: some lists depend on other rows (refresh rates on the display, resolution sizes on the
+  // picture shape), so a row put back before the one it depends on is set again with its own list.
+  for (int pass = 0; pass < 2; ++pass) {
+    for (const auto& [key, index] : snapshot) {
+      for (const Row& row : Rows()) {
+        if (row.key == key) {
+          if (row.index != index) {
+            Choose(key, index);
+          }
+          break;
+        }
+      }
+    }
+  }
+}
+
+void SettingsModel::HoldChanges(bool hold) {
+  hold_ = hold;
+  applied_ = hold ? TakeSnapshot() : Snapshot();
+}
+
+bool SettingsModel::HasPendingChanges() const {
+  return hold_ && TakeSnapshot() != applied_;
+}
+
+void SettingsModel::ApplyChanges() {
+  const Snapshot now = TakeSnapshot();
+  auto changed = [&](std::string_view key) {
+    auto find = [&](const Snapshot& s) {
+      for (const auto& [k, index] : s) {
+        if (k == key) {
+          return index;
+        }
+      }
+      return -1;
+    };
+    return applied_.empty() || find(now) != find(applied_);
+  };
+  const bool held = hold_;
+  hold_ = false;
+  if (changed("screen_mode") || changed("display") || changed("refresh_rate")) {
+    ApplyDisplay();
+  }
+  ApplyLive();
+  if (!config_.update_check_cvar.empty()) {
+    rex::cvar::SetFlagByName(config_.update_check_cvar, update_check_index_ ? "true" : "false");
+  }
+  SaveAll();
+  hold_ = held;
+  applied_ = held ? now : Snapshot();
+  REXLOG_INFO("Options: changes applied");
+}
+
+void SettingsModel::RevertChanges() {
+  if (!hold_ || applied_.empty()) {
+    return;
+  }
+  RestoreSnapshot(applied_);
+  REXLOG_INFO("Options: changes put back");
+}
+
+bool SettingsModel::NeedsRestart(std::string_view key) const {
+  for (const Row& row : Rows()) {
+    if (row.key == key) {
+      return row.restart;
+    }
+  }
+  return false;
+}
+
 void LauncherDialog::OnDraw(ImGuiIO& io) {
   // This menu sizes everything, text included, from the window's height (laid out for 1080p,
   // scaled with the screen). The drawer's FontScaleDpi (the OS display scale, for dialogs authored
@@ -1864,7 +2118,7 @@ void LauncherDialog::OnDraw(ImGuiIO& io) {
   const ImVec2 display = io.DisplaySize;
   // Laid out for 1080p; scaled with the window, kept readable on the Deck's 800p panel.
   // At 720 lines the launcher's page only fits a little smaller.
-  const float s = std::clamp(display.y / 1080.0f, display.y < 760.0f ? 0.70f : 0.75f, 3.0f);
+  const float s = std::clamp(display.y / 1080.0f, display.y < 760.0f ? 0.67f : 0.75f, 3.0f);
   ImGuiDrawer* drawer = imgui_drawer();
   ImFont* font = drawer->ui_font();
   ImFont* font_semibold = drawer->ui_font_semibold() ? drawer->ui_font_semibold() : font;
@@ -2160,7 +2414,7 @@ void LauncherDialog::OnDraw(ImGuiIO& io) {
 
   const float row_h = ImGui::GetFrameHeight() + ImGui::GetStyle().ItemSpacing.y;
   ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0, 0, 0, 0));
-  ImGui::BeginChild("##tabbody", ImVec2(content_w, row_h * 8.0f + 8.0f * s),
+  ImGui::BeginChild("##tabbody", ImVec2(content_w, row_h * 9.0f + 8.0f * s),
                     ImGuiChildFlags_NavFlattened, ImGuiWindowFlags_NoScrollbar);
   ImGui::Dummy(ImVec2(0, 4.0f * s));
   first_tab_row_ = row_counter_;
@@ -2256,12 +2510,12 @@ void LauncherDialog::OnDraw(ImGuiIO& io) {
       DrawCombo("##aspect", aspect_index_, aspects, true, field_w);
     }
 
-    row_label("FPS counter", Applies::kNow);
+    row_label("Performance overlay", Applies::kNow);
     if (DrawCombo("##fps", fps_index_,
-                  {{"Off (original)", "No counter (F2 toggles it too)."},
-                   {"FPS", "Frames per second, top right."},
-                   {"FPS + frame time", "Also the time of the last frame, in ms."},
-                   {"Detailed", "Also the GPU wait and GPU time breakdown (for testing)."}},
+                  {{"Off (original)", "No overlay (F2 toggles it too)."},
+                   {"Basic", "Frames per second, in a corner the game's HUD doesn't use."},
+                   {"Advanced", "Also frame time and its graph, CPU and GPU use, temperature and "
+                                "power, RAM and VRAM."}},
                   true, field_w)) {
       ApplyLive();
     }
@@ -2292,7 +2546,7 @@ void LauncherDialog::OnDraw(ImGuiIO& io) {
     for (const auto& u : kUpscalers) {
       upscalers.push_back({u.label, u.tooltip});
     }
-    row_label("Upscaling filter", Applies::kNow);
+    row_label("Screen scaling", Applies::kNow);
     if (DrawCombo("##upscale", upscale_index_, upscalers, true, field_w)) {
       // Each filter starts at its own default sharpness.
       sharpness_index_ = std::string_view(kUpscalers[upscale_index_].cvar) == "cas"

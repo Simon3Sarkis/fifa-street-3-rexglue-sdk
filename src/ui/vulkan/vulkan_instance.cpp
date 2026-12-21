@@ -22,6 +22,7 @@
 #include <rex/platform.h>
 #include <rex/ui/vulkan/instance.h>
 #include <rex/ui/vulkan/presenter.h>
+#include <rex/ui/vulkan/upscaler_sdk.h>
 
 #if REX_PLATFORM_MAC
 #include "vulkan_moltenvk.h"
@@ -167,6 +168,16 @@ std::unique_ptr<VulkanInstance> VulkanInstance::Create(const bool with_surface,
     requested_extensions.emplace("VK_EXT_metal_surface",
                                  &vulkan_instance->extensions_.ext_EXT_metal_surface);
 #endif
+  }
+
+  // What the temporal upscalers next to the program need (none there: nothing).
+  std::deque<bool> upscaler_extension_enabled;
+  {
+    std::vector<std::string> names;
+    upscaler_sdk::AddInstanceExtensions(names);
+    for (const std::string& name : names) {
+      requested_extensions.emplace(name, &upscaler_extension_enabled.emplace_back(false));
+    }
   }
 
   std::vector<const char*> enabled_extensions;
