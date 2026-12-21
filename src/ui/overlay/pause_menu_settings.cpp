@@ -10,8 +10,14 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <map>
+#include <string>
 #include <utility>
+
+#include <fmt/format.h>
+#include <toml++/toml.hpp>
 
 #include <rex/cvar.h>
 #include <rex/input/active_device.h>
@@ -55,6 +61,42 @@ bool SameValue(const std::string& a, const std::string& b) {
   };
   double x = 0.0, y = 0.0;
   return number(a, x) && number(b, y) && std::abs(x - y) < 1e-6;
+}
+
+// The shipped settings file's values by name, whatever table they are in.
+std::map<std::string, std::string> ReadSettingsFile(const std::filesystem::path& path) {
+  std::map<std::string, std::string> values;
+  std::error_code ec;
+  if (path.empty() || !std::filesystem::exists(path, ec)) {
+    return values;
+  }
+  auto read = [&](const toml::table& table, auto& self) -> void {
+    for (const auto& [key, node] : table) {
+      std::string value;
+      if (const auto* sub = node.as_table()) {
+        self(*sub, self);
+        continue;
+      } else if (const auto* b = node.as_boolean()) {
+        value = b->get() ? "true" : "false";
+      } else if (const auto* str = node.as_string()) {
+        value = str->get();
+      } else if (const auto* i = node.as_integer()) {
+        value = std::to_string(i->get());
+      } else if (const auto* f = node.as_floating_point()) {
+        value = fmt::format("{}", f->get());
+      } else {
+        continue;
+      }
+      values.emplace(std::string(key.str()), std::move(value));
+    }
+  };
+  try {
+    std::ifstream file(path, std::ios::binary);
+    read(toml::parse(file), read);
+  } catch (const toml::parse_error& e) {
+    REXLOG_WARN("Pause menu: the shipped settings are unreadable ({})", e.description());
+  }
+  return values;
 }
 
 class ModelSettings : public PauseMenuSettings {
@@ -176,8 +218,11 @@ class ModelSettings : public PauseMenuSettings {
     if (has_model_) {
       model_.RestoreDefaults();
     }
+    const std::map<std::string, std::string> shipped = ReadSettingsFile(extras_.defaults_path);
     auto restore = [&](const std::string& name) {
-      if (const auto* info = rex::cvar::GetFlagInfo(name)) {
+      if (const auto it = shipped.find(name); it != shipped.end()) {
+        Set(name, it->second);
+      } else if (const auto* info = rex::cvar::GetFlagInfo(name)) {
         Set(name, info->default_value);
       }
     };
