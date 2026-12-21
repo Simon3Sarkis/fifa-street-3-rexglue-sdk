@@ -27,6 +27,7 @@
 #include <rex/ui/overlay/console_overlay.h>
 #include <rex/ui/overlay/debug_overlay.h>
 #include <rex/ui/overlay/fps_overlay.h>
+#include <rex/ui/overlay/pause_menu.h>
 #include <rex/ui/overlay/quit_overlay.h>
 #include <rex/ui/overlay/settings_overlay.h>
 #include <rex/audio/audio_system.h>
@@ -1044,6 +1045,23 @@ void ReXApp::ToggleQuitDialog() {
   quit_dialog_ = std::make_unique<ui::QuitDialog>(imgui_drawer_.get(), std::move(poll_gamepad),
                                                   std::move(on_quit), std::move(on_cancel));
   quit_dialog_open_.store(true, std::memory_order_release);
+}
+
+void ReXApp::ConnectPauseMenu(ui::PauseMenuConfig& config) {
+  config.poll_gamepad = [this](ui::PauseMenuPad& pad) {
+    auto* input_sys =
+        runtime_ ? static_cast<rex::input::InputSystem*>(runtime_->input_system()) : nullptr;
+    rex::input::X_INPUT_GAMEPAD gamepad = {};
+    if (!input_sys || !input_sys->GetUiGamepadState(&gamepad)) {
+      return false;
+    }
+    pad.buttons = static_cast<uint16_t>(gamepad.buttons);
+    pad.left_x = static_cast<int16_t>(gamepad.thumb_lx);
+    pad.left_y = static_cast<int16_t>(gamepad.thumb_ly);
+    return true;
+  };
+  config.block_game_input = [this](bool block) { SetGuestInputBlocked(block); };
+  config.covered = [this] { return quit_dialog_open_.load(std::memory_order_acquire); };
 }
 
 void ReXApp::LaunchModule() {
