@@ -57,6 +57,7 @@ class AchievementNotificationDialog;
 class ConsoleDialog;
 class FpsOverlayDialog;
 class QuitDialog;
+struct PauseMenuConfig;
 class SettingsDialog;
 }  // namespace ui
 
@@ -288,6 +289,9 @@ class ReXApp : public ui::WindowedApp, public ui::WindowListener, public ui::Win
   void SetGuestInputBlocked(bool blocked) {
     guest_input_blocked_.store(blocked, std::memory_order_release);
   }
+  // Fills in what a pause menu (rex/ui/overlay/pause_menu.h) needs from the app: the controllers'
+  // state, keeping the game's input off, staying out of the way of the quit question.
+  void ConnectPauseMenu(ui::PauseMenuConfig& config);
   ui::ImmediateDrawer* immediate_drawer() const { return immediate_drawer_.get(); }
   system::AchievementManager& achievements() const;
 
