@@ -5,7 +5,7 @@
 #include <vector>
 
 #include "host.h"
-#include "pause_menu_pending.h"
+#include "ui/overlay/pause_menu_pending.h"
 #include "scenes.h"
 
 using namespace rex::ui;
