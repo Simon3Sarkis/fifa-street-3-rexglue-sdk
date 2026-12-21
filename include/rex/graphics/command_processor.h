@@ -344,6 +344,9 @@ class CommandProcessor {
   // frame_interpolation_deferred_present: the time before which the presenter must not paint the
   // swap being issued (the exact frame), 0/epoch = paint immediately.
   std::chrono::steady_clock::time_point interp_present_not_before_{};
+  // frame_interpolation_capture_exact: the swap being issued renders into the presenter's held
+  // output (captured until ScheduleHeldGuestOutput) instead of the mailbox.
+  bool interp_hold_output_ = false;
 
   virtual Shader* LoadShader(xenos::ShaderType shader_type, uint32_t guest_address,
                              const uint32_t* host_address, uint32_t dword_count) = 0;

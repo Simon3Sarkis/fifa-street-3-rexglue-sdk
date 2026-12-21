@@ -90,6 +90,14 @@ REXCVAR_DEFINE_BOOL(frame_interpolation_deferred_present, true, "GPU",
                     "include the wait for the second present (implies frame_interpolation_even_presents; "
                     "false = wait in the command processor, which in gameplay slows the game down). "
                     "Needs a backend that forwards the present time (Vulkan)");
+REXCVAR_DEFINE_BOOL(frame_interpolation_capture_exact, true, "GPU",
+                    "Frame interpolation: capture the exact frame (the guest's own draws) into the "
+                    "presenter's held output before replaying the in-between frame, and replay only the "
+                    "in-between frame (the exact frame is presented from the capture; the camera / object "
+                    "replay no longer runs twice per guest frame, NOTES 51 of Top Spin 3: GPU busy 39% "
+                    "-> 32% and 127 -> 96 W with 120 smoothed). Needs the deferred present and a "
+                    "presenter that can paint the held output (Vulkan); otherwise the exact frame is "
+                    "replayed as before");
 REXCVAR_DEFINE_INT32(frame_interpolation_log, 0, "GPU/Debug",
                      "Frame interpolation: log the next N frames (draws, matches, blended constants, times)");
 
@@ -2407,46 +2415,71 @@ bool CommandProcessor::InterpSwap(uint32_t frontbuffer_ptr, uint32_t frontbuffer
       Shader* const vs_end = active_vertex_shader_;
       Shader* const ps_end = active_pixel_shader_;
       const auto t0 = std::chrono::steady_clock::now();
-      InterpReplay(cur, &interp_table_blend_);
-      IssueSwap(frontbuffer_ptr, frontbuffer_width, frontbuffer_height);
-      const auto t1 = std::chrono::steady_clock::now();
-      // The frame itself, half a guest frame after the in-between one.
-      InterpReplay(cur, &cur.write_value);
-      const auto t2 = std::chrono::steady_clock::now();
-      // When the exact frame is presented (frame_interpolation_even_presents / deferred present:
-      // half a guest frame after the in-between present; otherwise half a guest frame after the
-      // guest's swap arrived, so the CP thread is held at most that long).
       const bool defer_present =
           REXCVAR_GET(frame_interpolation_deferred_present) && SupportsDeferredPresent();
-      auto deadline = std::max(
-          t2, now + std::chrono::microseconds(
-                        int64_t(std::clamp(interp_interval_ms_ * 0.5, 2.0, 12.0) * 1000.0)));
-      if (REXCVAR_GET(frame_interpolation_even_presents) || defer_present) {
-        // Half a guest frame after the in-between present itself, in whole guest frames of the
-        // video mode's rate: the two presents are evenly spaced, and a late guest frame cannot
-        // stretch the wait (a measured interval of 22 ms on a 60 Hz game is one guest frame, not
-        // 11 ms + 11 ms).
+      ui::Presenter* const presenter =
+          graphics_system_ ? graphics_system_->presenter() : nullptr;
+      const bool capture_exact = REXCVAR_GET(frame_interpolation_capture_exact) && defer_present &&
+                                 presenter && presenter->CanHoldGuestOutput();
+      auto t1 = t0, t2 = t0, t3 = t0;
+      if (capture_exact) {
+        // The guest's own draws have just left the exact frame in the render targets and the
+        // frontbuffer: capture it into the presenter's held output before the in-between replay
+        // draws over it. Then replay only the in-between frame and present it; the presenter paints
+        // the captured exact frame at its due time, half a guest frame after the in-between present.
+        interp_hold_output_ = true;
+        IssueSwap(frontbuffer_ptr, frontbuffer_width, frontbuffer_height);
+        interp_hold_output_ = false;
+        InterpReplay(cur, &interp_table_blend_);
+        IssueSwap(frontbuffer_ptr, frontbuffer_width, frontbuffer_height);
+        t1 = std::chrono::steady_clock::now();
         const double guest_ms =
             1000.0 / std::clamp(REXCVAR_GET(video_mode_refresh_rate), 24.0, 240.0);
         const double frames = std::clamp(std::round(interp_interval_ms_ / guest_ms), 1.0, 4.0);
         const auto half = std::chrono::microseconds(int64_t(0.5 * frames * guest_ms * 1000.0));
-        deadline = std::max(t2, t1 + half);
-      }
-      if (defer_present) {
-        // The presenter paints the exact frame when it is due (Presenter::PresentDelayThread): the
-        // command processor thread does not wait, so the guest's next frame is not held back by
-        // the wait for the second present.
-        interp_present_not_before_ = deadline;
-        IssueSwap(frontbuffer_ptr, frontbuffer_width, frontbuffer_height);
-        interp_present_not_before_ = {};
+        presenter->ScheduleHeldGuestOutput(t1 + half);
+        t2 = t1;
+        t3 = t1;
       } else {
-        std::this_thread::sleep_until(deadline - std::chrono::microseconds(1000));
-        while (std::chrono::steady_clock::now() < deadline) {
-          std::this_thread::yield();
-        }
+        InterpReplay(cur, &interp_table_blend_);
         IssueSwap(frontbuffer_ptr, frontbuffer_width, frontbuffer_height);
+        t1 = std::chrono::steady_clock::now();
+        // The frame itself, half a guest frame after the in-between one.
+        InterpReplay(cur, &cur.write_value);
+        t2 = std::chrono::steady_clock::now();
+        // When the exact frame is presented (frame_interpolation_even_presents / deferred present:
+        // half a guest frame after the in-between present; otherwise half a guest frame after the
+        // guest's swap arrived, so the CP thread is held at most that long).
+        auto deadline = std::max(
+            t2, now + std::chrono::microseconds(
+                          int64_t(std::clamp(interp_interval_ms_ * 0.5, 2.0, 12.0) * 1000.0)));
+        if (REXCVAR_GET(frame_interpolation_even_presents) || defer_present) {
+          // Half a guest frame after the in-between present itself, in whole guest frames of the
+          // video mode's rate: the two presents are evenly spaced, and a late guest frame cannot
+          // stretch the wait (a measured interval of 22 ms on a 60 Hz game is one guest frame, not
+          // 11 ms + 11 ms).
+          const double guest_ms =
+              1000.0 / std::clamp(REXCVAR_GET(video_mode_refresh_rate), 24.0, 240.0);
+          const double frames = std::clamp(std::round(interp_interval_ms_ / guest_ms), 1.0, 4.0);
+          const auto half = std::chrono::microseconds(int64_t(0.5 * frames * guest_ms * 1000.0));
+          deadline = std::max(t2, t1 + half);
+        }
+        if (defer_present) {
+          // The presenter paints the exact frame when it is due (Presenter::PresentDelayThread):
+          // the command processor thread does not wait, so the guest's next frame is not held back
+          // by the wait for the second present.
+          interp_present_not_before_ = deadline;
+          IssueSwap(frontbuffer_ptr, frontbuffer_width, frontbuffer_height);
+          interp_present_not_before_ = {};
+        } else {
+          std::this_thread::sleep_until(deadline - std::chrono::microseconds(1000));
+          while (std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::yield();
+          }
+          IssueSwap(frontbuffer_ptr, frontbuffer_width, frontbuffer_height);
+        }
+        t3 = std::chrono::steady_clock::now();
       }
-      const auto t3 = std::chrono::steady_clock::now();
       std::memcpy(register_file_->values, interp_regs_end_.data(),
                   sizeof(uint32_t) * RegisterFile::kRegisterCount);
       bin_mask_ = bin_mask_end;
@@ -2457,14 +2490,24 @@ bool CommandProcessor::InterpSwap(uint32_t frontbuffer_ptr, uint32_t frontbuffer
       presented = true;
       if (int32_t n = REXCVAR_GET(frame_interpolation_log); n > 0) {
         REXCVAR_SET(frame_interpolation_log, n - 1);
-        REXGPU_INFO(
-            "[interp] frame {}: {} draws, {:.0f}% matched, {} jumped, {} constant writes, {} packet "
-            "dwords; replay+present {:.2f} ms, exact replay {:.2f} ms, second present at +{:.2f} ms "
-            "(interval {:.2f} ms)",
-            counter_, draws, match * 100.0f, jumped, cur.write_value.size(), cur.stream.size(),
-            std::chrono::duration<double, std::milli>(t1 - t0).count(),
-            std::chrono::duration<double, std::milli>(t2 - t1).count(),
-            std::chrono::duration<double, std::milli>(t3 - t1).count(), interp_interval_ms_);
+        if (capture_exact) {
+          REXGPU_INFO(
+              "[interp] frame {}: {} draws, {:.0f}% matched, {} jumped, {} constant writes, {} "
+              "packet dwords; exact captured, in-between replay+present {:.2f} ms, exact present "
+              "scheduled +{:.2f} ms (interval {:.2f} ms)",
+              counter_, draws, match * 100.0f, jumped, cur.write_value.size(), cur.stream.size(),
+              std::chrono::duration<double, std::milli>(t1 - t0).count(),
+              std::chrono::duration<double, std::milli>(t3 - t1).count(), interp_interval_ms_);
+        } else {
+          REXGPU_INFO(
+              "[interp] frame {}: {} draws, {:.0f}% matched, {} jumped, {} constant writes, {} "
+              "packet dwords; replay+present {:.2f} ms, exact replay {:.2f} ms, second present at "
+              "+{:.2f} ms (interval {:.2f} ms)",
+              counter_, draws, match * 100.0f, jumped, cur.write_value.size(), cur.stream.size(),
+              std::chrono::duration<double, std::milli>(t1 - t0).count(),
+              std::chrono::duration<double, std::milli>(t2 - t1).count(),
+              std::chrono::duration<double, std::milli>(t3 - t1).count(), interp_interval_ms_);
+        }
       }
     } else if (int32_t n = REXCVAR_GET(frame_interpolation_log); n > 0) {
       REXCVAR_SET(frame_interpolation_log, n - 1);

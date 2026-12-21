@@ -150,6 +150,7 @@ class VulkanPresenter final : public Presenter {
   // device created a second queue there (the GPU emulation submits to queue 0), else 0.
   uint32_t PresentQueueIndex(uint32_t present_queue_family) const;
   PaintResult PaintAndPresentImpl(bool execute_ui_drawers) override;
+  bool SupportsHeldGuestOutput() const override { return true; }
 
  private:
   // Usable for both the guest output image itself and for intermediate images.
@@ -498,7 +499,8 @@ class VulkanPresenter final : public Presenter {
   // actually different objects without the refresher being aware of the
   // destruction.
   uint64_t guest_output_image_next_version_ = 0;
-  std::array<GuestOutputImageInstance, kGuestOutputMailboxSize> guest_output_images_;
+  // The mailbox slots plus the held output slot (kGuestOutputHeldIndex).
+  std::array<GuestOutputImageInstance, kGuestOutputMailboxSize + 1> guest_output_images_;
   VulkanSubmissionTracker guest_output_image_refresher_submission_tracker_;
 
   // UI submission tracker with the submission index that can be given to UI

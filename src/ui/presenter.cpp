@@ -422,14 +422,7 @@ Presenter::~Presenter() {
   // it if needed.
   assert_false(is_executing_ui_drawers_);
 
-  if (present_delay_thread_.joinable()) {
-    {
-      std::lock_guard<std::mutex> delay_lock(present_delay_mutex_);
-      present_delay_shutdown_ = true;
-    }
-    present_delay_condition_.notify_all();
-    present_delay_thread_.join();
-  }
+  StopPresentDelayThread();
 
 #if REX_PLATFORM_WIN32
   if (dxgi_ui_tick_thread_.joinable()) {
@@ -711,18 +704,32 @@ bool Presenter::RefreshGuestOutput(
     uint32_t frontbuffer_width, uint32_t frontbuffer_height, uint32_t display_aspect_ratio_x,
     uint32_t display_aspect_ratio_y,
     std::function<bool(GuestOutputRefreshContext& context)> refresher,
-    std::chrono::steady_clock::time_point present_not_before) {
-  GuestOutputProperties& writable_properties =
-      guest_output_properties_[guest_output_mailbox_writable_];
+    std::chrono::steady_clock::time_point present_not_before, bool hold_output) {
+  const bool is_held = hold_output && SupportsHeldGuestOutput();
+  const uint32_t output_index = is_held ? kGuestOutputHeldIndex : guest_output_mailbox_writable_;
+  GuestOutputProperties& writable_properties = guest_output_properties_[output_index];
   writable_properties.frontbuffer_width = frontbuffer_width;
   writable_properties.frontbuffer_height = frontbuffer_height;
   writable_properties.display_aspect_ratio_x = display_aspect_ratio_x;
   writable_properties.display_aspect_ratio_y = display_aspect_ratio_y;
   writable_properties.is_8bpc = false;
   bool is_active = writable_properties.IsActive();
+  if (is_held && !is_active) {
+    return false;
+  }
   if (is_active) {
-    if (!RefreshGuestOutputImpl(guest_output_mailbox_writable_, frontbuffer_width,
-                                frontbuffer_height, refresher, writable_properties.is_8bpc)) {
+    if (is_held) {
+      // Wait for the previous held output to have been painted (normally it was: half a guest
+      // frame after the previous frame's in-between present).
+      std::unique_lock<std::mutex> delay_lock(present_delay_mutex_);
+      guest_output_held_condition_.wait_for(delay_lock, std::chrono::milliseconds(20),
+                                            [this] {
+                                              return present_delay_shutdown_ ||
+                                                     !guest_output_held_valid_;
+                                            });
+    }
+    if (!RefreshGuestOutputImpl(output_index, frontbuffer_width, frontbuffer_height, refresher,
+                                writable_properties.is_8bpc)) {
       // If failed to refresh, don't send the currently writable image to the
       // mailbox as it may be in an undefined state. Don't disable the guest
       // output either though because the failure may be something transient.
@@ -782,6 +789,14 @@ bool Presenter::RefreshGuestOutput(
       return false;
     }
     guest_output_active_last_refresh_ = false;
+  }
+
+  if (is_held) {
+    // Kept in the held slot; PresentDelayThread paints it when ScheduleHeldGuestOutput says so.
+    std::lock_guard<std::mutex> delay_lock(present_delay_mutex_);
+    guest_output_held_valid_ = true;
+    guest_output_held_due_set_ = false;
+    return true;
   }
 
   const bool interpolating = g_outputs_per_frame.load(std::memory_order_relaxed) > 1;
@@ -916,6 +931,7 @@ void Presenter::PresentDelayThread() {
       break;
     }
     const auto due = present_delay_due_;
+    const bool held = present_delay_held_;
     delay_lock.unlock();
     const auto now = std::chrono::steady_clock::now();
     if (due > now) {
@@ -930,12 +946,41 @@ void Presenter::PresentDelayThread() {
     }
     delay_lock.lock();
     present_delay_pending_ = false;
+    present_delay_held_ = false;
     delay_lock.unlock();
     // Serialized with the UI thread and the guest output thread exactly as a paint from the guest
     // output thread is (paint_mode_mutex_ held while painting).
     {
       std::lock_guard<std::mutex> paint_mode_mutex_lock(paint_mode_mutex_);
-      if (surface_paint_connection_state_ == SurfacePaintConnectionState::kConnectedPaintable) {
+      if (held) {
+        if (surface_paint_connection_state_ == SurfacePaintConnectionState::kConnectedPaintable) {
+          if (paint_mode_ == PaintMode::kGuestOutputThreadImmediately) {
+            guest_output_held_paint_.store(true, std::memory_order_release);
+            PaintAndPresent(false);
+            guest_output_held_paint_.store(false, std::memory_order_release);
+            if (surface_paint_connection_state_ == SurfacePaintConnectionState::kConnectedOutdated) {
+              RequestPaintOrConnectionRecoveryViaWindow(true);
+            }
+          } else if (paint_mode_ == PaintMode::kUIThreadOnRequest) {
+            // The UI thread paints it (a paint already pending for the in-between frame paints
+            // that one first, see ConsumeGuestOutput).
+            guest_output_held_paint_.store(true, std::memory_order_release);
+            RequestPaintOrConnectionRecoveryViaWindow(true);
+          }
+        } else {
+          // Cannot paint the held output anymore (connection lost): drop it, and request a
+          // repaint of the latest mailbox output if anything is still paintable.
+          guest_output_held_paint_.store(false, std::memory_order_release);
+          {
+            std::lock_guard<std::mutex> held_lock(present_delay_mutex_);
+            guest_output_held_valid_ = false;
+          }
+          guest_output_held_condition_.notify_all();
+          if (paint_mode_ != PaintMode::kNone) {
+            RequestPaintOrConnectionRecoveryViaWindow(true);
+          }
+        }
+      } else if (surface_paint_connection_state_ == SurfacePaintConnectionState::kConnectedPaintable) {
         if (paint_mode_ == PaintMode::kGuestOutputThreadImmediately) {
           PaintAndPresent(false);
           if (surface_paint_connection_state_ == SurfacePaintConnectionState::kConnectedOutdated) {
@@ -950,6 +995,47 @@ void Presenter::PresentDelayThread() {
     }
     delay_lock.lock();
   }
+  guest_output_held_valid_ = false;
+  guest_output_held_condition_.notify_all();
+}
+
+bool Presenter::CanHoldGuestOutput() const {
+  if (!SupportsHeldGuestOutput()) {
+    return false;
+  }
+  std::lock_guard<std::mutex> lock(paint_mode_mutex_);
+  return (paint_mode_ == PaintMode::kGuestOutputThreadImmediately ||
+          paint_mode_ == PaintMode::kUIThreadOnRequest) &&
+         surface_paint_connection_state_ == SurfacePaintConnectionState::kConnectedPaintable;
+}
+
+void Presenter::ScheduleHeldGuestOutput(std::chrono::steady_clock::time_point due) {
+  bool wake = false;
+  {
+    std::lock_guard<std::mutex> delay_lock(present_delay_mutex_);
+    if (!present_delay_shutdown_ && guest_output_held_valid_ && !guest_output_held_due_set_) {
+      guest_output_held_due_set_ = true;
+      present_delay_held_ = true;
+      present_delay_due_ = due;
+      present_delay_pending_ = true;
+      wake = true;
+    }
+  }
+  if (wake) {
+    present_delay_condition_.notify_one();
+  }
+}
+
+void Presenter::StopPresentDelayThread() {
+  if (!present_delay_thread_.joinable()) {
+    return;
+  }
+  {
+    std::lock_guard<std::mutex> delay_lock(present_delay_mutex_);
+    present_delay_shutdown_ = true;
+  }
+  present_delay_condition_.notify_all();
+  present_delay_thread_.join();
 }
 
 void Presenter::RecordGuestFrameLocked() {
@@ -1266,6 +1352,42 @@ std::unique_lock<std::mutex> Presenter::ConsumeGuestOutput(
   // locked (it needs to be held by the consumer while working with anything
   // that depends on the image now being acquired or its index in the mailbox).
   std::unique_lock<std::mutex> consumer_lock(guest_output_mailbox_consumer_mutex_);
+  if (guest_output_held_paint_.load(std::memory_order_acquire)) {
+    // The held output (frame interpolation's exact frame) is due. If a newer output in the mailbox
+    // has not been painted yet (the in-between frame, when painting from the UI thread), paint
+    // that one first, keeping the held request for the next paint.
+    bool taken = false;
+    {
+      std::lock_guard<std::mutex> delay_lock(present_delay_mutex_);
+      const uint32_t acquired_and_ready =
+          guest_output_mailbox_acquired_and_ready_.load(std::memory_order_acquire);
+      const bool newer_ready = (acquired_and_ready & 3) != ((acquired_and_ready >> 2) & 3);
+      if (guest_output_held_valid_ && !newer_ready) {
+        guest_output_held_valid_ = false;
+        taken = true;
+      }
+    }
+    if (taken) {
+      guest_output_held_paint_.store(false, std::memory_order_release);
+      const int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                 std::chrono::steady_clock::now().time_since_epoch())
+                                 .count();
+      if (GuestFrameStatsEnabled() && REXCVAR_GET(guest_frame_stats_presented)) {
+        std::lock_guard<std::mutex> stats_lock(guest_frame_stats_mutex_);
+        RecordGuestFrameLocked();
+      }
+      g_shown_frame_since_ns.store(now_ns, std::memory_order_relaxed);
+      g_cadence_new_guest_frame.store(true, std::memory_order_relaxed);
+      g_paint_acquired_new_output.store(true, std::memory_order_relaxed);
+      const GuestOutputProperties& properties = guest_output_properties_[kGuestOutputHeldIndex];
+      mailbox_index_or_max_if_inactive_out = properties.IsActive() ? kGuestOutputHeldIndex : UINT32_MAX;
+      if (properties_out) {
+        *properties_out = properties;
+      }
+      guest_output_held_condition_.notify_all();
+      return std::move(consumer_lock);
+    }
+  }
   // Acquire the up-to-date ready guest image (may be new, in this case the last
   // acquired one will be released, or still the same or no refresh has happened
   // since the last consumption).
@@ -2078,6 +2200,11 @@ Presenter::PaintResult Presenter::PaintAndPresent(bool execute_ui_drawers) {
     default:
       // Another issue not directly related to the surface connection.
       break;
+  }
+  if (guest_output_held_paint_.load(std::memory_order_acquire) && paint_mode_ != PaintMode::kNone) {
+    // The held output was due but this paint took an earlier (unpainted) mailbox output first:
+    // ask for another paint right away, it will take the held output.
+    RequestPaintOrConnectionRecoveryViaWindow(true);
   }
   return result;
 }
