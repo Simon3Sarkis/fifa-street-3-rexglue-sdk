@@ -281,6 +281,10 @@ class CommandProcessor {
     std::vector<uint64_t> draw_key;
     std::vector<uint64_t> draw_ps;  // pixel shader ucode hash per draw (frame_interpolation_debug_draws)
     std::vector<uint32_t> draw_writes;  // float constant writes before each draw
+    // Per draw: bit 0 = no color output (depth-only / shadow map pass). Such a pass blends only
+    // its leading skinning matrices: its light / shadow projection constants feed the main pass's
+    // own (blended) shadow lookup, which only matches the shadow map when those stay exact.
+    std::vector<uint8_t> draw_flags;
     // Vertex data the game rewrites between draws of one frame (the XPS window, NOTES 20 of Top
     // Spin 3: skid marks): each such upload's bytes as the draw read them, in order.
     struct Bytes {
@@ -297,6 +301,7 @@ class CommandProcessor {
       draw_key.clear();
       draw_ps.clear();
       draw_writes.clear();
+      draw_flags.clear();
       started = false;
     }
   };
