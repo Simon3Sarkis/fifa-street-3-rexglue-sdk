@@ -363,9 +363,14 @@ class Presenter {
   // returned true. The callback must submit all updating work to the host GPU
   // before successfully returning, and also signal all the GPU synchronization
   // primitives required by the GuestOutputRefreshContext implementation.
+  // present_not_before (steady clock; default = no hold): do not present this output before that
+  // time. The paint is then handed to PresentDelayThread when it is due, so the calling (guest
+  // output) thread does not wait; used for frame interpolation's exact frame, half a guest frame
+  // after the in-between frame.
   bool RefreshGuestOutput(uint32_t frontbuffer_width, uint32_t frontbuffer_height,
                           uint32_t display_aspect_ratio_x, uint32_t display_aspect_ratio_y,
-                          std::function<bool(GuestOutputRefreshContext& context)> refresher);
+                          std::function<bool(GuestOutputRefreshContext& context)> refresher,
+                          std::chrono::steady_clock::time_point present_not_before = {});
   // Frame interpolation (the GPU's frame_interpolation): n guest outputs per guest frame (1, or 2
   // with an in-between frame). With 2, frame pacing counts twice the guest rate, and a refresh
   // waits (up to a refresh or two) until the presenter has taken the output before it, so the
@@ -934,6 +939,11 @@ class Presenter {
   // made.
   bool RequestPaintOrConnectionRecoveryViaWindow(bool force_ui_thread_paint_tick);
 
+  // Deferred guest output paint (RefreshGuestOutput with present_not_before): waits until the
+  // output is due, then paints it on this thread (paint_mode_ kGuestOutputThreadImmediately) or
+  // asks the UI thread to paint it (kUIThreadOnRequest).
+  void PresentDelayThread();
+
   // Platform-specific function refreshing the monitor the current window
   // surface is on, through the Surface or its Window. A reference to the
   // monitor is held only when a Surface is available, so it's automatically
@@ -1068,6 +1078,17 @@ class Presenter {
   uint32_t guest_output_mailbox_writable_ = 1;
   std::mutex guest_output_mailbox_producer_wait_mutex_;
   std::condition_variable guest_output_mailbox_producer_wait_condition_;
+  // Steady clock ns; if non-zero, the guest output that is currently the ready one must not be
+  // taken for painting before this time (frame interpolation's exact frame). Written by the
+  // refreshing thread before the ready image is published, read by the consuming thread.
+  std::atomic<int64_t> guest_output_hold_until_ns_{0};
+  // Deferred paint requests handled by PresentDelayThread.
+  std::mutex present_delay_mutex_;
+  std::condition_variable present_delay_condition_;
+  bool present_delay_pending_ = false;
+  bool present_delay_shutdown_ = false;
+  std::chrono::steady_clock::time_point present_delay_due_{};
+  std::thread present_delay_thread_;
   // The guest output images may be consumed by two operations - painting, and
   // capturing to a CPU-side buffer. These two usually never happen in parallel
   // in reality though, as they're usually not even needed both at once in the

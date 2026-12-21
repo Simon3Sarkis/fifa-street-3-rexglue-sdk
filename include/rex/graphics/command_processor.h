@@ -142,6 +142,9 @@ class CommandProcessor {
   // for instance).
   virtual void IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbuffer_width,
                          uint32_t frontbuffer_height) = 0;
+  // Whether IssueSwap forwards interp_present_not_before_ to the presenter (frame interpolation's
+  // deferred exact present, painted by Presenter::PresentDelayThread when it is due).
+  virtual bool SupportsDeferredPresent() const { return false; }
 
   // May be called not only from the command processor thread when the command
   // processor is paused, and the termination of this function may be explicitly
@@ -338,6 +341,9 @@ class CommandProcessor {
   std::vector<uint32_t> interp_table_blend_, interp_table_exact_, interp_regs_end_;
   double interp_interval_ms_ = 16.67;
   std::chrono::steady_clock::time_point interp_last_swap_{};
+  // frame_interpolation_deferred_present: the time before which the presenter must not paint the
+  // swap being issued (the exact frame), 0/epoch = paint immediately.
+  std::chrono::steady_clock::time_point interp_present_not_before_{};
 
   virtual Shader* LoadShader(xenos::ShaderType shader_type, uint32_t guest_address,
                              const uint32_t* host_address, uint32_t dword_count) = 0;
