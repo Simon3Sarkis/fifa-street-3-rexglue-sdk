@@ -197,8 +197,10 @@ constexpr AnisoLevel kAniso[] = {
 
 const char* const kFxaa[] = {"none", "fxaa", "fxaa_extreme"};
 
-const char* const kTabs[] = {"Display", "Graphics", "Performance", "Audio", "Controls", "Updates"};
+const char* const kTabs[] = {"Display",  "Graphics", "Performance", "Audio",
+                             "Controls", "Updates",  "Effects"};
 constexpr int kUpdatesTab = 5;
+constexpr int kEffectsTab = 6;
 
 // Controls tab choices.
 struct VibrationLevel {
@@ -407,7 +409,8 @@ LauncherDialog::LauncherDialog(ImGuiDrawer* drawer, Window* window, Options opti
                                CheckGameCallback check_game, PlayCallback play, QuitCallback quit)
     : ImGuiDialog(drawer),
       SettingsModel(window, Config{options.settings_path, options.defaults_path,
-                                   options.update_check_cvar, options.in_game}),
+                                   options.update_check_cvar, options.in_game,
+                                   options.game_options}),
       options_(std::move(options)),
       check_game_(std::move(check_game)),
       play_(std::move(play)),
@@ -416,7 +419,11 @@ LauncherDialog::LauncherDialog(ImGuiDrawer* drawer, Window* window, Options opti
   if (!options_.display_font_path.empty() && drawer) {
     display_font_ = drawer->LoadFontFile(options_.display_font_path);
   }
-  tab_ = std::clamp(rex::cvar::Query<int32_t>("options_menu_tab"), 0, TabCount() - 1);
+  const auto tabs = Tabs();
+  tab_ = rex::cvar::Query<int32_t>("options_menu_tab");
+  if (std::find(tabs.begin(), tabs.end(), tab_) == tabs.end()) {
+    tab_ = tabs.front();
+  }
   SetGame(options_.game_path);
   if (SDL_InitSubSystem(SDL_INIT_GAMEPAD)) {
     pad_opened_ = true;
@@ -597,6 +604,23 @@ void SettingsModel::LoadFromSettings() {
   }
   speakers_index_ = Setting<bool>("audio_force_stereo") ? 0 : 1;
 
+  game_option_index_.assign(config_.game_options.size(), 0);
+  for (size_t i = 0; i < config_.game_options.size(); ++i) {
+    const GameOption& o = config_.game_options[i];
+    if (o.cvar.empty()) {
+      continue;
+    }
+    // Not Query<std::string>: it only reads string cvars.
+    const auto it = defaults_.find(o.cvar);
+    const std::string value =
+        it != defaults_.end() ? it->second : rex::cvar::GetFlagByName(o.cvar);
+    for (size_t v = 0; v < o.values.size(); ++v) {
+      if (strcasecmp_ascii(o.values[v].value, value)) {
+        game_option_index_[i] = int(v);
+      }
+    }
+  }
+
 
   if (!config_.update_check_cvar.empty()) {
     update_check_index_ = Setting<bool>(config_.update_check_cvar) ? 1 : 0;
@@ -661,6 +685,9 @@ void SettingsModel::RestoreDefaults() {
       "async_shader_compilation", "resolution", "render_height", "draw_resolution_scale_x",
       "hid_dualsense_hd_haptics", "audio_force_stereo"};
   names.insert(names.end(), kLiveCvars.begin(), kLiveCvars.end());
+  for (const GameOption& o : config_.game_options) {
+    names.push_back(o.cvar);
+  }
   for (std::string_view name : names) {
     if (const rex::cvar::FlagEntry* flag = rex::cvar::GetFlagInfo(name)) {
       defaults_[std::string(name)] = from_file(name).value_or(flag->default_value);
@@ -711,6 +738,71 @@ void SettingsModel::ApplyLive() {
   if (has_smooth_pacing_) {
     rex::cvar::SetFlagByName("smooth_frame_pacing", smooth_pacing_index_ ? "true" : "false");
   }
+  for (size_t i = 0; i < config_.game_options.size(); ++i) {
+    const GameOption& o = config_.game_options[i];
+    if (!o.cvar.empty() && !o.restart) {
+      SetGameOptionCvar(o, game_option_index_[i]);
+    }
+  }
+}
+
+int SettingsModel::GameOptionIndex(size_t option) const {
+  const GameOption& o = config_.game_options[option];
+  if (!o.cvar.empty()) {
+    return game_option_index_[option];
+  }
+  for (size_t v = 0; v < o.values.size(); ++v) {
+    bool all = true;
+    for (const auto& [cvar, value] : o.values[v].sets) {
+      for (size_t i = 0; i < config_.game_options.size(); ++i) {
+        const GameOption& other = config_.game_options[i];
+        if (other.cvar == cvar && other.values[game_option_index_[i]].value != value) {
+          all = false;
+        }
+      }
+    }
+    if (all) {
+      return int(v);
+    }
+  }
+  return int(o.values.size());  // custom
+}
+
+std::vector<SettingsModel::Choice> SettingsModel::GameOptionChoices(size_t option) const {
+  const GameOption& o = config_.game_options[option];
+  std::vector<Choice> choices;
+  for (const auto& v : o.values) {
+    choices.push_back({v.label, v.tooltip.empty() ? o.help : v.tooltip});
+  }
+  if (GameOptionIndex(option) >= int(o.values.size())) {
+    choices.push_back({"Custom", "Your own mix of the settings below."});
+  }
+  return choices;
+}
+
+void SettingsModel::SetGameOptionCvar(const GameOption& option, int index) {
+  rex::cvar::SetFlagByName(option.cvar, option.values[index].value);
+}
+
+void SettingsModel::ChooseGameOption(size_t option, int index) {
+  const GameOption& o = config_.game_options[option];
+  if (index < 0 || index >= int(o.values.size())) {
+    return;  // "Custom" isn't something to pick
+  }
+  if (!o.cvar.empty()) {
+    game_option_index_[option] = index;
+  }
+  for (const auto& [cvar, value] : o.values[index].sets) {
+    for (size_t i = 0; i < config_.game_options.size(); ++i) {
+      const GameOption& other = config_.game_options[i];
+      for (size_t v = 0; other.cvar == cvar && v < other.values.size(); ++v) {
+        if (other.values[v].value == value) {
+          game_option_index_[i] = int(v);
+        }
+      }
+    }
+  }
+  ApplyLive();
 }
 
 void LauncherDialog::StartShaderBuild() {
@@ -957,6 +1049,11 @@ void SettingsModel::SaveForNextStart() {
   std::vector<std::string_view> live = {"monitor", "fullscreen", "fullscreen_mode",
                                         "fullscreen_refresh_rate"};
   live.insert(live.end(), kLiveCvars.begin(), kLiveCvars.end());
+  for (const GameOption& o : config_.game_options) {
+    if (!o.cvar.empty() && !o.restart) {
+      live.push_back(o.cvar);
+    }
+  }
   if (!config_.update_check_cvar.empty()) {
     live.push_back(config_.update_check_cvar);
   }
@@ -995,6 +1092,27 @@ void SettingsModel::SaveForNextStart() {
     table.insert_or_assign("aspect_ratio", std::string(kAspects[aspect_index_].value));
   }
   table.insert_or_assign("audio_force_stereo", speakers_index_ == 0);
+  for (size_t i = 0; i < config_.game_options.size(); ++i) {
+    const GameOption& o = config_.game_options[i];
+    const rex::cvar::FlagEntry* flag = rex::cvar::GetFlagInfo(o.cvar);
+    if (!flag || !o.restart) {
+      continue;
+    }
+    const std::string& value = o.values[game_option_index_[i]].value;
+    switch (flag->type) {
+      case rex::cvar::FlagType::Boolean:
+        table.insert_or_assign(o.cvar, value == "true");
+        break;
+      case rex::cvar::FlagType::String:
+        table.insert_or_assign(o.cvar, value);
+        break;
+      case rex::cvar::FlagType::Double:
+        table.insert_or_assign(o.cvar, std::strtod(value.c_str(), nullptr));
+        break;
+      default:
+        table.insert_or_assign(o.cvar, int64_t(std::strtoll(value.c_str(), nullptr, 10)));
+    }
+  }
   std::error_code ec;
   const auto temp = config_.settings_path.string() + ".tmp";
   {
@@ -1043,6 +1161,11 @@ void SettingsModel::SaveAll() {
     rex::cvar::SetFlagByName("aspect_ratio", kAspects[aspect_index_].value);
   }
   rex::cvar::SetFlagByName("audio_force_stereo", speakers_index_ == 0 ? "true" : "false");
+  for (size_t i = 0; i < config_.game_options.size(); ++i) {
+    if (!config_.game_options[i].cvar.empty()) {
+      SetGameOptionCvar(config_.game_options[i], game_option_index_[i]);
+    }
+  }
   if (!game_path_.empty()) {
     rex::cvar::SetFlagByName("game_data_root", game_path_.string());
   }
@@ -1077,6 +1200,11 @@ void SettingsModel::SaveAll() {
       names.push_back("render_height");
     }
     names.insert(names.end(), kLiveCvars.begin(), kLiveCvars.end());
+    for (const GameOption& o : config_.game_options) {
+      if (!o.cvar.empty()) {
+        names.push_back(o.cvar);
+      }
+    }
     if (!config_.update_check_cvar.empty()) {
       names.push_back(config_.update_check_cvar);
     }
@@ -1086,6 +1214,26 @@ void SettingsModel::SaveAll() {
     Window* window = window_;
     window->app_context().CallInUIThreadDeferred([window]() { window->ReconnectPresenter(); });
   }
+}
+
+std::vector<int> LauncherDialog::Tabs() const {
+  std::vector<int> tabs = {0, 1};
+  if (std::any_of(config_.game_options.begin(), config_.game_options.end(),
+                  [](const GameOption& o) { return o.page == "Effects"; })) {
+    tabs.push_back(kEffectsTab);
+  }
+  tabs.insert(tabs.end(), {2, 3, 4});
+  if (options_.update_notice) {
+    tabs.push_back(kUpdatesTab);
+  }
+  return tabs;
+}
+
+int LauncherDialog::TabBeside(int step) const {
+  const auto tabs = Tabs();
+  const int count = int(tabs.size());
+  const int at = int(std::find(tabs.begin(), tabs.end(), tab_) - tabs.begin());
+  return tabs[(at + step + count) % count];
 }
 
 void LauncherDialog::PollGamepad(ImGuiIO& io) {
@@ -1163,9 +1311,9 @@ void LauncherDialog::PollGamepad(ImGuiIO& io) {
   const bool rb_down = SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER);
   if (!ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId)) {
     if (lb_down && !pad_lb_was_down_) {
-      tab_request_ = (tab_ + TabCount() - 1) % TabCount();
+      tab_request_ = TabBeside(-1);
     } else if (rb_down && !pad_rb_was_down_) {
-      tab_request_ = (tab_ + 1) % TabCount();
+      tab_request_ = TabBeside(1);
     }
   }
   pad_lb_was_down_ = lb_down;
@@ -1394,6 +1542,17 @@ std::vector<SettingsModel::Row> SettingsModel::Rows() const {
     return out;
   };
 
+  // The game's own, first on their pages.
+  for (size_t i = 0; i < config_.game_options.size(); ++i) {
+    const GameOption& o = config_.game_options[i];
+    std::vector<std::string> values;
+    for (auto& choice : GameOptionChoices(i)) {
+      values.push_back(std::move(choice.label));
+    }
+    add(o.page.c_str(), o.key.c_str(), o.label.c_str(), o.help, o.restart, std::move(values),
+        GameOptionIndex(i));
+  }
+
   // Display.
   add("Display", "screen_mode", "Screen mode",
       "Borderless covers the screen; exclusive also lets you pick the refresh rate.", false,
@@ -1483,7 +1642,8 @@ std::vector<SettingsModel::Row> SettingsModel::Rows() const {
       "At once: built when first seen, a short hitch if it takes long. Background: no hitch, but "
       "the object can appear a moment late.",
       true, {"At once", "In background"}, async_shaders_index_);
-  add("Graphics", "anti_aliasing", "Anti-aliasing", "Smooths jagged edges; a little softer.",
+  add("Graphics", "edge_smoothing", "Edge smoothing",
+      "FXAA: smooths jagged edges in the finished picture; a little softer.",
       false, {"Off", "FXAA", "FXAA extreme"}, fxaa_index_);
   add("Graphics", "texture_filtering", "Texture filtering",
       "Anisotropic filtering: sharper ground and walls at shallow angles.", false,
@@ -1562,6 +1722,12 @@ bool SettingsModel::Choose(std::string_view key, int index) {
   auto pick = [&](int& field, int count) {
     field = std::clamp(index, 0, std::max(0, count - 1));
   };
+  for (size_t i = 0; i < config_.game_options.size(); ++i) {
+    if (config_.game_options[i].key == key) {
+      ChooseGameOption(i, index);
+      return true;
+    }
+  }
   if (key == "screen_mode") {
     pick(screen_mode_index_, 3);
     ApplyDisplay();
@@ -1598,7 +1764,7 @@ bool SettingsModel::Choose(std::string_view key, int index) {
     ApplyLive();
   } else if (key == "new_shaders") {
     pick(async_shaders_index_, 2);
-  } else if (key == "anti_aliasing") {
+  } else if (key == "edge_smoothing") {
     pick(fxaa_index_, int(std::size(kFxaa)));
     ApplyLive();
   } else if (key == "texture_filtering") {
@@ -1950,9 +2116,9 @@ void LauncherDialog::OnDraw(ImGuiIO& io) {
 
   // Settings, one tab per area. The body has a fixed height so the panel doesn't jump between tabs.
   if (ImGui::IsKeyPressed(ImGuiKey_PageUp, false)) {
-    tab_request_ = (tab_ + TabCount() - 1) % TabCount();
+    tab_request_ = TabBeside(-1);
   } else if (ImGui::IsKeyPressed(ImGuiKey_PageDown, false)) {
-    tab_request_ = (tab_ + 1) % TabCount();
+    tab_request_ = TabBeside(1);
   }
   ImGui::Dummy(ImVec2(0, 4.0f * s));
   ImGui::PushStyleColor(ImGuiCol_Tab, kInk);
@@ -1972,7 +2138,7 @@ void LauncherDialog::OnDraw(ImGuiIO& io) {
   const int request = first_frame_ ? tab_ : tab_request_;
   int imgui_selected = -1;
   if (ImGui::BeginTabBar("##tabs", ImGuiTabBarFlags_FittingPolicyShrink)) {
-    for (int t = 0; t < TabCount(); ++t) {
+    for (int t : Tabs()) {
       const ImGuiTabItemFlags flags = request == t ? ImGuiTabItemFlags_SetSelected : 0;
       const std::string tab_label = Upper(kTabs[t]) + "###tab" + std::to_string(t);
       if (ImGui::BeginTabItem(tab_label.c_str(), nullptr, flags)) {
@@ -2015,8 +2181,25 @@ void LauncherDialog::OnDraw(ImGuiIO& io) {
     }
     return pressed;
   };
-  if (tab_ == 0) {
+  // The game's own settings for this tab.
+  auto game_rows = [&](std::string_view page) {
+    for (size_t i = 0; i < config_.game_options.size(); ++i) {
+      const GameOption& o = config_.game_options[i];
+      if (o.page != page) {
+        continue;
+      }
+      row_label(o.label.c_str(), o.restart ? Applies::kRestart : Applies::kNow);
+      int index = GameOptionIndex(i);
+      if (DrawCombo(("##" + o.key).c_str(), index, GameOptionChoices(i), true, field_w)) {
+        ChooseGameOption(i, index);
+      }
+    }
+  };
+  if (tab_ == kEffectsTab) {
+    game_rows("Effects");
+  } else if (tab_ == 0) {
     // Display.
+    game_rows("Display");
     std::vector<Choice> displays;
     for (size_t i = 0; i < displays_.size(); ++i) {
       const auto& d = displays_[i];
@@ -2085,6 +2268,7 @@ void LauncherDialog::OnDraw(ImGuiIO& io) {
 
   } else if (tab_ == 1) {
     // Graphics.
+    game_rows("Graphics");
     // One list of the sizes the game draws at: the game's 720p / 1080p mode (or a low-end size)
     // times the render scale, sorted by size, each size once (the lower scale wins). The HUD and
     // menus are drawn at this size too, so they stay sharp.
@@ -2148,7 +2332,7 @@ void LauncherDialog::OnDraw(ImGuiIO& io) {
       ApplyLive();
     }
 
-    row_label("Anti-aliasing", Applies::kNow);
+    row_label("Edge smoothing", Applies::kNow);
     if (DrawCombo("##fxaa", fxaa_index_,
                   {{"Off (original)", "The game's own picture."},
                    {"FXAA", "Smooths jagged edges, slightly softer picture."},

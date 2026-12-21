@@ -26,11 +26,30 @@ namespace rex::ui {
 // by index, applied (now, or saved for the next start) and saved to the player's settings file.
 class SettingsModel {
  public:
+  // A setting of the game's own, bound to a cvar the game defines: a row on the page `page`
+  // ("Display", "Graphics" or "Effects") in the launcher and in the game's own menu.
+  struct GameOption {
+    struct Value {
+      std::string label;
+      std::string value;    // the cvar's
+      std::string tooltip;  // launcher
+      // A preset (GameOption::cvar empty): the values it gives other game options.
+      std::vector<std::pair<std::string, std::string>> sets;
+    };
+    std::string key;   // Row::key
+    std::string cvar;  // empty: a preset, which shows "Custom" when none of its values match
+    std::string page;
+    std::string label;
+    std::string help;
+    bool restart = false;  // read by the game only at start
+    std::vector<Value> values;
+  };
   struct Config {
     std::filesystem::path settings_path;  // the player's settings file
     std::filesystem::path defaults_path;  // the shipped one (Restore defaults)
     std::string update_check_cvar;        // saved with the rest when set
     bool in_game = false;                 // the game runs: restart settings only go to the file
+    std::vector<GameOption> game_options;
   };
   // One setting for a game's own menu: short texts, its choices and the current one.
   struct Row {
@@ -67,6 +86,13 @@ class SettingsModel {
   template <typename T>
   T Setting(std::string_view name) const;
   void ApplyDisplay();
+  // Game options: the value picked, a preset's from what the options it sets have now.
+  int GameOptionIndex(size_t option) const;
+  // Picks a value (for a preset: those of the options it sets) and applies what applies now.
+  void ChooseGameOption(size_t option, int index);
+  void SetGameOptionCvar(const GameOption& option, int index);
+  // Its choices as the launcher shows them ("Custom" last for a preset nothing matches).
+  std::vector<Choice> GameOptionChoices(size_t option) const;
   // The options that change while the game runs (upscaling filter, sharpening, texture
   // filtering, FXAA, FPS counter, controller, volume): set their cvars now.
   void ApplyLive();
@@ -133,6 +159,7 @@ class SettingsModel {
   bool has_audio_volume_ = false;
   int volume_index_ = 10;      // audio_volume / 10
   int speakers_index_ = 0;     // 0 stereo, 1 surround (audio_force_stereo off; restart)
+  std::vector<int> game_option_index_;  // per config_.game_options
   std::map<std::string, std::string, std::less<>> defaults_;  // set while RestoreDefaults runs
   // The lists the last Rows() offered, so Choose's indices mean what the player saw.
   mutable std::vector<ResolutionOption> resolution_rows_;
@@ -188,6 +215,8 @@ class LauncherDialog final : public ImGuiDialog, public SettingsModel {
     // The shipped settings file (under the user's): "Restore defaults" sets its values, and the
     // built-in defaults for what it doesn't set.
     std::filesystem::path defaults_path;
+    // The game's own settings.
+    std::vector<GameOption> game_options;
     // "Build shaders now" (Performance tab; none when empty): the arguments that make this
     // program build them and exit, for the game at `game_path`. The launcher adds where the
     // progress goes.
@@ -208,8 +237,10 @@ class LauncherDialog final : public ImGuiDialog, public SettingsModel {
 
  private:
   struct PickerState;
-  // Display, Graphics, Performance, Audio, Controls, and Updates when the app has an updater.
-  int TabCount() const { return options_.update_notice ? 6 : 5; }
+  // The tabs shown, in order (into kTabs): Effects when the game has such options, Updates when
+  // the app has an updater.
+  std::vector<int> Tabs() const;
+  int TabBeside(int step) const;  // the tab `step` further, around the ends
   // "Build shaders now": a second copy of the program builds them, without a window.
   struct ShaderBuild;
   void StartShaderBuild();

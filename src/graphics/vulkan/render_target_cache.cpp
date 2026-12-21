@@ -39,6 +39,8 @@
 #include <rex/platform.h>
 #include <rex/ui/vulkan/util.h>
 
+REXCVAR_DEFINE_INT32(debug_log_rt_transfers_remaining, 0, "GPU/Debug",
+                     "Log this many render target ownership transfers (then stop)");
 REXCVAR_DEFINE_STRING(render_target_path_vulkan, "", "GPU/Vulkan",
                       "Vulkan render target implementation path")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
@@ -4758,6 +4760,31 @@ void VulkanRenderTargetCache::PerformTransfersAndResolveClears(
   }
   if (transfer_work_needed) {
     command_processor_.BeginGpuTimestampedRegion(rex::perf::DrawBucket::kRtTransfer);
+  }
+  if (transfer_work_needed && REXCVAR_GET(debug_log_rt_transfers_remaining) > 0) {
+    for (uint32_t i = 0; i < render_target_count; ++i) {
+      if (!render_targets[i]) {
+        continue;
+      }
+      auto name = [](const RenderTarget* rt) {
+        if (!rt) {
+          return std::string("-");
+        }
+        RenderTargetKey key = rt->key();
+        return fmt::format("{}@{} pitch{} msaa{} fmt{}", key.is_depth ? "depth" : "color",
+                           uint32_t(key.base_tiles), uint32_t(key.pitch_tiles_at_32bpp),
+                           uint32_t(1) << uint32_t(key.msaa_samples),
+                           uint32_t(key.resource_format));
+      };
+      for (const Transfer& transfer : render_target_transfers[i]) {
+        REXCVAR_SET(debug_log_rt_transfers_remaining,
+                    REXCVAR_GET(debug_log_rt_transfers_remaining) - 1);
+        REXGPU_INFO("[rt transfer] frame={} tiles {}-{} {} <- {} (host depth {}){}",
+                    command_processor_.GetCurrentFrame(), transfer.start_tiles, transfer.end_tiles,
+                    name(render_targets[i]), name(transfer.source),
+                    name(transfer.host_depth_source), resolve_clear_needed ? " + clear" : "");
+      }
+    }
   }
   VkClearRect resolve_clear_rect;
   if (resolve_clear_needed) {

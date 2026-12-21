@@ -123,6 +123,9 @@ bool AttachVirtualPadFromCvar() {
     REXLOG_WARN("[vpad] unknown hid_virtual_pad '{}'", want);
     return false;
   }
+  // SDL drops controller input while no window of the program has the focus; a test run in the
+  // background still needs its pretend pad.
+  SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
   SDL_VirtualJoystickDesc desc;
   SDL_INIT_INTERFACE(&desc);
   desc.type = SDL_JOYSTICK_TYPE_GAMEPAD;
