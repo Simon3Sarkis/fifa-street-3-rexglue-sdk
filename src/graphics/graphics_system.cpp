@@ -39,6 +39,7 @@
 #include <rex/system/kernel_state.h>
 #include <rex/system/xthread.h>
 #include <rex/thread.h>
+#include <rex/ui/flags.h>
 #include <rex/ui/graphics_provider.h>
 #include <rex/ui/window.h>
 #include <rex/ui/windowed_app_context.h>
@@ -123,6 +124,16 @@ rex::graphics::CommandProcessor::SwapPostEffect ParseSwapPostEffect(
 namespace rex::graphics {
 
 namespace {
+
+// The guest vblank's rate: guest_vblank_rate_hz, else the video mode the game reads.
+double GuestVblankRateHz() {
+  if (const double rate = REXCVAR_GET(guest_vblank_rate_hz); rate > 0.0) {
+    return std::max(1.0, rate);
+  }
+  system::X_VIDEO_MODE video_mode;
+  kernel::xboxkrnl::VdQueryVideoMode(&video_mode);
+  return std::max(1.0, double(float(video_mode.refresh_rate)));
+}
 
 uint64_t TicksToUsInteger(uint64_t ticks, uint64_t frequency) {
   return frequency ? ticks * 1000000ull / frequency : 0;
@@ -296,9 +307,7 @@ X_STATUS GraphicsSystem::SetupGuestGpu(runtime::FunctionDispatcher* function_dis
   vsync_worker_running_ = true;
   vsync_worker_thread_ = system::object_ref<system::XHostThread>(
       new system::XHostThread(kernel_state_, 128 * 1024, 0, [this]() {
-        system::X_VIDEO_MODE video_mode;
-        kernel::xboxkrnl::VdQueryVideoMode(&video_mode);
-        double refresh_rate_hz = std::max(1.0, double(float(video_mode.refresh_rate)));
+        double refresh_rate_hz = GuestVblankRateHz();
         uint64_t guest_tick_frequency = chrono::Clock::guest_tick_frequency();
         uint64_t vsync_interval_ticks =
             std::max(uint64_t(1), uint64_t(double(guest_tick_frequency) / refresh_rate_hz));
@@ -335,7 +344,7 @@ X_STATUS GraphicsSystem::SetupGuestGpu(runtime::FunctionDispatcher* function_dis
         double worst_sleep_ms = 0.0;
         int timer_resolution_checks = 0;
 #endif
-        // The frame rate chosen in the options (video_mode_refresh_rate, vblank_rate_multiplier) can
+        // The frame rate chosen in the options (video_mode_refresh_rate, guest_vblank_rate_hz) can
         // change while the game runs: checked about 10 times a second, the schedule restarts at the
         // new rate.
         uint64_t rate_checked_host_tick = chrono::Clock::QueryHostTickCount();
@@ -345,9 +354,7 @@ X_STATUS GraphicsSystem::SetupGuestGpu(runtime::FunctionDispatcher* function_dis
             return;
           }
           rate_checked_host_tick = now;
-          system::X_VIDEO_MODE mode;
-          kernel::xboxkrnl::VdQueryVideoMode(&mode);
-          const double rate = std::max(1.0, double(float(mode.refresh_rate)));
+          const double rate = GuestVblankRateHz();
           if (std::abs(rate - refresh_rate_hz) < 0.01) {
             return;
           }

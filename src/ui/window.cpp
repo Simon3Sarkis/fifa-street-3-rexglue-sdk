@@ -77,6 +77,14 @@ REXCVAR_DEFINE_DOUBLE(video_mode_refresh_rate, 60.0, "Display",
     .range(24.0, 240.0)
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
+REXCVAR_DEFINE_DOUBLE(guest_vblank_rate_hz, 0.0, "Display",
+                      "Rate of the guest's vblank interrupts in Hz, when it should differ from the "
+                      "video mode the game reads (0 = video_mode_refresh_rate). For games that "
+                      "measure their own frame time: real frame rates above 60 while the game still "
+                      "sees a 60 Hz mode")
+    .range(0.0, 1000.0)
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
 REXCVAR_DEFINE_BOOL(frame_rate_match_display, false, "Display",
                     "Set video_mode_refresh_rate at start from the display the game is shown on: "
                     "its refresh rate, or the highest whole fraction of it up to 240")

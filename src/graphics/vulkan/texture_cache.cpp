@@ -66,6 +66,12 @@ REXCVAR_DEFINE_BOOL(vulkan_storage_image_texture_loads, false, "GPU/Vulkan",
                     "regress badly on others; off by default")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
+REXCVAR_DEFINE_BOOL(vulkan_storage_image_depth_float_loads, false, "GPU/Vulkan",
+                    "Also use the storage-image destination for depth-float (24_8_FLOAT -> R32 "
+                    "float) scaled-resolve texture loads while vulkan_storage_image_texture_loads "
+                    "is on; off uses the buffer + copy path (no run has compared the two yet)")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
 namespace rex::graphics::vulkan {
 
 namespace {
@@ -262,6 +268,136 @@ void main() {
   if (endian_swap_16) {
     value_1 = (value_1 << uvec4(16u)) | (value_1 >> uvec4(16u));
   }
+  for (uint j = 0u; j < 4u; ++j) {
+    uint dest_x = block_x + 4u + j;
+    if (dest_x < xe.size_blocks.x) {
+      imageStore(xe_dest, ivec2(int(dest_x), dest_y), uvec4(value_1[j], 0u, 0u, 0u));
+    }
+  }
+}
+)";
+
+// Storage-image-destination port of texture_load_depth_float_scaled_cs: the same source read, tiling,
+// scale and endian handling as the 32bpb shader, but each 24-bit float depth word (20e4: 20-bit mantissa,
+// 4-bit exponent) is expanded to the 32-bit IEEE 754 float the host R32_SFLOAT texel holds, then written
+// directly to mip 0 through an R32_UINT storage image view (byte-identical to the buffer path plus
+// buffer-to-image copy). Host pitch and offset constants are ignored; explicit bounds checks replace the
+// padded destination buffer pitch. 2D, single-level, single-layer textures only.
+const char kTextureLoadDepthFloatScaledStorageDestShaderSource[] = R"(#version 450
+layout(local_size_x = 4, local_size_y = 32, local_size_z = 1) in;
+layout(set = 1, binding = 0, std430) readonly buffer XeTextureLoadSource {
+  uvec4 data[];
+} xe_src;
+layout(set = 0, binding = 0, r32ui) uniform writeonly uimage2D xe_dest;
+layout(push_constant, std430) uniform XeTextureLoadConstants {
+  uint info;
+  uint guest_offset;
+  uint guest_pitch_aligned;
+  uint guest_z_stride_block_rows_aligned;
+  uvec3 size_blocks;
+  uint host_offset;
+  uint host_pitch;
+  uint height_texels;
+} xe;
+uvec4 xe_depth_20e4_to_float(uvec4 v) {
+  uvec4 s = v >> 8u;
+  uvec4 m = s & uvec4(0xFFFFFu);
+  uvec4 e = s >> 20u;
+  bvec4 sub = equal(e, uvec4(0u));
+  uvec4 umsb = uvec4(findMSB(m));
+  uvec4 ne = mix(e, umsb + uvec4(0xFFFFFFEDu), sub);
+  uvec4 nm = mix(m, (m << (uvec4(20u) - umsb)) & uvec4(0xFFFFFu), sub);
+  uvec4 f = ((ne + uvec4(112u)) << 23u) | (nm << 3u);
+  return mix(f, uvec4(0u), equal(s, uvec4(0u)));
+}
+void main() {
+  uint endian = (xe.info >> 2u) & 3u;
+  uvec2 scale = (uvec2(xe.info) >> uvec2(4u, 7u)) & uvec2(7u);
+  uvec3 block_index = gl_GlobalInvocationID << uvec3(3u, 0u, 0u);
+  if (any(greaterThanEqual(block_index.xy, xe.size_blocks.xy))) {
+    return;
+  }
+  uint block_x = block_index.x;
+  uint block_x_div_4 = block_x >> 2u;
+  uvec2 block_xy_div_scale_pre = uvec2(block_x_div_4, block_index.y);
+  uvec2 block_xy_unscaled = block_xy_div_scale_pre / scale;
+  uvec3 guest_block = uvec3(block_xy_unscaled.x << 2u, block_xy_unscaled.y, block_index.z);
+  uint guest_block_offset;
+  if ((xe.info & 2u) != 0u) {
+    ivec3 b = ivec3(guest_block);
+    int by = b.y;
+    int bz = b.z;
+    int bz_div_4 = bz >> 2;
+    int bx = b.x;
+    int t0 = (((bx & 7) + ((by & 6) << 2)) << 8) >> 6;
+    int t1 = ((by >> 3) + bz_div_4) & 1;
+    int t2 = t1 + ((((bx >> 3) + (t1 << 1)) & 3) << 1);
+    int t3 = (((((((((bx >> 5) +
+                     (((by >> 4) + (bz_div_4 * int(xe.guest_z_stride_block_rows_aligned >> 4u))) *
+                      int(xe.guest_pitch_aligned >> 5u))) << 8) & 268435455) << 1) +
+                 (t0 & (-16))) << 1) + (t0 & 15)) + ((bz & 3) << 8)) + ((by & 1) << 4);
+    guest_block_offset =
+        uint(((((((((t2 & 1) << 3) + ((t3 >> 6) & 7)) << 3) + (t2 & (-2))) << 2) +
+              (t3 & (-512))) << 3) + (t3 & 63));
+  } else {
+    ivec2 b = ivec2(guest_block.xy);
+    int bx = b.x;
+    int by = b.y;
+    int t0 = ((bx & 7) + ((by & 14) << 2)) << 2;
+    int t1 = (((((bx >> 5) + ((by >> 5) * int(xe.guest_pitch_aligned >> 5u))) << 9) +
+               ((t0 & (-16)) << 1)) + (t0 & 15)) + ((by & 1) << 4);
+    guest_block_offset =
+        uint((((((t1 & (-512)) << 3) + ((by & 16) << 7)) + ((t1 & 448) << 2)) +
+              (((((by & 8) >> 2) + (bx >> 3)) & 3) << 6)) + (t1 & 63));
+  }
+  uvec2 scale_remainder = block_xy_div_scale_pre - (block_xy_unscaled * scale);
+  uint scale_x = scale.x;
+  uint scale_y = scale.y;
+  uint source_index =
+      (xe.guest_offset +
+       ((guest_block_offset * (scale_x * scale_y)) +
+        (((((scale_remainder.x * scale_y) + scale_remainder.y) << 2u) + (block_x & 3u))
+         << 2u))) >> 4u;
+  bool endian_8in16 = endian == 2u;
+  bool endian_swap_8 = (endian == 1u) || endian_8in16;
+  bool endian_swap_16 = endian_8in16 || (endian == 3u);
+  uvec4 value_0 = xe_src.data[source_index];
+  if (endian_swap_8) {
+    value_0 = ((value_0 & uvec4(16711935u)) << uvec4(8u)) |
+              ((value_0 & uvec4(4278255360u)) >> uvec4(8u));
+  }
+  if (endian_swap_16) {
+    value_0 = (value_0 << uvec4(16u)) | (value_0 >> uvec4(16u));
+  }
+  value_0 = xe_depth_20e4_to_float(value_0);
+  int dest_y = int(block_index.y);
+  for (uint j = 0u; j < 4u; ++j) {
+    uint dest_x = block_x + j;
+    if (dest_x < xe.size_blocks.x) {
+      imageStore(xe_dest, ivec2(int(dest_x), dest_y), uvec4(value_0[j], 0u, 0u, 0u));
+    }
+  }
+  uint second_advance_bytes;
+  if (scale_x > 1u) {
+    uint x_unscaled_remainder = block_x_div_4 - ((block_x_div_4 / scale_x) * scale_x);
+    if ((x_unscaled_remainder + 1u) == scale_x) {
+      second_advance_bytes = (32u * scale_x) - (x_unscaled_remainder << 4u);
+    } else {
+      second_advance_bytes = 16u;
+    }
+  } else {
+    second_advance_bytes = 32u;
+  }
+  uint source_index_1 = source_index + ((second_advance_bytes * scale_y) >> 4u);
+  uvec4 value_1 = xe_src.data[source_index_1];
+  if (endian_swap_8) {
+    value_1 = ((value_1 & uvec4(16711935u)) << uvec4(8u)) |
+              ((value_1 & uvec4(4278255360u)) >> uvec4(8u));
+  }
+  if (endian_swap_16) {
+    value_1 = (value_1 << uvec4(16u)) | (value_1 >> uvec4(16u));
+  }
+  value_1 = xe_depth_20e4_to_float(value_1);
   for (uint j = 0u; j < 4u; ++j) {
     uint dest_x = block_x + 4u + j;
     if (dest_x < xe.size_blocks.x) {
@@ -1677,6 +1813,11 @@ VkPipeline VulkanTextureCache::GetLoadPipelineScaledStorageDest(LoadShaderIndex 
       !load_dest_storage_descriptor_set_pool_) {
     return VK_NULL_HANDLE;
   }
+  // Before the "attempted" mark, so the switch works while the game runs.
+  if (load_shader == kLoadShaderIndexDepthFloat &&
+      !REXCVAR_GET(vulkan_storage_image_depth_float_loads)) {
+    return VK_NULL_HANDLE;
+  }
   if (load_pipelines_scaled_storage_dest_attempted_[load_shader]) {
     return load_pipelines_scaled_storage_dest_[load_shader];
   }
@@ -1686,6 +1827,9 @@ VkPipeline VulkanTextureCache::GetLoadPipelineScaledStorageDest(LoadShaderIndex 
   switch (load_shader) {
     case kLoadShaderIndex32bpb:
       source = kTextureLoad32bpbScaledStorageDestShaderSource;
+      break;
+    case kLoadShaderIndexDepthFloat:
+      source = kTextureLoadDepthFloatScaledStorageDestShaderSource;
       break;
     default:
       return VK_NULL_HANDLE;

@@ -203,8 +203,9 @@ static int64_t PacingHoldNs() {
     return 0;
   }
   // The guest frame period: 60 Hz as on the console, or the frame rate chosen in the options
-  // (video_mode_refresh_rate; it can change while the game runs).
-  const double rate = REXCVAR_GET(video_mode_refresh_rate);
+  // (video_mode_refresh_rate, or guest_vblank_rate_hz; both can change while the game runs).
+  const double vblank_rate = REXCVAR_GET(guest_vblank_rate_hz);
+  const double rate = vblank_rate > 0.0 ? vblank_rate : REXCVAR_GET(video_mode_refresh_rate);
   const double guest_period_us =
       (std::abs(rate - 60.0) < 0.5 ? 16683.0 : 1.0e6 / std::clamp(rate, 24.0, 360.0)) /
       double(std::max<uint32_t>(1, g_outputs_per_frame.load(std::memory_order_relaxed)));
