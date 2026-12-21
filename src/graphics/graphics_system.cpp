@@ -404,8 +404,12 @@ X_STATUS GraphicsSystem::SetupGuestGpu(runtime::FunctionDispatcher* function_dis
               divider = uint32_t(n);
             }
             // A variable refresh rate display follows the game: below its top rate there is no
-            // fixed refresh to lock to.
-            if (n > 1.0 && rex::cvar::Query<bool>("present_variable_refresh")) {
+            // fixed refresh to lock to. When frame interpolation doubles the outputs to match the
+            // display's top rate (e.g. 2 presents per 60 Hz guest frame on a 120 Hz display), keep
+            // the display lock so the FIFO swapchain does not drift against the free-running timer.
+            const double outputs_per_frame =
+                rex::cvar::Query<bool>("frame_interpolation") ? 2.0 : 1.0;
+            if (n > outputs_per_frame && rex::cvar::Query<bool>("present_variable_refresh")) {
               divider = 0;
             }
           }

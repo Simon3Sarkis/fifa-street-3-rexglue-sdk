@@ -10,10 +10,13 @@
  */
 
 #include <algorithm>
+#include <atomic>
 #include <cinttypes>
 #include <cmath>
 #include <cstring>
 #include <string_view>
+#include <thread>
+#include <unordered_map>
 #include <vector>
 
 #if defined(__x86_64__) || defined(_M_X64)
@@ -37,6 +40,8 @@
 #include <rex/graphics/command_processor.h>
 #include <rex/graphics/flags.h>
 #include <rex/graphics/graphics_system.h>
+#include <rex/ui/flags.h>
+#include <rex/ui/presenter.h>
 #include <rex/graphics/pipeline/texture/info.h>
 #include <rex/graphics/sampler_info.h>
 #include <rex/graphics/xenos.h>
@@ -51,6 +56,73 @@
 #include <rex/thread.h>
 
 REXCVAR_DEFINE_BOOL(vsync, false, "GPU", "Enable vertical sync");
+REXCVAR_DEFINE_BOOL(frame_interpolation, false, "GPU",
+                    "Twice the frames on the display at the game's own speed: each guest frame is drawn "
+                    "again, first halfway between it and the frame before (its shader constants "
+                    "blended: cameras, characters' bones, objects), then as it is. Needs a display of "
+                    "twice the game's rate (120 Hz and up for a 60 FPS game); adds half a frame of delay");
+REXCVAR_DEFINE_INT32(frame_interpolation_min_match, 80, "GPU",
+                     "Frame interpolation: share of a frame's draws (%) that must match the previous "
+                     "frame's for the in-between frame to be drawn (else the frame is shown once)");
+REXCVAR_DEFINE_INT32(frame_interpolation_max_cut, 60, "GPU",
+                     "Frame interpolation: share of matched draws (%) whose constants jump (a camera "
+                     "cut) above which no in-between frame is drawn");
+REXCVAR_DEFINE_BOOL(frame_interpolation_frozen_draw_data, true, "GPU",
+                    "Frame interpolation: replays draw the frame's own vertex and index data (the host copy as "
+                    "the frame left it), not what the CPU has written there since (long thin triangles)");
+REXCVAR_DEFINE_BOOL(frame_interpolation_exact, false, "GPU/Debug",
+                    "Frame interpolation check: the in-between frame is the frame itself (no blend), to "
+                    "check that a replay draws the same picture");
+REXCVAR_DEFINE_BOOL(frame_interpolation_even_presents, false, "GPU",
+                    "Frame interpolation: the exact frame is presented half a guest frame after the "
+                    "in-between one was presented (not half a guest frame after the guest's swap, which "
+                    "is early by the in-between replay's time), and the wait is half a whole guest frame "
+                    "of the video mode's rate, so a late frame does not stretch it further: the two "
+                    "presents of a guest frame are evenly spaced at the game's rate");
+REXCVAR_DEFINE_BOOL(frame_interpolation_deferred_present, true, "GPU",
+                    "Frame interpolation: the presenter paints the exact frame when it is due (half a "
+                    "guest frame after the in-between frame was presented) on its own present thread; "
+                    "the GPU command processor does not wait, so the guest's frame time does not "
+                    "include the wait for the second present (implies frame_interpolation_even_presents; "
+                    "false = wait in the command processor, which in gameplay slows the game down). "
+                    "Needs a backend that forwards the present time (Vulkan)");
+REXCVAR_DEFINE_BOOL(frame_interpolation_capture_exact, true, "GPU",
+                    "Frame interpolation: capture the exact frame (the guest's own draws) into the "
+                    "presenter's held output before replaying the in-between frame, and replay only the "
+                    "in-between frame (two frames drawn per guest frame instead of three; cuts GPU work "
+                    "by a third). False restores the two-replay flow");
+REXCVAR_DEFINE_INT32(frame_interpolation_debug_draws, 0, "GPU/Debug",
+                     "Research: log the constant changes of the next N draws of the frame being blended "
+                     "(matched draws only): register, previous and current value")
+    .range(0, 100000);
+REXCVAR_DEFINE_INT32(frame_interpolation_log, 0, "GPU/Debug",
+                     "Frame interpolation: log the next N frames (draws, matches, blended constants, times)");
+REXCVAR_DEFINE_BOOL(frame_interpolation_debug_match, false, "GPU/Debug",
+                    "Research: log every matched unique draw's match (previous draw, bucket size, path, "
+                    "changed constants, relative and absolute change, jumps)");
+REXCVAR_DEFINE_INT32(frame_interpolation_blend_scope, 0, "GPU/Debug",
+                     "Research: 0 blend all matched draws, 1 blend only draws with <= 128 constant writes, "
+                     "2 blend only draws with > 128 constant writes");
+REXCVAR_DEFINE_STRING(frame_interpolation_debug_dump_ps, "", "GPU/Debug",
+                      "Research: log every changed vertex constant (previous, current, blended, whether "
+                      "a rotation blend replaced it) of matched draws using this pixel shader hash (comma "
+                      "separated hex list) in frames dump_from..dump_to");
+REXCVAR_DEFINE_INT32(frame_interpolation_debug_dump_from, -1, "GPU/Debug",
+                     "Research: first frame for frame_interpolation_debug_dump_ps");
+REXCVAR_DEFINE_INT32(frame_interpolation_debug_dump_to, -1, "GPU/Debug",
+                     "Research: last frame for frame_interpolation_debug_dump_ps");
+REXCVAR_DEFINE_INT32(frame_interpolation_debug_dump_min_w, 0, "GPU/Debug",
+                     "Research: frame_interpolation_debug_dump_ps only dumps draws writing at least "
+                     "this many constants");
+REXCVAR_DEFINE_INT32(frame_interpolation_debug_dump_min_reg, 0, "GPU/Debug",
+                     "Research: frame_interpolation_debug_dump_ps only dumps changed constants whose "
+                     "register offset from 0x4000 is at least this");
+REXCVAR_DEFINE_STRING(frame_interpolation_blend_skip_ps, "", "GPU/Debug",
+                      "Research: leave matched draws whose pixel shader hash is in this comma separated "
+                      "hex list unblended (exact current frame's constants)");
+REXCVAR_DEFINE_STRING(frame_interpolation_bone_only_ps, "", "GPU/Debug",
+                      "Research: blend only the leading rotation blocks (and their last column) of "
+                      "matched draws whose pixel shader hash is in this comma separated hex list");
 REXCVAR_DEFINE_BOOL(gpu_batch_type0_writes, true, "GPU",
                     "Type-0 packets that write a run of registers go through WriteRegistersFromMem (the "
                     "backend's batched path: shader constants copied at once, one invalidation per run) "
@@ -547,7 +619,7 @@ void CommandProcessor::WriteRegister(uint32_t index, uint32_t value) {
   // Scratch register writeback.
   if (index >= XE_GPU_REG_SCRATCH_REG0 && index <= XE_GPU_REG_SCRATCH_REG7) {
     uint32_t scratch_reg = index - XE_GPU_REG_SCRATCH_REG0;
-    if ((1 << scratch_reg) & regs.values[XE_GPU_REG_SCRATCH_UMSK]) {
+    if (((1 << scratch_reg) & regs.values[XE_GPU_REG_SCRATCH_UMSK]) && !interp_replaying_) {
       // Enabled - write to address.
       uint32_t scratch_addr = regs.values[XE_GPU_REG_SCRATCH_ADDR];
       uint32_t mem_addr = scratch_addr + (scratch_reg * 4);
@@ -692,13 +764,14 @@ void CommandProcessor::WriteRegisterRangeFromRing(memory::RingBuffer* ring, uint
   memory::RingBuffer::ReadRange range = ring->BeginRead(size_t(num_registers) * sizeof(uint32_t));
   if (range.first_length != 0) {
     uint32_t first_count = uint32_t(range.first_length / sizeof(uint32_t));
-    WriteRegistersFromMem(base, reinterpret_cast<uint32_t*>(const_cast<uint8_t*>(range.first)),
-                          first_count);
+    WriteRegistersFromMemInterp(base, reinterpret_cast<uint32_t*>(const_cast<uint8_t*>(range.first)),
+                                first_count);
     base += first_count;
   }
   if (range.second_length != 0) {
-    WriteRegistersFromMem(base, reinterpret_cast<uint32_t*>(const_cast<uint8_t*>(range.second)),
-                          uint32_t(range.second_length / sizeof(uint32_t)));
+    WriteRegistersFromMemInterp(base,
+                                reinterpret_cast<uint32_t*>(const_cast<uint8_t*>(range.second)),
+                                uint32_t(range.second_length / sizeof(uint32_t)));
   }
   ring->EndRead(range);
 }
@@ -730,27 +803,27 @@ void CommandProcessor::WriteREGISTERSRangeFromRing(memory::RingBuffer* ring, uin
 
 void CommandProcessor::WriteALURangeFromMem(uint32_t start_index, uint32_t* base,
                                             uint32_t num_registers) {
-  WriteRegistersFromMem(start_index + 0x4000, base, num_registers);
+  WriteRegistersFromMemInterp(start_index + 0x4000, base, num_registers);
 }
 
 void CommandProcessor::WriteFetchRangeFromMem(uint32_t start_index, uint32_t* base,
                                               uint32_t num_registers) {
-  WriteRegistersFromMem(start_index + 0x4800, base, num_registers);
+  WriteRegistersFromMemInterp(start_index + 0x4800, base, num_registers);
 }
 
 void CommandProcessor::WriteBoolRangeFromMem(uint32_t start_index, uint32_t* base,
                                              uint32_t num_registers) {
-  WriteRegistersFromMem(start_index + 0x4900, base, num_registers);
+  WriteRegistersFromMemInterp(start_index + 0x4900, base, num_registers);
 }
 
 void CommandProcessor::WriteLoopRangeFromMem(uint32_t start_index, uint32_t* base,
                                              uint32_t num_registers) {
-  WriteRegistersFromMem(start_index + 0x4908, base, num_registers);
+  WriteRegistersFromMemInterp(start_index + 0x4908, base, num_registers);
 }
 
 void CommandProcessor::WriteREGISTERSRangeFromMem(uint32_t start_index, uint32_t* base,
                                                   uint32_t num_registers) {
-  WriteRegistersFromMem(start_index + 0x2000, base, num_registers);
+  WriteRegistersFromMemInterp(start_index + 0x2000, base, num_registers);
 }
 
 void CommandProcessor::MakeCoherent() {
@@ -850,6 +923,36 @@ void CommandProcessor::ExecutePacket(uint32_t ptr, uint32_t count) {
 }
 
 bool CommandProcessor::ExecutePacket(memory::RingBuffer* reader) {
+  if (!interp_recording_ || interp_replaying_) {
+    return ExecutePacketInner(reader);
+  }
+  // Frame interpolation: copy the packet as it was in memory (indirect buffers record their own
+  // packets instead, so the frame's stream has them inlined).
+  const size_t start = reader->read_offset();
+  const size_t capacity = reader->capacity();
+  const uint32_t header = rex::byte_swap(*reinterpret_cast<const uint32_t*>(reader->buffer() + start));
+  interp_skip_record_ = false;
+  const bool result = ExecutePacketInner(reader);
+  const uint32_t opcode = (header >> 8) & 0x7F;
+  const bool indirect =
+      (header >> 30) == 3 && (opcode == PM4_INDIRECT_BUFFER || opcode == PM4_INDIRECT_BUFFER_PFD);
+  if (!indirect && !interp_skip_record_ && interp_recording_) {
+    InterpFrame& frame = interp_frames_[interp_current_];
+    size_t at = start;
+    const size_t end = reader->read_offset();
+    while (at != end) {
+      frame.stream.push_back(*reinterpret_cast<const uint32_t*>(reader->buffer() + at));
+      at += 4;
+      if (at >= capacity) {
+        at = 0;
+      }
+    }
+  }
+  interp_skip_record_ = false;
+  return result;
+}
+
+bool CommandProcessor::ExecutePacketInner(memory::RingBuffer* reader) {
   const uint32_t packet = reader->ReadAndSwap<uint32_t>();
   const uint32_t packet_type = packet >> 30;
   if (packet == 0) {
@@ -898,7 +1001,7 @@ bool CommandProcessor::ExecutePacketType0(memory::RingBuffer* reader, uint32_t p
   for (uint32_t m = 0; m < count; m++) {
     uint32_t reg_data = reader->ReadAndSwap<uint32_t>();
     uint32_t target_index = write_one_reg ? base_index : base_index + m;
-    WriteRegister(target_index, reg_data);
+    WriteRegister(target_index, InterpFilterOne(target_index, reg_data));
   }
 
   return true;
@@ -911,8 +1014,8 @@ bool CommandProcessor::ExecutePacketType1(memory::RingBuffer* reader, uint32_t p
   uint32_t reg_index_2 = (packet >> 11) & 0x7FF;
   uint32_t reg_data_1 = reader->ReadAndSwap<uint32_t>();
   uint32_t reg_data_2 = reader->ReadAndSwap<uint32_t>();
-  WriteRegister(reg_index_1, reg_data_1);
-  WriteRegister(reg_index_2, reg_data_2);
+  WriteRegister(reg_index_1, InterpFilterOne(reg_index_1, reg_data_1));
+  WriteRegister(reg_index_2, InterpFilterOne(reg_index_2, reg_data_2));
   return true;
 }
 
@@ -944,6 +1047,26 @@ bool CommandProcessor::ExecutePacketType3(memory::RingBuffer* reader, uint32_t p
     if (!any_pass || opcode == PM4_XE_SWAP) {
       reader->AdvanceRead(count * sizeof(uint32_t));
       return true;
+    }
+  }
+
+  if (interp_replaying_) {
+    switch (opcode) {
+      case PM4_ME_INIT:
+      case PM4_INTERRUPT:
+      case PM4_XE_SWAP:
+      case PM4_WAIT_REG_MEM:
+      case PM4_REG_TO_MEM:
+      case PM4_MEM_WRITE:
+      case PM4_COND_WRITE:
+      case PM4_EVENT_WRITE_SHD:
+      case PM4_EVENT_WRITE_EXT:
+      case PM4_EVENT_WRITE_ZPD:
+        // A replay draws again; the guest saw these once already.
+        reader->AdvanceRead(count * sizeof(uint32_t));
+        return true;
+      default:
+        break;
     }
   }
 
@@ -1225,7 +1348,9 @@ bool CommandProcessor::ExecutePacketType3_XE_SWAP(memory::RingBuffer* reader, ui
     PROFILE_SCOPE_COUNTER(kCpuSwapUs);
     ScopedWaitStat swap_stat(WaitStat::kSwap);
     const auto swap_start = std::chrono::steady_clock::now();
-    IssueSwap(frontbuffer_ptr, frontbuffer_width, frontbuffer_height);
+    if (!InterpSwap(frontbuffer_ptr, frontbuffer_width, frontbuffer_height)) {
+      IssueSwap(frontbuffer_ptr, frontbuffer_width, frontbuffer_height);
+    }
     // A single slow swap (100 ms or more, rare): always logged, with the presenter's own slow-step lines.
     const auto swap_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                              std::chrono::steady_clock::now() - swap_start)
@@ -1787,6 +1912,25 @@ bool CommandProcessor::ExecutePacketType3Draw(memory::RingBuffer* reader, uint32
       // TODO(Triang3l || JoelLinn): Handle this properly in the render
       // backends.
 
+      if (interp_recording_ && !interp_replaying_) {
+        // Frame interpolation: the draw's identity across frames (shaders, index buffer, count).
+        uint64_t key = uint64_t(uintptr_t(active_vertex_shader_)) * 0x9E3779B97F4A7C15ull;
+        key ^= uint64_t(uintptr_t(active_pixel_shader_)) * 0xC2B2AE3D27D4EB4Full + (key >> 29);
+        key ^= (uint64_t(is_indexed ? index_buffer_info.guest_base : 0) << 20) ^
+               (uint64_t(vgt_draw_initiator.num_indices) << 4) ^ uint64_t(vgt_draw_initiator.prim_type);
+        InterpFrame& frame = interp_frames_[interp_current_];
+        frame.draw_key.push_back(key);
+        frame.draw_ps.push_back(active_pixel_shader_ ? active_pixel_shader_->ucode_data_hash() : 0);
+        frame.draw_writes.push_back(uint32_t(frame.write_value.size()));
+        uint8_t draw_flags = 0;
+        const auto interp_modecontrol = register_file_->Get<reg::RB_MODECONTROL>();
+        const uint32_t interp_color_mask = register_file_->values[XE_GPU_REG_RB_COLOR_MASK];
+        if (interp_modecontrol.edram_mode != xenos::EdramMode::kColorDepth ||
+            (interp_color_mask & 0xFFFFu) == 0) {
+          draw_flags |= 1;  // depth-only / shadow map draw
+        }
+        frame.draw_flags.push_back(draw_flags);
+      }
       bool major_mode_explicit =
           xenos::IsMajorModeExplicit(vgt_draw_initiator.major_mode, vgt_draw_initiator.prim_type);
       draw_succeeded = IssueDraw(vgt_draw_initiator.prim_type, vgt_draw_initiator.num_indices,
@@ -2022,4 +2166,1089 @@ bool CommandProcessor::ExecutePacketType3_VIZ_QUERY(memory::RingBuffer* reader, 
   return true;
 }
 
+// ---- Frame interpolation ------------------------------------------------------------------------
+
+namespace {
+constexpr uint32_t kInterpFloatFirst = 0x4000;  // XE_GPU_REG_SHADER_CONSTANT_000_X
+constexpr uint32_t kInterpFloatEnd = 0x4800;    // past XE_GPU_REG_SHADER_CONSTANT_511_W
+float InterpAsFloat(uint32_t v) {
+  float f;
+  std::memcpy(&f, &v, 4);
+  return f;
+}
+uint32_t InterpAsBits(float f) {
+  uint32_t v;
+  std::memcpy(&v, &f, 4);
+  return v;
+}
+// Rigid transform blending: at t = 0.5 the plain average of two rotation matrices is scaled by
+// cos(angle / 2) toward the origin, so skinned meshes (bone matrices) and their shading normals
+// shrink on in-between frames of fast limb / head / torso rotations (the mesh warps and its
+// lighting dims). When both 3x3 bases are orthonormal (up to a common uniform scale), blend the
+// rotation itself (shortest-arc quaternion interpolation) and the scale linearly instead.
+// `a` and `b` are row-major 3x3 bases; returns false (leave the linear blend) for anything that is
+// not a proper rotation (shear, non-uniform scale, degenerate values).
+bool InterpBlendRotation3x3(const float* a, const float* b, float t, float* out) {
+  float ra[9], rb[9];
+  float sa = 0.0f, sb = 0.0f;
+  for (int r = 0; r < 3; ++r) {
+    const float al = std::sqrt(a[r * 3] * a[r * 3] + a[r * 3 + 1] * a[r * 3 + 1] +
+                               a[r * 3 + 2] * a[r * 3 + 2]);
+    const float bl = std::sqrt(b[r * 3] * b[r * 3] + b[r * 3 + 1] * b[r * 3 + 1] +
+                               b[r * 3 + 2] * b[r * 3 + 2]);
+    if (!std::isfinite(al) || !std::isfinite(bl) || al < 0.01f || bl < 0.01f) {
+      return false;
+    }
+    sa += al;
+    sb += bl;
+  }
+  sa /= 3.0f;
+  sb /= 3.0f;
+  for (int r = 0; r < 3; ++r) {
+    const float al = std::sqrt(a[r * 3] * a[r * 3] + a[r * 3 + 1] * a[r * 3 + 1] +
+                               a[r * 3 + 2] * a[r * 3 + 2]);
+    const float bl = std::sqrt(b[r * 3] * b[r * 3] + b[r * 3 + 1] * b[r * 3 + 1] +
+                               b[r * 3 + 2] * b[r * 3 + 2]);
+    if (std::fabs(al - sa) > sa * 0.12f || std::fabs(bl - sb) > sb * 0.12f) {
+      return false;
+    }
+    for (int c = 0; c < 3; ++c) {
+      ra[r * 3 + c] = a[r * 3 + c] / al;
+      rb[r * 3 + c] = b[r * 3 + c] / bl;
+    }
+  }
+  auto dot3 = [](const float* x, const float* y) {
+    return x[0] * y[0] + x[1] * y[1] + x[2] * y[2];
+  };
+  for (int i = 0; i < 3; ++i) {
+    for (int j = i + 1; j < 3; ++j) {
+      if (std::fabs(dot3(ra + i * 3, ra + j * 3)) > 0.12f ||
+          std::fabs(dot3(rb + i * 3, rb + j * 3)) > 0.12f) {
+        return false;
+      }
+    }
+  }
+  auto det3 = [](const float* m) {
+    return m[0] * (m[4] * m[8] - m[5] * m[7]) - m[1] * (m[3] * m[8] - m[5] * m[6]) +
+           m[2] * (m[3] * m[7] - m[4] * m[6]);
+  };
+  if (det3(ra) < 0.5f || det3(rb) < 0.5f) {
+    return false;
+  }
+  auto quat_from = [](const float* m, float q[4]) {
+    const float m00 = m[0], m01 = m[1], m02 = m[2];
+    const float m10 = m[3], m11 = m[4], m12 = m[5];
+    const float m20 = m[6], m21 = m[7], m22 = m[8];
+    const float tr = m00 + m11 + m22;
+    if (tr > 0.0f) {
+      const float s = std::sqrt(tr + 1.0f) * 2.0f;
+      q[0] = 0.25f * s;
+      q[1] = (m21 - m12) / s;
+      q[2] = (m02 - m20) / s;
+      q[3] = (m10 - m01) / s;
+    } else if (m00 > m11 && m00 > m22) {
+      const float s = std::sqrt(1.0f + m00 - m11 - m22) * 2.0f;
+      q[0] = (m21 - m12) / s;
+      q[1] = 0.25f * s;
+      q[2] = (m01 + m10) / s;
+      q[3] = (m02 + m20) / s;
+    } else if (m11 > m22) {
+      const float s = std::sqrt(1.0f + m11 - m00 - m22) * 2.0f;
+      q[0] = (m02 - m20) / s;
+      q[1] = (m01 + m10) / s;
+      q[2] = 0.25f * s;
+      q[3] = (m12 + m21) / s;
+    } else {
+      const float s = std::sqrt(1.0f + m22 - m00 - m11) * 2.0f;
+      q[0] = (m10 - m01) / s;
+      q[1] = (m02 + m20) / s;
+      q[2] = (m12 + m21) / s;
+      q[3] = 0.25f * s;
+    }
+  };
+  float qa[4], qb[4];
+  quat_from(ra, qa);
+  quat_from(rb, qb);
+  float d = qa[0] * qb[0] + qa[1] * qb[1] + qa[2] * qb[2] + qa[3] * qb[3];
+  if (d < 0.0f) {
+    for (int i = 0; i < 4; ++i) {
+      qb[i] = -qb[i];
+    }
+    d = -d;
+  }
+  d = std::min(d, 1.0f);
+  float q[4];
+  if (d > 0.9995f) {
+    for (int i = 0; i < 4; ++i) {
+      q[i] = qa[i] + (qb[i] - qa[i]) * t;
+    }
+  } else {
+    const float theta = std::acos(d);
+    const float s = std::sin(theta);
+    const float wa = std::sin((1.0f - t) * theta) / s;
+    const float wb = std::sin(t * theta) / s;
+    for (int i = 0; i < 4; ++i) {
+      q[i] = qa[i] * wa + qb[i] * wb;
+    }
+  }
+  const float ql = std::sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
+  if (!(ql > 0.0f) || !std::isfinite(ql)) {
+    return false;
+  }
+  const float qi = 1.0f / ql;
+  const float x = q[1] * qi, y = q[2] * qi, z = q[3] * qi, w = q[0] * qi;
+  const float m[9] = {
+      1.0f - 2.0f * (y * y + z * z), 2.0f * (x * y - z * w),       2.0f * (x * z + y * w),
+      2.0f * (x * y + z * w),       1.0f - 2.0f * (x * x + z * z), 2.0f * (y * z - x * w),
+      2.0f * (x * z - y * w),       2.0f * (y * z + x * w),       1.0f - 2.0f * (x * x + y * y),
+  };
+  const float s = sa + (sb - sa) * t;
+  for (int i = 0; i < 9; ++i) {
+    out[i] = m[i] * s;
+  }
+  return true;
+}
+}  // namespace
+
+uint32_t* CommandProcessor::InterpFilterRange(uint32_t start_index, uint32_t* base,
+                                              uint32_t num_registers) {
+  if ((!interp_recording_ && !interp_replaying_) || start_index >= kInterpFloatEnd ||
+      start_index + num_registers <= kInterpFloatFirst) {
+    return base;
+  }
+  if (interp_replaying_) {
+    interp_scratch_.assign(base, base + num_registers);
+    for (uint32_t i = 0; i < num_registers; ++i) {
+      const uint32_t index = start_index + i;
+      if (index >= kInterpFloatFirst && index < kInterpFloatEnd && interp_table_ &&
+          interp_table_pos_ < interp_table_->size()) {
+        interp_scratch_[i] = rex::byte_swap((*interp_table_)[interp_table_pos_++]);
+      }
+    }
+    return interp_scratch_.data();
+  }
+  InterpFrame& frame = interp_frames_[interp_current_];
+  for (uint32_t i = 0; i < num_registers; ++i) {
+    const uint32_t index = start_index + i;
+    if (index >= kInterpFloatFirst && index < kInterpFloatEnd) {
+      frame.write_reg.push_back(uint16_t(index - kInterpFloatFirst));
+      frame.write_value.push_back(memory::load_and_swap<uint32_t>(base + i));
+    }
+  }
+  return base;
+}
+
+uint32_t CommandProcessor::InterpFilterOne(uint32_t index, uint32_t value) {
+  if ((!interp_recording_ && !interp_replaying_) || index < kInterpFloatFirst ||
+      index >= kInterpFloatEnd) {
+    return value;
+  }
+  if (interp_replaying_) {
+    if (interp_table_ && interp_table_pos_ < interp_table_->size()) {
+      return (*interp_table_)[interp_table_pos_++];
+    }
+    return value;
+  }
+  InterpFrame& frame = interp_frames_[interp_current_];
+  frame.write_reg.push_back(uint16_t(index - kInterpFloatFirst));
+  frame.write_value.push_back(value);
+  return value;
+}
+
+void CommandProcessor::InterpBeginFrame(InterpFrame& frame) {
+  frame.Clear();
+  frame.regs_start.assign(register_file_->values, register_file_->values + RegisterFile::kRegisterCount);
+  frame.bin_mask_start = bin_mask_;
+  frame.bin_select_start = bin_select_;
+  frame.vs_start = active_vertex_shader_;
+  frame.ps_start = active_pixel_shader_;
+  frame.started = true;
+}
+
+float CommandProcessor::InterpBuildTable(const InterpFrame& prev, const InterpFrame& cur, float t,
+                                         std::vector<uint32_t>& table, uint32_t* changed_draws) {
+  table = cur.write_value;
+  *changed_draws = 0;
+  if (!prev.started || cur.draw_key.empty()) {
+    return 0.0f;
+  }
+  // Only vertex shader float constants (c0..c255 -> offset 0x000..0x3FF from 0x4000) hold cameras,
+  // transforms and bone matrices. Pixel shader constants (0x400..0x7FF) hold material/lighting/UV
+  // params and flags: leave them exact so they neither corrupt shading nor cause false jump cuts.
+  constexpr uint16_t kInterpVertexFloatEnd = 0x400;
+  // Combine draw_key with write count and register bounds so draws with different constant layouts
+  // (e.g. crowd batches vs single-spectator draws sharing a shader) do not steal each other's slots.
+  auto make_match_key = [](const InterpFrame& f, uint32_t d) -> uint64_t {
+    const uint32_t w0 = d ? f.draw_writes[d - 1] : 0;
+    const uint32_t w1 = f.draw_writes[d];
+    uint64_t h = f.draw_key[d];
+    h ^= uint64_t(w1 - w0) * 0x9E3779B97F4A7C15ULL;
+    if (w1 > w0) {
+      h ^= (uint64_t(f.write_reg[w0]) << 16) | uint64_t(f.write_reg[w1 - 1]);
+      h *= 0xBF58476D1CE4E5B9ULL;
+    }
+    return h;
+  };
+  struct MatchBucket {
+    std::vector<uint32_t> draws;
+    std::vector<uint8_t> used;
+    uint32_t cursor = 0;
+    uint32_t last_matched_cur = UINT32_MAX;
+  };
+  std::unordered_map<uint64_t, MatchBucket> prev_draws;
+  prev_draws.reserve(prev.draw_key.size());
+  for (uint32_t i = 0; i < uint32_t(prev.draw_key.size()); ++i) {
+    prev_draws[make_match_key(prev, i)].draws.push_back(i);
+  }
+  for (auto& kv : prev_draws) {
+    kv.second.used.assign(kv.second.draws.size(), 0);
+  }
+  // Evaluate whether prev draw `pd` and cur draw `d` share the same constant layout and whether
+  // their vertex shader constants moved continuously (without a cut/teleport/mismatched object).
+  // Skeletal / unique draws use a wider scale floor (30.0) so centimeter-scale bone translations
+  // crossing zero (e.g. 6.73 -> 1.44) never falsely trip a cut, while a unit-basis dot check still
+  // catches >104 deg rotation flips.
+  auto eval_pair = [&](uint32_t pd, uint32_t c0, uint32_t c1, float scale_floor, bool& jumped_out,
+                       float& max_rel_out, float& max_abs_out) -> bool {
+    const uint32_t p0 = pd ? prev.draw_writes[pd - 1] : 0;
+    const uint32_t p1 = prev.draw_writes[pd];
+    if (p1 - p0 != c1 - c0 || !std::equal(cur.write_reg.begin() + c0, cur.write_reg.begin() + c1,
+                                          prev.write_reg.begin() + p0)) {
+      return false;
+    }
+    bool jumped = false;
+    float max_rel = 0.0f;
+    float max_abs = 0.0f;
+    for (uint32_t w = c0; w < c1; ++w) {
+      const uint16_t reg = cur.write_reg[w];
+      if (reg >= kInterpVertexFloatEnd) {
+        continue;
+      }
+      const float a = InterpAsFloat(prev.write_value[p0 + (w - c0)]);
+      const float b = InterpAsFloat(cur.write_value[w]);
+      if (a != b && std::isfinite(a) && std::isfinite(b)) {
+        const float abs_diff = std::fabs(b - a);
+        if (abs_diff > max_abs) {
+          max_abs = abs_diff;
+        }
+        const float rel = abs_diff / std::max({std::fabs(a), std::fabs(b), scale_floor});
+        if (rel > max_rel) {
+          max_rel = rel;
+        }
+        if (rel > 0.5f) {
+          jumped = true;
+        }
+      }
+      if ((reg & 3) == 0 && w + 2 < c1 && cur.write_reg[w + 1] == reg + 1 &&
+          cur.write_reg[w + 2] == reg + 2) {
+        const float ax = a, bx = b;
+        const float ay = InterpAsFloat(prev.write_value[p0 + (w + 1 - c0)]);
+        const float by = InterpAsFloat(cur.write_value[w + 1]);
+        const float az = InterpAsFloat(prev.write_value[p0 + (w + 2 - c0)]);
+        const float bz = InterpAsFloat(cur.write_value[w + 2]);
+        if (std::isfinite(ax) && std::isfinite(ay) && std::isfinite(az) && std::isfinite(bx) &&
+            std::isfinite(by) && std::isfinite(bz)) {
+          const float la2 = ax * ax + ay * ay + az * az;
+          const float lb2 = bx * bx + by * by + bz * bz;
+          if (la2 >= 0.9025f && la2 <= 1.1025f && lb2 >= 0.9025f && lb2 <= 1.1025f) {
+            const float dot = ax * bx + ay * by + az * bz;
+            if (dot < -0.25f) {
+              jumped = true;
+              const float flip_rel = 1.0f - dot;
+              if (flip_rel > max_rel) {
+                max_rel = flip_rel;
+              }
+            }
+          }
+        }
+      }
+    }
+    jumped_out = jumped;
+    max_rel_out = max_rel;
+    max_abs_out = max_abs;
+    return true;
+  };
+  uint32_t matched = 0;
+  for (uint32_t d = 0; d < uint32_t(cur.draw_key.size()); ++d) {
+    const uint32_t c0 = d ? cur.draw_writes[d - 1] : 0, c1 = cur.draw_writes[d];
+    auto it = prev_draws.find(make_match_key(cur, d));
+    if (it == prev_draws.end()) {
+      continue;
+    }
+    MatchBucket& bucket = it->second;
+    while (bucket.cursor < bucket.draws.size() && bucket.used[bucket.cursor]) {
+      ++bucket.cursor;
+    }
+    if (c1 == c0) {
+      if (bucket.cursor < bucket.draws.size()) {
+        bucket.used[bucket.cursor++] = 1;
+        ++matched;
+      }
+      continue;
+    }
+    // Small repeated draws (e.g. hundreds of per-spectator stadium draws with ~48 or ~80 writes
+    // each) require tight spatial matching so frustum shifts never cross-blend two spectators in
+    // adjacent seats (1-3 m apart can still have rel < 0.5 at large world coordinates). Two- or
+    // three-instance objects (props, chairs) keep the in-order cursor match.
+    const bool is_multi_instance =
+        bucket.draws.size() > 1 &&
+        ((c1 - c0) <= 64 || ((c1 - c0) <= 96 && bucket.draws.size() >= 4));
+    const float scale_floor = is_multi_instance ? 8.0f : 30.0f;
+    uint32_t chosen_idx = UINT32_MAX;
+    uint32_t match_path = 0;  // 1 fast cursor, 2 search, 4 cursor fallback
+    bool same_layout = false;
+    bool jumped = false;
+    float best_rel = 1e30f;
+    float best_abs = 1e30f;
+    // Fast path: check the next unused draw in order.
+    if (bucket.cursor < bucket.draws.size()) {
+      bool cur_jumped = false;
+      float cur_rel = 0.0f;
+      float cur_abs = 0.0f;
+      if (eval_pair(bucket.draws[bucket.cursor], c0, c1, scale_floor, cur_jumped, cur_rel,
+                    cur_abs) &&
+          !cur_jumped && (!is_multi_instance || (cur_rel < 0.02f && cur_abs < 8.0f))) {
+        chosen_idx = bucket.cursor;
+        match_path = 1;
+        same_layout = true;
+        jumped = false;
+        best_rel = cur_rel;
+        best_abs = cur_abs;
+        bucket.used[bucket.cursor++] = 1;
+      }
+    }
+    // Frustum-shift fallback for repeated keys (e.g. stadium spectators): search unused draws in
+    // the bucket for the closest continuous match so an entering/leaving object never mis-pairs
+    // subsequent draws or teleports spectators between seats.
+    if (chosen_idx == UINT32_MAX && bucket.draws.size() > 1) {
+      const uint32_t size = uint32_t(bucket.draws.size());
+      const uint32_t lo = size <= 512 ? 0 : (bucket.cursor > 256 ? bucket.cursor - 256 : 0);
+      const uint32_t hi = size <= 512 ? size : std::min(size, bucket.cursor + 256);
+      for (uint32_t idx = lo; idx < hi; ++idx) {
+        if (bucket.used[idx]) {
+          continue;
+        }
+        bool cand_jumped = false;
+        float cand_rel = 0.0f;
+        float cand_abs = 0.0f;
+        if (!eval_pair(bucket.draws[idx], c0, c1, scale_floor, cand_jumped, cand_rel, cand_abs) ||
+            cand_jumped) {
+          continue;
+        }
+        if (is_multi_instance && (cand_rel >= 0.12f || cand_abs >= 20.0f)) {
+          continue;
+        }
+        const bool better = is_multi_instance
+                                ? (cand_abs < best_abs || (cand_abs == best_abs && cand_rel < best_rel))
+                                : (cand_rel < best_rel);
+        if (better) {
+          chosen_idx = idx;
+          match_path = 2;
+          same_layout = true;
+          jumped = false;
+          best_rel = cand_rel;
+          best_abs = cand_abs;
+          if (best_rel < 0.01f && best_abs < 4.0f) {
+            break;
+          }
+        }
+      }
+      if (chosen_idx != UINT32_MAX) {
+        bucket.used[chosen_idx] = 1;
+        if (chosen_idx >= bucket.cursor && chosen_idx - bucket.cursor <= 8) {
+          bucket.cursor = chosen_idx + 1;
+        }
+      }
+    }
+    // Newly visible multi-instance draw (no continuous match within 20 units): keep its own world
+    // transform exact instead of blending across seats, and borrow interpolated shared camera
+    // constants from the bucket's last continuously matched draw so it tracks camera pans cleanly.
+    if (chosen_idx == UINT32_MAX && is_multi_instance) {
+      if (bucket.last_matched_cur != UINT32_MAX) {
+        const uint32_t ref_d = bucket.last_matched_cur;
+        const uint32_t r0 = ref_d ? cur.draw_writes[ref_d - 1] : 0;
+        const uint32_t r1 = cur.draw_writes[ref_d];
+        if (r1 - r0 == c1 - c0 && std::equal(cur.write_reg.begin() + c0, cur.write_reg.begin() + c1,
+                                             cur.write_reg.begin() + r0)) {
+          for (uint32_t w = c0; w < c1; ++w) {
+            if (cur.write_reg[w] >= kInterpVertexFloatEnd) {
+              continue;
+            }
+            const uint32_t rw = r0 + (w - c0);
+            if (cur.write_value[w] == cur.write_value[rw]) {
+              table[w] = table[rw];
+            }
+          }
+        }
+        ++matched;
+        continue;
+      }
+      if (bucket.cursor < bucket.draws.size()) {
+        ++matched;
+        ++*changed_draws;
+      }
+      continue;
+    }
+    // No continuous match found: fall back to the cursor candidate so camera cuts are still counted.
+    if (chosen_idx == UINT32_MAX) {
+      if (bucket.cursor >= bucket.draws.size()) {
+        continue;
+      }
+      chosen_idx = bucket.cursor;
+      match_path = 4;
+      same_layout =
+          eval_pair(bucket.draws[chosen_idx], c0, c1, scale_floor, jumped, best_rel, best_abs);
+      if (bucket.draws.size() == 1) {
+        bucket.used[bucket.cursor++] = 1;
+      }
+    }
+    ++matched;
+    const uint32_t pd = bucket.draws[chosen_idx];
+    const uint32_t p0 = pd ? prev.draw_writes[pd - 1] : 0;
+    bool dump_want = false;
+    {
+      const std::string& dump_list = REXCVAR_GET(frame_interpolation_debug_dump_ps);
+      if (!dump_list.empty()) {
+        const int32_t dump_from = REXCVAR_GET(frame_interpolation_debug_dump_from);
+        const int32_t dump_to = REXCVAR_GET(frame_interpolation_debug_dump_to);
+        const int32_t frame_no = int32_t(counter_);
+        if (frame_no >= dump_from && frame_no <= dump_to &&
+            c1 - c0 >= uint32_t(REXCVAR_GET(frame_interpolation_debug_dump_min_w))) {
+          const uint64_t ps_hash = d < cur.draw_ps.size() ? cur.draw_ps[d] : uint64_t(0);
+          if (dump_list == "*") {
+            dump_want = true;
+          }
+          size_t hs = 0;
+          while (!dump_want && hs <= dump_list.size()) {
+            size_t he = dump_list.find(',', hs);
+            if (he == std::string::npos) he = dump_list.size();
+            if (std::strtoull(dump_list.substr(hs, he - hs).c_str(), nullptr, 16) == ps_hash) {
+              dump_want = true;
+              break;
+            }
+            hs = he + 1;
+          }
+        }
+      }
+    }
+    if (!same_layout) {
+      if (dump_want) {
+        REXGPU_INFO("[interp dump] f {} d {} pd {} b {} p {} ps {:016X} w {} layoutfail", counter_, d, pd,
+                    bucket.draws.size(), match_path,
+                    d < cur.draw_ps.size() ? cur.draw_ps[d] : uint64_t(0), c1 - c0);
+      }
+      continue;
+    }
+    if (REXCVAR_GET(frame_interpolation_debug_match)) {
+      uint32_t changed = 0;
+      float max_rel = 0.0f, max_abs = 0.0f;
+      uint32_t worst_reg = 0;
+      float worst_a = 0.0f, worst_b = 0.0f;
+      for (uint32_t w = c0; w < c1; ++w) {
+        if (cur.write_reg[w] >= kInterpVertexFloatEnd) {
+          continue;
+        }
+        const float a = InterpAsFloat(prev.write_value[p0 + (w - c0)]);
+        const float b = InterpAsFloat(cur.write_value[w]);
+        if (a != b && std::isfinite(a) && std::isfinite(b)) {
+          ++changed;
+          const float abs_diff = std::fabs(b - a);
+          if (abs_diff > max_abs) {
+            max_abs = abs_diff;
+          }
+          const float rel = abs_diff / std::max({std::fabs(a), std::fabs(b), scale_floor});
+          if (rel > max_rel) {
+            max_rel = rel;
+            worst_reg = uint32_t(cur.write_reg[w]) + kInterpFloatFirst;
+            worst_a = a;
+            worst_b = b;
+          }
+        }
+      }
+      if (changed) {
+        const bool crowd_like = bucket.draws.size() > 8 && c1 - c0 <= 96;
+        if (!crowd_like || match_path != 1 || max_rel > 0.1f || jumped) {
+          REXGPU_INFO(
+              "[interp m] f {} d {} pd {} b {} p {} ps {:016X} w {} c {} mr {:.3} ma {:.2} j {} wr r{:03X} {:g}->{:g}",
+              counter_, d, pd, bucket.draws.size(), match_path,
+              d < cur.draw_ps.size() ? cur.draw_ps[d] : uint64_t(0), c1 - c0, changed, max_rel,
+              max_abs, jumped, worst_reg, worst_a, worst_b);
+        }
+      }
+    }
+    if (int32_t left = REXCVAR_GET(frame_interpolation_debug_draws); left > 0) {
+      REXCVAR_SET(frame_interpolation_debug_draws, left - 1);
+      uint32_t changed = 0;
+      float max_rel = 0.0f;
+      std::string detail;
+      uint32_t worst_reg = 0;
+      float worst_a = 0.0f, worst_b = 0.0f;
+      for (uint32_t w = c0; w < c1; ++w) {
+        if (cur.write_reg[w] >= kInterpVertexFloatEnd) {
+          continue;
+        }
+        const float a = InterpAsFloat(prev.write_value[p0 + (w - c0)]);
+        const float b = InterpAsFloat(cur.write_value[w]);
+        if (a != b) {
+          ++changed;
+          const float rel = std::fabs(b - a) / std::max({std::fabs(a), std::fabs(b), scale_floor});
+          if (rel > max_rel) {
+            max_rel = rel;
+            worst_reg = uint32_t(cur.write_reg[w]) + kInterpFloatFirst;
+            worst_a = a;
+            worst_b = b;
+          }
+          if (changed <= 8) {
+            detail += fmt::format(" r{:03X}({:g}->{:g})", uint32_t(cur.write_reg[w]) + kInterpFloatFirst,
+                                  a, b);
+          }
+        }
+      }
+      REXGPU_INFO("[interp draw] {} ps {:016X} writes {} changed {} maxrel {:.3} jumped {} worst r{:03X}({:g}->{:g}):{}",
+                  d, d < cur.draw_ps.size() ? cur.draw_ps[d] : uint64_t(0), c1 - c0, changed, max_rel,
+                  jumped, worst_reg, worst_a, worst_b, detail);
+    }
+    if (jumped) {
+      if (dump_want) {
+        REXGPU_INFO("[interp dump] f {} d {} pd {} b {} p {} ps {:016X} w {} jumped", counter_, d, pd,
+                    bucket.draws.size(), match_path,
+                    d < cur.draw_ps.size() ? cur.draw_ps[d] : uint64_t(0), c1 - c0);
+      }
+      ++*changed_draws;
+      continue;
+    }
+    bool skip_ps = false;
+    {
+      const std::string& skip_list = REXCVAR_GET(frame_interpolation_blend_skip_ps);
+      if (!skip_list.empty()) {
+        const uint64_t ps_hash = d < cur.draw_ps.size() ? cur.draw_ps[d] : uint64_t(0);
+        size_t hs = 0;
+        while (!skip_ps && hs <= skip_list.size()) {
+          size_t he = skip_list.find(',', hs);
+          if (he == std::string::npos) he = skip_list.size();
+          if (std::strtoull(skip_list.substr(hs, he - hs).c_str(), nullptr, 16) == ps_hash) {
+            skip_ps = true;
+            break;
+          }
+          hs = he + 1;
+        }
+      }
+    }
+    if (skip_ps) {
+      bucket.last_matched_cur = d;
+      continue;
+    }
+    bool dump_draw = dump_want;
+    std::vector<uint8_t> rot_mark;
+    if (dump_draw) {
+      rot_mark.assign(c1 - c0, 0);
+    }
+    if (const int32_t scope = REXCVAR_GET(frame_interpolation_blend_scope); scope != 0) {
+      const uint32_t nwrites = c1 - c0;
+      if ((scope == 1 && nwrites > 128) || (scope == 2 && nwrites <= 128)) {
+        continue;
+      }
+    }
+    // Depth-only draws (shadow map render passes) are sampled by the main pass through separate
+    // shadow-lookup constants that are not blended the same way as the shadow pass's own light
+    // view-projection matrix: blending both shifts the shadows on in-between frames (dark / smeared
+    // self-shadowing on the characters). The same happens when a draw re-uploads the whole float
+    // constant file (all 512 float4 constants, a state snapshot shared with following draws - the
+    // game puts the main pass's shadow / lighting constants there). Blend only the leading bone /
+    // skinning matrices of such draws (same pose as the main pass draws); leave light, shadow
+    // projection and other constants exact.
+    const bool depth_only = d < cur.draw_flags.size() && (cur.draw_flags[d] & 1) != 0;
+    const bool full_upload = (c1 - c0) >= (kInterpFloatEnd - kInterpFloatFirst);
+    // Leading run of rigid 3x4 rotation blocks (a skeleton's bone palette): skinned draws mix the
+    // camera's view-space position with a precomputed shadow-lookup matrix that lives in another
+    // draw's constant upload; blending any non-bone constant of a skinned draw makes its shadow
+    // lookup drift against the (cur-pose) shadow map and the characters self-shadow on in-between
+    // frames (dark / smeared faces). Only the bone matrices are interpolated for them.
+    const uint32_t count = c1 - c0;
+    std::vector<uint8_t> bone_mark(count, 0);
+    uint32_t prefix_blocks = 0;
+    {
+      static constexpr uint32_t kOff[9] = {0, 1, 2, 4, 5, 6, 8, 9, 10};
+      uint32_t i = 0;
+      while (i + 11 < count) {
+        const uint32_t reg = uint32_t(cur.write_reg[c0 + i]);
+        if ((reg & 3) != 0) {
+          break;
+        }
+        bool consecutive = true;
+        for (uint32_t k = 0; k < 12; ++k) {
+          if (uint32_t(cur.write_reg[c0 + i + k]) != reg + k || reg + k >= kInterpVertexFloatEnd) {
+            consecutive = false;
+            break;
+          }
+        }
+        if (!consecutive) {
+          break;
+        }
+        float a[9], b[9], out[9];
+        for (int k = 0; k < 9; ++k) {
+          a[k] = InterpAsFloat(prev.write_value[p0 + i + kOff[k]]);
+          b[k] = InterpAsFloat(cur.write_value[c0 + i + kOff[k]]);
+        }
+        if (!InterpBlendRotation3x3(a, b, t, out)) {
+          break;
+        }
+        for (uint32_t k = 0; k < 12; ++k) {
+          bone_mark[i + k] = 1;
+        }
+        ++prefix_blocks;
+        i += 12;
+      }
+    }
+    bool bone_only = depth_only || full_upload || prefix_blocks >= 4;
+    if (!bone_only) {
+      const std::string& bone_list = REXCVAR_GET(frame_interpolation_bone_only_ps);
+      if (!bone_list.empty()) {
+        const uint64_t ps_hash = d < cur.draw_ps.size() ? cur.draw_ps[d] : uint64_t(0);
+        size_t hs = 0;
+        while (!bone_only && hs <= bone_list.size()) {
+          size_t he = bone_list.find(',', hs);
+          if (he == std::string::npos) he = bone_list.size();
+          if (std::strtoull(bone_list.substr(hs, he - hs).c_str(), nullptr, 16) == ps_hash) {
+            bone_only = true;
+            break;
+          }
+          hs = he + 1;
+        }
+      }
+    }
+    for (uint32_t w = c0; w < c1; ++w) {
+      if (cur.write_reg[w] >= kInterpVertexFloatEnd) {
+        continue;
+      }
+      if (bone_only && !bone_mark[w - c0]) {
+        continue;
+      }
+      const float a = InterpAsFloat(prev.write_value[p0 + (w - c0)]);
+      const float b = InterpAsFloat(cur.write_value[w]);
+      if (a == b || !std::isfinite(a) || !std::isfinite(b)) {
+        continue;
+      }
+      table[w] = InterpAsBits(a + (b - a) * t);
+    }
+    // Replace the linear blend of rigid rotation blocks (bone / object matrices: three rows of
+    // float4, or three packed rows of 3 floats) with a proper rotation blend.
+    uint32_t rot_candidates = 0, rot_ok = 0;
+    if (c1 > c0) {
+      const uint32_t count = c1 - c0;
+      auto reg_at = [&](uint32_t i) { return uint32_t(cur.write_reg[c0 + i]); };
+      auto val_a = [&](uint32_t i) { return InterpAsFloat(prev.write_value[p0 + i]); };
+      auto val_b = [&](uint32_t i) { return InterpAsFloat(cur.write_value[c0 + i]); };
+      for (uint32_t i = 0; i < count;) {
+        if (bone_only && !bone_mark[i]) {
+          ++i;
+          continue;
+        }
+        const uint32_t reg = reg_at(i);
+        if (reg >= kInterpVertexFloatEnd) {
+          ++i;
+          continue;
+        }
+        bool handled = false;
+        if ((reg & 3) == 0 && i + 11 < count) {
+          bool consecutive = true;
+          for (uint32_t k = 0; k < 12; ++k) {
+            if (reg_at(i + k) != reg + k || reg + k >= kInterpVertexFloatEnd) {
+              consecutive = false;
+              break;
+            }
+          }
+          if (consecutive) {
+            static constexpr uint32_t kOff[9] = {0, 1, 2, 4, 5, 6, 8, 9, 10};
+            float a[9], b[9], out[9];
+            for (int k = 0; k < 9; ++k) {
+              a[k] = val_a(i + kOff[k]);
+              b[k] = val_b(i + kOff[k]);
+            }
+            ++rot_candidates;
+            if (InterpBlendRotation3x3(a, b, t, out)) {
+              ++rot_ok;
+              for (int k = 0; k < 9; ++k) {
+                table[c0 + i + kOff[k]] = InterpAsBits(out[k]);
+                if (dump_draw) rot_mark[i + kOff[k]] = 1;
+              }
+              i += 12;
+              handled = true;
+            } else if (REXCVAR_GET(frame_interpolation_debug_match)) {
+              static int rotf_logs = 400;
+              if (rotf_logs > 0) {
+                auto row_stats = [](const float* m, float* len, float& max_dot) {
+                  float r[3][3];
+                  for (int rr = 0; rr < 3; ++rr) {
+                    len[rr] = std::sqrt(m[rr * 3] * m[rr * 3] + m[rr * 3 + 1] * m[rr * 3 + 1] +
+                                        m[rr * 3 + 2] * m[rr * 3 + 2]);
+                    const float inv = len[rr] > 1e-6f ? 1.0f / len[rr] : 0.0f;
+                    for (int cc = 0; cc < 3; ++cc) r[rr][cc] = m[rr * 3 + cc] * inv;
+                  }
+                  max_dot = 0.0f;
+                  for (int p = 0; p < 3; ++p) {
+                    for (int q = p + 1; q < 3; ++q) {
+                      const float d = std::fabs(r[p][0] * r[q][0] + r[p][1] * r[q][1] +
+                                                r[p][2] * r[q][2]);
+                      if (d > max_dot) max_dot = d;
+                    }
+                  }
+                };
+                float la[3], lb[3], da, db;
+                row_stats(a, la, da);
+                row_stats(b, lb, db);
+                auto det3 = [](const float* m) {
+                  return m[0] * (m[4] * m[8] - m[5] * m[7]) - m[1] * (m[3] * m[8] - m[5] * m[6]) +
+                         m[2] * (m[3] * m[7] - m[4] * m[6]);
+                };
+                auto norm_det = [](const float* m, const float* len) {
+                  float n[9];
+                  for (int rr = 0; rr < 3; ++rr) {
+                    const float inv = len[rr] > 1e-6f ? 1.0f / len[rr] : 0.0f;
+                    for (int cc = 0; cc < 3; ++cc) n[rr * 3 + cc] = m[rr * 3 + cc] * inv;
+                  }
+                  return n[0] * (n[4] * n[8] - n[5] * n[7]) - n[1] * (n[3] * n[8] - n[5] * n[6]) +
+                         n[2] * (n[3] * n[7] - n[4] * n[6]);
+                };
+                const float detA = norm_det(a, la);
+                const float detB = norm_det(b, lb);
+                auto plausible = [](const float* len, float max_dot) {
+                  const float lo = std::min({len[0], len[1], len[2]});
+                  const float hi = std::max({len[0], len[1], len[2]});
+                  return lo > 0.5f && hi < 2.0f && max_dot < 0.35f;
+                };
+                bool same = true;
+                for (int k = 0; k < 9; ++k) {
+                  if (a[k] != b[k]) { same = false; break; }
+                }
+                if (!same && detA > 0.2f && detB > 0.2f &&
+                    (plausible(la, da) || plausible(lb, db))) {
+                  --rotf_logs;
+                  REXGPU_INFO(
+                      "[interp rotf] f {} d {} ps {:016X} i {} reg r{:03X} la {:.3f} {:.3f} {:.3f} "
+                      "lb {:.3f} {:.3f} {:.3f} dotA {:.3f} dotB {:.3f} detA {:.3f} detB {:.3f}",
+                      counter_, d, d < cur.draw_ps.size() ? cur.draw_ps[d] : uint64_t(0), i, reg,
+                      la[0], la[1], la[2], lb[0], lb[1], lb[2], da, db, detA, detB);
+                }
+              }
+            }
+          }
+        }
+        if (!handled && i + 8 < count) {
+          bool consecutive = true;
+          for (uint32_t k = 0; k < 9; ++k) {
+            if (reg_at(i + k) != reg + k || reg + k >= kInterpVertexFloatEnd) {
+              consecutive = false;
+              break;
+            }
+          }
+          if (consecutive) {
+            float a[9], b[9], out[9];
+            for (int k = 0; k < 9; ++k) {
+              a[k] = val_a(i + k);
+              b[k] = val_b(i + k);
+            }
+            ++rot_candidates;
+            if (InterpBlendRotation3x3(a, b, t, out)) {
+              ++rot_ok;
+              for (int k = 0; k < 9; ++k) {
+                table[c0 + i + k] = InterpAsBits(out[k]);
+                if (dump_draw) rot_mark[i + k] = 1;
+              }
+              i += 9;
+              handled = true;
+            }
+          }
+        }
+        if (!handled) {
+          ++i;
+        }
+      }
+      if (REXCVAR_GET(frame_interpolation_debug_match) && rot_candidates &&
+          (rot_ok || c1 - c0 >= 128)) {
+        REXGPU_INFO("[interp rot] f {} d {} ps {:016X} w {} candidates {} ok {}", counter_, d,
+                    d < cur.draw_ps.size() ? cur.draw_ps[d] : uint64_t(0), c1 - c0,
+                    rot_candidates, rot_ok);
+      }
+    }
+    if (dump_draw) {
+      const uint32_t dump_ps_hash_lo =
+          uint32_t(d < cur.draw_ps.size() ? cur.draw_ps[d] : uint64_t(0));
+      const uint32_t dump_min_reg = uint32_t(REXCVAR_GET(frame_interpolation_debug_dump_min_reg));
+      uint32_t dump_marked = 0;
+      for (uint8_t m : bone_mark) {
+        dump_marked += m;
+      }
+      REXGPU_INFO("[interp dump] f {} d {} pd {} b {} p {} ps {:016X} w {} rotok {} rotcand {} depth {} "
+                  "mark {} begin",
+                  counter_, d, pd, bucket.draws.size(), match_path,
+                  d < cur.draw_ps.size() ? cur.draw_ps[d] : uint64_t(0), c1 - c0, rot_ok,
+                  rot_candidates, depth_only, dump_marked);
+      for (uint32_t w = c0; w < c1; ++w) {
+        if (cur.write_reg[w] >= kInterpVertexFloatEnd || cur.write_reg[w] < dump_min_reg) {
+          continue;
+        }
+        const float a = InterpAsFloat(prev.write_value[p0 + (w - c0)]);
+        const float b = InterpAsFloat(cur.write_value[w]);
+        if (a == b) {
+          continue;
+        }
+        REXGPU_INFO("[interp dump] r{:03X} {:g} -> {:g} mid {:g} rot {}", uint32_t(cur.write_reg[w]),
+                    a, b, InterpAsFloat(table[w]), uint32_t(rot_mark[w - c0]));
+      }
+      REXGPU_INFO("[interp dump] f {} d {} ps {:016X} end", counter_, d, uint64_t(dump_ps_hash_lo));
+    }
+    bucket.last_matched_cur = d;
+  }
+  return float(matched) / float(cur.draw_key.size());
+}
+
+void CommandProcessor::InterpReplay(const InterpFrame& frame, const std::vector<uint32_t>* table) {
+  std::memcpy(register_file_->values, frame.regs_start.data(),
+              sizeof(uint32_t) * std::min<size_t>(frame.regs_start.size(), RegisterFile::kRegisterCount));
+  bin_mask_ = frame.bin_mask_start;
+  bin_select_ = frame.bin_select_start;
+  active_vertex_shader_ = frame.vs_start;
+  active_pixel_shader_ = frame.ps_start;
+  OnRegisterFileRestored();
+  interp_replaying_ = true;
+  interp_table_ = table;
+  interp_table_pos_ = 0;
+  interp_replay_frame_ = &frame;
+  interp_xps_pos_ = 0;
+  OnInterpReplay(true);
+  if (frame.stream.size() > 1) {
+    // The stream ends with one pad dword (InterpSwap): the write offset must stay below the
+    // capacity, which RingBuffer would wrap to 0.
+    const size_t bytes = (frame.stream.size() - 1) * sizeof(uint32_t);
+    memory::RingBuffer reader(reinterpret_cast<uint8_t*>(const_cast<uint32_t*>(frame.stream.data())),
+                              frame.stream.size() * sizeof(uint32_t));
+    reader.set_write_offset(bytes);
+    while (reader.read_count() && reader.read_offset() < bytes) {
+      if (!ExecutePacket(&reader)) {
+        REXGPU_ERROR("Frame interpolation: a replayed packet failed");
+        break;
+      }
+    }
+  }
+  if (interp_table_ && interp_table_pos_ != interp_table_->size()) {
+    REXGPU_WARN("Frame interpolation: replay consumed {} of {} float constant table entries",
+                interp_table_pos_, interp_table_->size());
+  }
+  OnInterpReplay(false);
+  interp_replaying_ = false;
+  interp_table_ = nullptr;
+  interp_replay_frame_ = nullptr;
+}
+
+void CommandProcessor::InterpXpsBeforeUpload(uint32_t start, uint32_t length) {
+  interp_xps_live_.clear();
+  if (!length || !memory_) {
+    return;
+  }
+  uint8_t* guest = memory_->TranslatePhysical(start);
+  if (interp_replaying_) {
+    if (!interp_replay_frame_ || interp_xps_pos_ >= interp_replay_frame_->xps.size()) {
+      return;
+    }
+    const InterpFrame::Bytes& saved = interp_replay_frame_->xps[interp_xps_pos_++];
+    if (saved.start != start || saved.bytes.size() != length) {
+      return;  // not the same upload: leave the live data
+    }
+    interp_xps_live_.assign(guest, guest + length);
+    interp_xps_live_start_ = start;
+    std::memcpy(guest, saved.bytes.data(), length);
+  } else if (interp_recording_) {
+    InterpFrame::Bytes saved;
+    saved.start = start;
+    saved.bytes.assign(guest, guest + length);
+    interp_frames_[interp_current_].xps.push_back(std::move(saved));
+  }
+}
+
+void CommandProcessor::InterpXpsAfterUpload() {
+  if (!interp_xps_live_.empty() && memory_) {
+    std::memcpy(memory_->TranslatePhysical(interp_xps_live_start_), interp_xps_live_.data(),
+                interp_xps_live_.size());
+    interp_xps_live_.clear();
+  }
+}
+
+bool CommandProcessor::InterpSwap(uint32_t frontbuffer_ptr, uint32_t frontbuffer_width,
+                                  uint32_t frontbuffer_height) {
+  const auto now = std::chrono::steady_clock::now();
+  if (interp_last_swap_.time_since_epoch().count()) {
+    const double ms = std::chrono::duration<double, std::milli>(now - interp_last_swap_).count();
+    if (ms > 4.0 && ms < 50.0) {
+      interp_interval_ms_ += (ms - interp_interval_ms_) * 0.1;
+      interp_last_delta_ms_ = ms;
+    }
+  }
+  interp_last_swap_ = now;
+  // Twice the frames need a display that shows them: below 100 Hz every second present would wait
+  // for a refresh and slow the game (its speed follows its frames, NOTES 23 of Top Spin 3).
+  bool enabled = REXCVAR_GET(frame_interpolation);
+  if (enabled) {
+    static auto last_check = std::chrono::steady_clock::time_point();
+    static double hz = 0.0;
+    if (now - last_check > std::chrono::seconds(2)) {
+      last_check = now;
+      hz = ui::Presenter::DisplayRefreshHz();
+    }
+    if (hz > 0.0 && hz < 100.0) {
+      static bool logged = false;
+      if (!logged) {
+        logged = true;
+        REXGPU_WARN("Frame interpolation: off on this {:.0f} Hz display (needs 100 Hz or more)", hz);
+      }
+      enabled = false;
+    }
+  }
+  if (enabled != interp_presenter_doubled_ && graphics_system_ && graphics_system_->presenter()) {
+    graphics_system_->presenter()->SetGuestOutputsPerFrame(enabled ? 2 : 1);
+    interp_presenter_doubled_ = enabled;
+  }
+  if (!enabled) {
+    if (interp_recording_) {
+      interp_recording_ = false;
+      interp_frames_[0].Clear();
+      interp_frames_[1].Clear();
+    }
+    return false;
+  }
+  interp_skip_record_ = true;  // the swap packet itself isn't part of the frame
+  InterpFrame& cur = interp_frames_[interp_current_];
+  InterpFrame& prev = interp_frames_[interp_current_ ^ 1];
+  bool presented = false;
+  if (interp_recording_ && cur.started) {
+    cur.stream.push_back(0);  // pad (InterpReplay)
+    const bool exact = REXCVAR_GET(frame_interpolation_exact);
+    uint32_t jumped = 0;
+    const float match =
+        InterpBuildTable(prev, cur, exact ? 1.0f : 0.5f, interp_table_blend_, &jumped);
+    const uint32_t draws = uint32_t(cur.draw_key.size());
+    const bool cut = draws && jumped * 100 > uint32_t(REXCVAR_GET(frame_interpolation_max_cut)) *
+                                                 std::max<uint32_t>(1, uint32_t(match * draws));
+    const bool use = match * 100.0f >= float(REXCVAR_GET(frame_interpolation_min_match)) && !cut;
+    if (use) {
+      // The register file at the frame's end: the guest's next packets continue from it.
+      interp_regs_end_.assign(register_file_->values,
+                              register_file_->values + RegisterFile::kRegisterCount);
+      const uint64_t bin_mask_end = bin_mask_, bin_select_end = bin_select_;
+      Shader* const vs_end = active_vertex_shader_;
+      Shader* const ps_end = active_pixel_shader_;
+      const auto t0 = std::chrono::steady_clock::now();
+      const bool defer_present =
+          REXCVAR_GET(frame_interpolation_deferred_present) && SupportsDeferredPresent();
+      ui::Presenter* const presenter =
+          graphics_system_ ? graphics_system_->presenter() : nullptr;
+      const bool capture_exact = REXCVAR_GET(frame_interpolation_capture_exact) && defer_present &&
+                                 presenter && presenter->CanHoldGuestOutput();
+      auto t1 = t0, t2 = t0, t3 = t0;
+      if (capture_exact) {
+        // The guest's own draws have just left the exact frame in the render targets and the
+        // frontbuffer: capture it into the presenter's held output before the in-between replay
+        // draws over it. Then replay only the in-between frame and present it; the presenter paints
+        // the captured exact frame at its due time, half a guest frame after the in-between present.
+        interp_hold_output_ = true;
+        IssueSwap(frontbuffer_ptr, frontbuffer_width, frontbuffer_height);
+        interp_hold_output_ = false;
+        InterpReplay(cur, &interp_table_blend_);
+        IssueSwap(frontbuffer_ptr, frontbuffer_width, frontbuffer_height);
+        t1 = std::chrono::steady_clock::now();
+        const double guest_ms =
+            1000.0 / std::clamp(REXCVAR_GET(video_mode_refresh_rate), 24.0, 240.0);
+        const double frames =
+            std::clamp(std::round(interp_last_delta_ms_ / guest_ms), 1.0, 4.0);
+        const auto half = std::chrono::microseconds(int64_t(0.5 * frames * guest_ms * 1000.0));
+        presenter->ScheduleHeldGuestOutput(t1 + half);
+        t2 = t1;
+        t3 = t1;
+      } else {
+        InterpReplay(cur, &interp_table_blend_);
+        IssueSwap(frontbuffer_ptr, frontbuffer_width, frontbuffer_height);
+        t1 = std::chrono::steady_clock::now();
+        // The frame itself, half a guest frame after the in-between one.
+        InterpReplay(cur, &cur.write_value);
+        t2 = std::chrono::steady_clock::now();
+        // When the exact frame is presented (frame_interpolation_even_presents / deferred present:
+        // half a guest frame after the in-between present; otherwise half a guest frame after the
+        // guest's swap arrived, so the CP thread is held at most that long).
+        auto deadline = std::max(
+            t2, now + std::chrono::microseconds(
+                          int64_t(std::clamp(interp_interval_ms_ * 0.5, 2.0, 12.0) * 1000.0)));
+        if (REXCVAR_GET(frame_interpolation_even_presents) || defer_present) {
+          // Half a guest frame after the in-between present itself, in whole guest frames of the
+          // video mode's rate: the two presents are evenly spaced, and a late guest frame cannot
+          // stretch the wait (a measured interval of 22 ms on a 60 Hz game is one guest frame, not
+          // 11 ms + 11 ms).
+          const double guest_ms =
+              1000.0 / std::clamp(REXCVAR_GET(video_mode_refresh_rate), 24.0, 240.0);
+          const double frames =
+              std::clamp(std::round(interp_last_delta_ms_ / guest_ms), 1.0, 4.0);
+          const auto half = std::chrono::microseconds(int64_t(0.5 * frames * guest_ms * 1000.0));
+          deadline = std::max(t2, t1 + half);
+        }
+        if (defer_present) {
+          // The presenter paints the exact frame when it is due (Presenter::PresentDelayThread):
+          // the command processor thread does not wait, so the guest's next frame is not held back
+          // by the wait for the second present.
+          interp_present_not_before_ = deadline;
+          IssueSwap(frontbuffer_ptr, frontbuffer_width, frontbuffer_height);
+          interp_present_not_before_ = {};
+        } else {
+          std::this_thread::sleep_until(deadline - std::chrono::microseconds(1000));
+          while (std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::yield();
+          }
+          IssueSwap(frontbuffer_ptr, frontbuffer_width, frontbuffer_height);
+        }
+        t3 = std::chrono::steady_clock::now();
+      }
+      std::memcpy(register_file_->values, interp_regs_end_.data(),
+                  sizeof(uint32_t) * RegisterFile::kRegisterCount);
+      bin_mask_ = bin_mask_end;
+      bin_select_ = bin_select_end;
+      active_vertex_shader_ = vs_end;
+      active_pixel_shader_ = ps_end;
+      OnRegisterFileRestored();
+      presented = true;
+      if (int32_t n = REXCVAR_GET(frame_interpolation_log); n > 0) {
+        REXCVAR_SET(frame_interpolation_log, n - 1);
+        if (capture_exact) {
+          REXGPU_INFO(
+              "[interp] frame {}: {} draws, {:.0f}% matched, {} jumped, {} constant writes, {} "
+              "packet dwords; exact captured, in-between replay+present {:.2f} ms, exact present "
+              "scheduled +{:.2f} ms (interval {:.2f} ms)",
+              counter_, draws, match * 100.0f, jumped, cur.write_value.size(), cur.stream.size(),
+              std::chrono::duration<double, std::milli>(t1 - t0).count(),
+              std::chrono::duration<double, std::milli>(t3 - t1).count(), interp_interval_ms_);
+        } else {
+          REXGPU_INFO(
+              "[interp] frame {}: {} draws, {:.0f}% matched, {} jumped, {} constant writes, {} "
+              "packet dwords; replay+present {:.2f} ms, exact replay {:.2f} ms, second present at "
+              "+{:.2f} ms (interval {:.2f} ms)",
+              counter_, draws, match * 100.0f, jumped, cur.write_value.size(), cur.stream.size(),
+              std::chrono::duration<double, std::milli>(t1 - t0).count(),
+              std::chrono::duration<double, std::milli>(t2 - t1).count(),
+              std::chrono::duration<double, std::milli>(t3 - t1).count(), interp_interval_ms_);
+        }
+      }
+    } else if (int32_t n = REXCVAR_GET(frame_interpolation_log); n > 0) {
+      REXCVAR_SET(frame_interpolation_log, n - 1);
+      REXGPU_INFO("[interp] frame {}: shown once ({} draws, {:.0f}% matched, {} jumped{})", counter_,
+                  draws, match * 100.0f, jumped, cut ? ", a cut" : "");
+    }
+  }
+  if (!presented) {
+    IssueSwap(frontbuffer_ptr, frontbuffer_width, frontbuffer_height);
+  }
+  // The next frame records into the other slot; this one becomes the previous.
+  interp_current_ ^= 1;
+  InterpBeginFrame(interp_frames_[interp_current_]);
+  interp_recording_ = true;
+  return true;
+}
+
 }  // namespace rex::graphics
+

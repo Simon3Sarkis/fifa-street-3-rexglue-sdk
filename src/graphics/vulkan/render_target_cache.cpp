@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -56,6 +57,8 @@ REXCVAR_DEFINE_BOOL(vulkan_deferred_resolve_clears, false, "GPU/Vulkan",
                     "with an attachment clear per resolve")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
+REXCVAR_DEFINE_BOOL(vulkan_debug_log_msaa_samples, false, "GPU/Vulkan",
+                    "Research: once a second, log how many render passes of each guest MSAA level ran");
 REXCVAR_DEFINE_BOOL(vulkan_allow_inexact_rt_transfers, false, "GPU/Vulkan",
                     "Allow the host render target path on devices lacking integer sampled-image "
                     "MSAA or UINT transfer format support, degrading render target ownership "
@@ -1570,6 +1573,18 @@ bool VulkanRenderTargetCache::Update(bool is_rasterization_done,
   // Needed even with the fragment shader interlock render backend for passing
   // the sample count to the pipeline cache.
   render_pass_key.msaa_samples = rb_surface_info.msaa_samples;
+  if (REXCVAR_GET(vulkan_debug_log_msaa_samples)) {
+    static auto msaa_log_last = std::chrono::steady_clock::now();
+    static uint32_t msaa_log_counts[4] = {};
+    ++msaa_log_counts[uint32_t(rb_surface_info.msaa_samples) & 3];
+    const auto msaa_log_now = std::chrono::steady_clock::now();
+    if (msaa_log_now - msaa_log_last >= std::chrono::seconds(1)) {
+      REXGPU_INFO("msaa passes/s: 1x {} 2x {} 4x {}", msaa_log_counts[0], msaa_log_counts[1],
+                  msaa_log_counts[2]);
+      msaa_log_counts[0] = msaa_log_counts[1] = msaa_log_counts[2] = msaa_log_counts[3] = 0;
+      msaa_log_last = msaa_log_now;
+    }
+  }
 
   switch (GetPath()) {
     case Path::kHostRenderTargets: {

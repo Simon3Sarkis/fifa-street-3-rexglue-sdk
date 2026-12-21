@@ -363,9 +363,36 @@ class Presenter {
   // returned true. The callback must submit all updating work to the host GPU
   // before successfully returning, and also signal all the GPU synchronization
   // primitives required by the GuestOutputRefreshContext implementation.
+  // present_not_before (steady clock; default = no hold): do not present this output before that
+  // time. The paint is then handed to PresentDelayThread when it is due, so the calling (guest
+  // output) thread does not wait; used for frame interpolation's exact frame, half a guest frame
+  // after the in-between frame.
+  // hold_output (needs SupportsHeldGuestOutput and immediate painting from the guest output
+  // thread): render into a slot of its own, not published to the mailbox; the held image is not
+  // painted until ScheduleHeldGuestOutput(due), when PresentDelayThread paints it on its own.
   bool RefreshGuestOutput(uint32_t frontbuffer_width, uint32_t frontbuffer_height,
                           uint32_t display_aspect_ratio_x, uint32_t display_aspect_ratio_y,
-                          std::function<bool(GuestOutputRefreshContext& context)> refresher);
+                          std::function<bool(GuestOutputRefreshContext& context)> refresher,
+                          std::chrono::steady_clock::time_point present_not_before = {},
+                          bool hold_output = false);
+  // Whether the connection is paintable and the backend has the held output slot (painting from
+  // the guest output thread or from the UI thread): the command processor may capture a frame
+  // into the held slot and present it later with ScheduleHeldGuestOutput.
+  bool CanHoldGuestOutput() const;
+  // The held output was captured before the in-between frame of the same guest frame was replayed
+  // and painted: paint it at `due` (half a guest frame after the in-between present).
+  void ScheduleHeldGuestOutput(std::chrono::steady_clock::time_point due);
+  // Whether the backend has the held output slot (RefreshGuestOutput(..., hold_output = true)).
+  virtual bool SupportsHeldGuestOutput() const { return false; }
+  // Stops PresentDelayThread; call before destroying backend resources the thread may paint with.
+  void StopPresentDelayThread();
+  // Frame interpolation (the GPU's frame_interpolation): n guest outputs per guest frame (1, or 2
+  // with an in-between frame). With 2, frame pacing counts twice the guest rate, and a refresh
+  // waits (up to a refresh or two) until the presenter has taken the output before it, so the
+  // in-between frame is never replaced unseen.
+  void SetGuestOutputsPerFrame(uint32_t n);
+  // The display's refresh rate from the desktop compositor (Windows), 0 if unknown.
+  static double DisplayRefreshHz();
 
   // Guest frame pacing measured at RefreshGuestOutput - one sample per guest
   // swap, independent of how many times the host paints (UI repaints while a
@@ -927,6 +954,12 @@ class Presenter {
   // made.
   bool RequestPaintOrConnectionRecoveryViaWindow(bool force_ui_thread_paint_tick);
 
+  // Deferred guest output paint (RefreshGuestOutput with present_not_before, or a held output
+  // scheduled with ScheduleHeldGuestOutput): waits until the output is due, then paints it on this
+  // thread (paint_mode_ kGuestOutputThreadImmediately) or asks the UI thread to paint it
+  // (kUIThreadOnRequest; mailbox outputs only).
+  void PresentDelayThread();
+
   // Platform-specific function refreshing the monitor the current window
   // surface is on, through the Surface or its Window. A reference to the
   // monitor is held only when a Surface is available, so it's automatically
@@ -994,7 +1027,7 @@ class Presenter {
   //
   // On the other hand, the guest output thread _must_ hold it all the time it's
   // painting, to ensure the mode stays the same while it's painting.
-  std::mutex paint_mode_mutex_;
+  mutable std::mutex paint_mode_mutex_;
   // UI thread: writable, guest output thread: read-only.
   PaintMode paint_mode_ = PaintMode::kNone;
 
@@ -1061,6 +1094,28 @@ class Presenter {
   uint32_t guest_output_mailbox_writable_ = 1;
   std::mutex guest_output_mailbox_producer_wait_mutex_;
   std::condition_variable guest_output_mailbox_producer_wait_condition_;
+  // Steady clock ns; if non-zero, the guest output that is currently the ready one must not be
+  // taken for painting before this time (frame interpolation's exact frame). Written by the
+  // refreshing thread before the ready image is published, read by the consuming thread.
+  std::atomic<int64_t> guest_output_hold_until_ns_{0};
+  // Held guest output (frame interpolation's exact frame captured before the in-between replay):
+  // a slot of its own outside the mailbox, kGuestOutputHeldIndex.
+  static constexpr uint32_t kGuestOutputHeldIndex = kGuestOutputMailboxSize;
+  // Set by PresentDelayThread when the held output is due (painted right away from the guest
+  // output thread, or by the UI thread after a paint request), consumed by ConsumeGuestOutput.
+  std::atomic<bool> guest_output_held_paint_{false};
+  // Deferred paint requests handled by PresentDelayThread.
+  std::mutex present_delay_mutex_;
+  std::condition_variable present_delay_condition_;
+  std::condition_variable guest_output_held_condition_;
+  bool present_delay_pending_ = false;
+  bool present_delay_held_ = false;  // the pending request paints the held output
+  bool present_delay_shutdown_ = false;
+  std::chrono::steady_clock::time_point present_delay_due_{};
+  // Held output state, guarded by present_delay_mutex_.
+  bool guest_output_held_valid_ = false;
+  bool guest_output_held_due_set_ = false;
+  std::thread present_delay_thread_;
   // The guest output images may be consumed by two operations - painting, and
   // capturing to a CPU-side buffer. These two usually never happen in parallel
   // in reality though, as they're usually not even needed both at once in the
@@ -1078,7 +1133,7 @@ class Presenter {
   // happens as part of painting.
   std::mutex guest_output_mailbox_consumer_mutex_;
 
-  std::array<GuestOutputProperties, kGuestOutputMailboxSize> guest_output_properties_;
+  std::array<GuestOutputProperties, kGuestOutputMailboxSize + 1> guest_output_properties_;
   // Accessible only by refreshing, whether the last refresh contained an image
   // rather than being blank.
   bool guest_output_active_last_refresh_ = false;
@@ -1095,6 +1150,8 @@ class Presenter {
   // GetLastGuestOutputPaintRect.
   mutable std::atomic<uint64_t> last_guest_output_paint_rect_{0};
   mutable std::mutex guest_frame_stats_mutex_;
+  // Adds a guest frame to the FPS statistics (guest_frame_stats_mutex_ held).
+  void RecordGuestFrameLocked();
   std::array<std::chrono::steady_clock::time_point, kGuestFrameTimestampCount>
       guest_frame_timestamps_{};
   size_t guest_frame_timestamp_next_ = 0;

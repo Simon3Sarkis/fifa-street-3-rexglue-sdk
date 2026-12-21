@@ -62,6 +62,9 @@ REXCVAR_DEFINE_INT32(present_capture_interval_ms, 0, "UI/Presenter",
                      "(works with the screen locked). 0 = off")
     .range(0, 600000)
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_INT32(present_capture_burst, 0, "UI/Presenter",
+                     "Testing: save the next N presented frames, every one (present_b<n>_<ms>.bmp; needs "
+                     "present_capture_interval_ms set, which enables the copies). Slows those frames");
 
 REXCVAR_DEFINE_BOOL(vulkan_present_separate_queue, true, "UI/Vulkan",
                     "Present from a queue the GPU emulation does not submit to (a second graphics "
@@ -289,6 +292,8 @@ bool VulkanPresenter::PaintContext::Submission::Initialize() {
 }
 
 VulkanPresenter::~VulkanPresenter() {
+  // Stop the deferred/held guest output painter before any Vulkan objects it paints with go away.
+  StopPresentDelayThread();
   // Destroy the swapchain after its images are not used for drawing anymore.
   // This is a confusing part in Vulkan, as vkQueuePresentKHR doesn't signal a
   // fence clearly indicating when it's safe to destroy a swapchain, so we
@@ -2386,6 +2391,8 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
 
   // present_capture_interval_ms (testing): copy this frame out of the swapchain image.
   VkBuffer capture_buffer = VK_NULL_HANDLE;
+  static uint32_t capture_burst_count = 0;
+  uint32_t capture_burst_index = 0;
   VkDeviceMemory capture_memory = VK_NULL_HANDLE;
   const VkExtent2D capture_extent = paint_context_.swapchain_extent;
   const VkFormat capture_format = paint_context_.swapchain_render_pass_format;
@@ -2395,7 +2402,12 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
        capture_format == VK_FORMAT_R8G8B8A8_UNORM || capture_format == VK_FORMAT_R8G8B8A8_SRGB)) {
     static auto next_capture = std::chrono::steady_clock::now();
     const auto now = std::chrono::steady_clock::now();
-    if (now >= next_capture &&
+    const int32_t burst = REXCVAR_GET(present_capture_burst);
+    if (burst > 0) {
+      REXCVAR_SET(present_capture_burst, burst - 1);
+    }
+    capture_burst_index = burst > 0 ? ++capture_burst_count : 0;
+    if ((now >= next_capture || burst > 0) &&
         util::CreateDedicatedAllocationBuffer(
             vulkan_device_,
             VkDeviceSize(4) * capture_extent.width * capture_extent.height,
@@ -2562,7 +2574,9 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
       const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                           std::chrono::steady_clock::now() - capture_start)
                           .count();
-      const auto file = dir / fmt::format("present_{:06}.bmp", ms);
+      const auto file = capture_burst_index
+                            ? dir / fmt::format("present_b{:04}_{:06}.bmp", capture_burst_index, ms)
+                            : dir / fmt::format("present_{:06}.bmp", ms);
       // 24-bit bottom-up BMP.
       const uint32_t row = (w * 3 + 3) & ~3u;
       uint8_t header[54] = {'B', 'M'};

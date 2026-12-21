@@ -63,6 +63,8 @@
 #include <rex/ui/vulkan/presenter.h>
 #include <rex/ui/vulkan/util.h>
 
+REXCVAR_DECLARE(bool, frame_interpolation_frozen_draw_data);
+
 // Legacy backend compatibility aliases for shared readback controls.
 REXCVAR_DEFINE_BOOL(vulkan_offline_ps_inputs_from_vs, false, "GPU/Vulkan",
                     "vulkan_offline_pipelines: a draw's pixel shader reads only the interpolators "
@@ -2734,6 +2736,26 @@ void VulkanCommandProcessor::WriteRegister(uint32_t index, uint32_t value) {
   }
 }
 
+void VulkanCommandProcessor::OnInterpReplay(bool active) {
+  if (shared_memory_) {
+    shared_memory_->SetDrawDataFrozen(active && REXCVAR_GET(frame_interpolation_frozen_draw_data));
+  }
+  // Vertex buffers marked in sync during a replay (with the frame's data) must be requested again by
+  // the next real draw.
+  InvalidateAllVertexBufferResidency();
+}
+
+void VulkanCommandProcessor::OnRegisterFileRestored() {
+  // Frame interpolation restored the register file wholesale: constants, textures and vertex
+  // buffers are bound again from the registers at the next draw.
+  current_constant_buffers_up_to_date_ = 0;
+  if (texture_cache_) {
+    texture_cache_->TextureFetchConstantsWritten(0, 31);
+  }
+  vertex_buffers_in_sync_[0] = 0;
+  vertex_buffers_in_sync_[1] = 0;
+}
+
 void VulkanCommandProcessor::WriteRegistersFromMem(uint32_t start_index, uint32_t* base,
                                                    uint32_t num_registers) {
   if (!num_registers) {
@@ -3762,7 +3784,8 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontb
         // queue, and also need to submit the release barrier.
         EndSubmission(true);
         return true;
-      });
+      },
+      interp_present_not_before_, interp_hold_output_);
 
   // End the frame even if did not present for any reason (the image refresher
   // was not called), to prevent leaking per-frame resources.
@@ -5756,7 +5779,8 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
           vertex_buffers_in_sync_[vfetch_index >> 6] |= vfetch_bit;
           continue;
         }
-        if (!shared_memory_->RequestRange(vfetch_constant.address << 2, vfetch_constant.size << 2)) {
+        if (!shared_memory_->RequestRangeForDraw(vfetch_constant.address << 2,
+                                                 vfetch_constant.size << 2)) {
           REXGPU_ERROR(
               "Failed to request vertex buffer at 0x{:08X} (size {}) in the shared "
               "memory",

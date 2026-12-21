@@ -140,6 +140,9 @@ class CommandProcessor {
   // for instance).
   virtual void IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbuffer_width,
                          uint32_t frontbuffer_height) = 0;
+  // Whether IssueSwap forwards interp_present_not_before_ to the presenter (frame interpolation's
+  // deferred exact present, painted by Presenter::PresentDelayThread when it is due).
+  virtual bool SupportsDeferredPresent() const { return false; }
 
   // May be called not only from the command processor thread when the command
   // processor is paused, and the termination of this function may be explicitly
@@ -217,6 +220,7 @@ class CommandProcessor {
   virtual void OnPrimaryBufferEnd() {}
   void ExecuteIndirectBuffer(uint32_t ptr, uint32_t length);
   bool ExecutePacket(memory::RingBuffer* reader);
+  bool ExecutePacketInner(memory::RingBuffer* reader);
   bool ExecutePacketType0(memory::RingBuffer* reader, uint32_t packet);
   bool ExecutePacketType1(memory::RingBuffer* reader, uint32_t packet);
   bool ExecutePacketType2(memory::RingBuffer* reader, uint32_t packet);
@@ -257,6 +261,102 @@ class CommandProcessor {
   bool ExecutePacketType3_INVALIDATE_STATE(memory::RingBuffer* reader, uint32_t packet,
                                            uint32_t count);
   bool ExecutePacketType3_VIZ_QUERY(memory::RingBuffer* reader, uint32_t packet, uint32_t count);
+
+  // Frame interpolation (frame_interpolation): each frame's packets are recorded (indirect buffers
+  // inlined). At the frame's swap the frame is replayed twice: first with its float constants
+  // blended halfway toward the previous frame's (draws matched by shaders and index buffer), then
+  // exactly, each replay presented. So the game keeps its own frame rate and speed, and the display
+  // gets twice the frames. Side effects (fences, interrupts, waits, memory writes) are skipped in a
+  // replay.
+  struct InterpFrame {
+    std::vector<uint32_t> stream;  // packets as in memory (big-endian)
+    std::vector<uint32_t> regs_start;
+    uint64_t bin_mask_start = 0, bin_select_start = 0;
+    Shader* vs_start = nullptr;
+    Shader* ps_start = nullptr;
+    std::vector<uint16_t> write_reg;  // float constant writes, in order
+    std::vector<uint32_t> write_value;
+    std::vector<uint64_t> draw_key;
+    std::vector<uint64_t> draw_ps;  // pixel shader ucode hash per draw (frame_interpolation_debug_draws)
+    std::vector<uint32_t> draw_writes;  // float constant writes before each draw
+    // Per draw: bit 0 = no color output (depth-only / shadow map pass). Such a pass blends only
+    // its leading skinning matrices: its light / shadow projection constants feed the main pass's
+    // own (blended) shadow lookup, which only matches the shadow map when those stay exact.
+    std::vector<uint8_t> draw_flags;
+    // Vertex data the game rewrites between draws of one frame (the XPS window, NOTES 20 of Top
+    // Spin 3: skid marks): each such upload's bytes as the draw read them, in order.
+    struct Bytes {
+      uint32_t start;
+      std::vector<uint8_t> bytes;
+    };
+    std::vector<Bytes> xps;
+    bool started = false;
+    void Clear() {
+      stream.clear();
+      xps.clear();
+      write_reg.clear();
+      write_value.clear();
+      draw_key.clear();
+      draw_ps.clear();
+      draw_writes.clear();
+      draw_flags.clear();
+      started = false;
+    }
+  };
+  void InterpBeginFrame(InterpFrame& frame);
+  // Values for every float constant write of `cur`, blended by t toward `prev`; returns the share
+  // of cur's draws matched in prev (0 when prev can't be used).
+  float InterpBuildTable(const InterpFrame& prev, const InterpFrame& cur, float t,
+                         std::vector<uint32_t>& table, uint32_t* changed_draws);
+  void InterpReplay(const InterpFrame& frame, const std::vector<uint32_t>* table);
+  // Frame interpolation's constant filter: records float constant writes, or replaces them in a
+  // replay. `base` is big-endian; returns the data to write (base or a scratch copy).
+  uint32_t* InterpFilterRange(uint32_t start_index, uint32_t* base, uint32_t num_registers);
+  uint32_t InterpFilterOne(uint32_t index, uint32_t value);
+  void WriteRegistersFromMemInterp(uint32_t start_index, uint32_t* base, uint32_t num_registers) {
+    WriteRegistersFromMem(start_index, InterpFilterRange(start_index, base, num_registers),
+                          num_registers);
+  }
+  // After the register file was restored wholesale (frame interpolation): the backend's state
+  // derived from register writes is out of date.
+  virtual void OnRegisterFileRestored() {}
+  // Frame interpolation: a replay starts (true) or ends (false).
+  virtual void OnInterpReplay(bool active) {}
+  bool InterpSwap(uint32_t frontbuffer_ptr, uint32_t frontbuffer_width,
+                  uint32_t frontbuffer_height);
+  // Around a backend's upload of rewritten vertex data (the XPS window): recording keeps a copy of
+  // the bytes; a replay puts the recorded bytes in guest memory for the upload and Interp-
+  // XpsAfterUpload puts the live ones back (the upload copies them during the call).
+  void InterpXpsBeforeUpload(uint32_t start, uint32_t length);
+  void InterpXpsAfterUpload();
+  const InterpFrame* interp_replay_frame_ = nullptr;
+  size_t interp_xps_pos_ = 0;
+  uint32_t interp_xps_live_start_ = 0;
+  std::vector<uint8_t> interp_xps_live_;
+
+  InterpFrame interp_frames_[2];
+  uint32_t interp_current_ = 0;
+  bool interp_recording_ = false;
+  bool interp_replaying_ = false;
+  bool interp_presenter_doubled_ = false;  // told the presenter: 2 outputs per frame
+  bool interp_skip_record_ = false;
+  const std::vector<uint32_t>* interp_table_ = nullptr;
+  size_t interp_table_pos_ = 0;
+  std::vector<uint32_t> interp_scratch_;
+  std::vector<uint32_t> interp_table_blend_, interp_table_exact_, interp_regs_end_;
+  double interp_interval_ms_ = 16.67;
+  // The last measured swap-to-swap interval (not smoothed): the game switches between 60 FPS play and
+  // its 30 FPS close-ups, and the exact present's half-frame spacing must follow the new rate at the
+  // first frame (the smoothed EMA would still use the old rate for a few frames and put the exact
+  // present after the next frame's in-between one).
+  double interp_last_delta_ms_ = 16.67;
+  std::chrono::steady_clock::time_point interp_last_swap_{};
+  // frame_interpolation_deferred_present: the time before which the presenter must not paint the
+  // swap being issued (the exact frame), 0/epoch = paint immediately.
+  std::chrono::steady_clock::time_point interp_present_not_before_{};
+  // frame_interpolation_capture_exact: the swap being issued renders into the presenter's held
+  // output (captured until ScheduleHeldGuestOutput) instead of the mailbox.
+  bool interp_hold_output_ = false;
 
   virtual Shader* LoadShader(xenos::ShaderType shader_type, uint32_t guest_address,
                              const uint32_t* host_address, uint32_t dword_count) = 0;
