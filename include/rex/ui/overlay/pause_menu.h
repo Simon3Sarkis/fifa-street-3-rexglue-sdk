@@ -140,6 +140,9 @@ struct PauseMenuExtras {
   std::vector<std::string> hide;
   // The player's settings file, where these rows are saved (the model saves its own).
   std::filesystem::path settings_path;
+  // The settings file the port ships with: what Defaults puts these rows and keys back to. Without
+  // it, or for what it doesn't name, the cvars' built-in defaults.
+  std::filesystem::path defaults_path;
 };
 
 // The SDK's settings (SettingsModel, which must outlive the menu) and the port's own rows.
