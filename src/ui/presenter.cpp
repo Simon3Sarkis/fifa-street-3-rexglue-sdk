@@ -171,7 +171,8 @@ static double DisplayRefreshPeriodUs() {
 // on a display at a whole multiple of 60 Hz, N refreshes per frame, minus half a refresh of
 // tolerance so a frame that is on time is never held one refresh too long.
 static int64_t PacingHoldNs() {
-  if (!REXCVAR_GET(present_frame_pacing) || REXCVAR_GET(present_variable_refresh)) {
+  if (!REXCVAR_GET(present_frame_pacing) || REXCVAR_GET(present_variable_refresh) ||
+      REXCVAR_GET(frame_rate_unlocked)) {
     return 0;
   }
   // Only where presents go out once per refresh (borderless / windowed through the compositor);

@@ -39,6 +39,7 @@ REXCVAR_DECLARE(int32_t, video_mode_width);
 REXCVAR_DECLARE(int32_t, video_mode_height);
 REXCVAR_DECLARE(double, video_mode_refresh_rate);
 REXCVAR_DECLARE(bool, frame_rate_match_display);
+REXCVAR_DECLARE(bool, frame_rate_unlocked);
 REXCVAR_DECLARE(bool, frame_rate_even);
 REXCVAR_DECLARE(std::string, resolution);
 

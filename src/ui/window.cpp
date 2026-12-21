@@ -93,6 +93,13 @@ REXCVAR_DEFINE_BOOL(frame_rate_even, false, "Display",
                     "present_variable_refresh, which makes 60 even")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
+REXCVAR_DEFINE_BOOL(frame_rate_unlocked, false, "Display",
+                    "The game doesn't wait for the vblank: every frame is shown as soon as it is drawn. "
+                    "The game's hooks make it so (only games whose speed follows the clock offer it: "
+                    "game_unlocked_frame_rate); set with frame_rate_match_display, so that the vblank "
+                    "still ticks at the display's rate")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
 REXCVAR_DECLARE(bool, present_variable_refresh);
 
 namespace rex {
