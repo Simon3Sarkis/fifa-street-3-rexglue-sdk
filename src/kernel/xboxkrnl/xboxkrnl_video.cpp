@@ -43,6 +43,9 @@ REXCVAR_DEFINE_BOOL(guest_swap_limit_follows_refresh, false, "GPU",
                     "guest_swap_limit_hz is at least video_mode_refresh_rate, so a game capped at the "
                     "console's 60 swaps a second runs at a higher frame rate the player picks (GRAW: the "
                     "front end's cap; 120 / 144 FPS in the campaign). Off: the cap as set");
+REXCVAR_DEFINE_BOOL(guest_swap_limit_when_unlocked, false, "GPU",
+                    "With frame_rate_unlocked the cap still holds, at video_mode_refresh_rate (240): for "
+                    "a program that only shows menus and would draw thousands of them a second");
 
 namespace {
 // Display gamma type: 0 - linear, 1 - sRGB (CRT), 2 - BT.709 (HDTV), 3 - power
@@ -468,7 +471,11 @@ void LimitGuestSwapRate() {
   if (hz <= 0.0) {
     return;
   }
-  if (REXCVAR_GET(guest_swap_limit_follows_refresh)) {
+  const bool unlocked = REXCVAR_GET(frame_rate_unlocked);
+  if (unlocked && !REXCVAR_GET(guest_swap_limit_when_unlocked)) {
+    return;
+  }
+  if (unlocked || REXCVAR_GET(guest_swap_limit_follows_refresh)) {
     hz = std::max(hz, REXCVAR_GET(video_mode_refresh_rate));
   }
   using clock = std::chrono::steady_clock;

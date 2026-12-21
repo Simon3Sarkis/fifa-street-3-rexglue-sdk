@@ -93,6 +93,12 @@ REXCVAR_DEFINE_BOOL(frame_rate_even, false, "Display",
                     "present_variable_refresh, which makes 60 even")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
+REXCVAR_DEFINE_BOOL(frame_rate_unlocked, false, "Display",
+                    "No frame rate limit: the guest swap cap (guest_swap_limit_hz) is off and the guest "
+                    "vblank runs at 240 Hz, its highest rate. Real frames only. For games that keep "
+                    "their speed at any frame rate")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+
 REXCVAR_DECLARE(bool, present_variable_refresh);
 
 namespace rex {
@@ -147,6 +153,11 @@ bool FrameRateIsAutomatic() {
 }
 
 void ResolveFrameRateForDisplay() {
+  if (REXCVAR_GET(frame_rate_unlocked)) {
+    REXCVAR_SET(video_mode_refresh_rate, 240.0);
+    REXLOG_INFO("Frame rate: unlocked");
+    return;
+  }
   const double hz = GameDisplayRefreshHz();
   if (hz <= 0.0) {
     return;

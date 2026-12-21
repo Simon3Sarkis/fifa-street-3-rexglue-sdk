@@ -95,6 +95,11 @@ constexpr ResolutionPreset kResolutions[] = {
 constexpr int kFirstLowEndResolution = 2;
 constexpr int kMaxRenderScale = 4;
 constexpr int kAutomaticFrameRate = -1;
+constexpr int kUnlockedFrameRate = 100000;  // sorts last
+// video_mode_refresh_rate for a Frame rate choice (Unlocked: raised to 240 when it is applied).
+constexpr int FixedFrameRate(int choice) {
+  return choice > 0 && choice != kUnlockedFrameRate ? choice : 60;
+}
 
 // The game's render size for a resolution preset at a picture shape, as the game's aspect hook
 // computes it (FIFA Street 3: the width follows a wider shape, the height a taller one), times the
@@ -579,6 +584,9 @@ void SettingsModel::LoadFromSettings() {
                          : frame_rate_ == 60 && Setting<bool>("frame_rate_even"))) {
     frame_rate_ = kAutomaticFrameRate;
   }
+  if (Setting<bool>("frame_rate_unlocked")) {
+    frame_rate_ = kUnlockedFrameRate;
+  }
   has_smooth_pacing_ = rex::cvar::GetFlagInfo("smooth_frame_pacing") != nullptr;
   if (has_smooth_pacing_) {
     smooth_pacing_index_ = Setting<bool>("smooth_frame_pacing") ? 1 : 0;
@@ -731,7 +739,7 @@ void SettingsModel::LoadDefaults() {
       "fullscreen", "fullscreen_mode", "fullscreen_refresh_rate",
       "vulkan_allow_present_mode_immediate", "button_pictures", "aspect_ratio",
       "video_mode_refresh_rate", "frame_rate_match_display", "frame_rate_even",
-      "async_shader_compilation", "resolution", "render_height", "draw_resolution_scale_x",
+      "frame_rate_unlocked", "async_shader_compilation", "resolution", "render_height", "draw_resolution_scale_x",
       "hid_dualsense_hd_haptics", "audio_force_stereo"};
   names.insert(names.end(), kLiveCvars.begin(), kLiveCvars.end());
   for (std::string_view name : names) {
@@ -1045,6 +1053,7 @@ void SettingsModel::SaveForNextStart() {
   if (!config_.update_check_cvar.empty()) {
     live.push_back(config_.update_check_cvar);
   }
+  live.insert(live.end(), config_.extra_cvars.begin(), config_.extra_cvars.end());
   rex::cvar::SaveConfigValues(config_.settings_path, live);
   toml::table table;
   try {
@@ -1080,7 +1089,8 @@ void SettingsModel::SaveForNextStart() {
   table.insert_or_assign("draw_resolution_scale_y", int64_t(scale));
   table.insert_or_assign("frame_rate_match_display", frame_rate_ == 0);
   table.insert_or_assign("frame_rate_even", frame_rate_ == kAutomaticFrameRate);
-  table.insert_or_assign("video_mode_refresh_rate", double(frame_rate_ > 0 ? frame_rate_ : 60));
+  table.insert_or_assign("frame_rate_unlocked", frame_rate_ == kUnlockedFrameRate);
+  table.insert_or_assign("video_mode_refresh_rate", double(FixedFrameRate(frame_rate_)));
   table.insert_or_assign("async_shader_compilation", async_shaders_index_ == 1);
   if (has_controls_) {
     table.insert_or_assign("hid_dualsense_hd_haptics", hd_haptics_index_ == 1);
@@ -1145,8 +1155,9 @@ void SettingsModel::SaveAll() {
   rex::cvar::SetFlagByName("frame_rate_match_display", frame_rate_ == 0 ? "true" : "false");
   rex::cvar::SetFlagByName("frame_rate_even",
                            frame_rate_ == kAutomaticFrameRate ? "true" : "false");
-  rex::cvar::SetFlagByName("video_mode_refresh_rate",
-                           std::to_string(frame_rate_ > 0 ? frame_rate_ : 60));
+  rex::cvar::SetFlagByName("frame_rate_unlocked",
+                           frame_rate_ == kUnlockedFrameRate ? "true" : "false");
+  rex::cvar::SetFlagByName("video_mode_refresh_rate", std::to_string(FixedFrameRate(frame_rate_)));
   rex::cvar::SetFlagByName("async_shader_compilation", async_shaders_index_ ? "true" : "false");
   if (has_button_pictures_) {
     rex::cvar::SetFlagByName("button_pictures", kButtonPictures[button_pictures_index_].value);
@@ -1171,6 +1182,7 @@ void SettingsModel::SaveAll() {
                                            "video_mode_refresh_rate",
                                            "frame_rate_match_display",
                                            "frame_rate_even",
+                                           "frame_rate_unlocked",
                                            "async_shader_compilation",
                                            "audio_force_stereo"};
     if (has_controls_) {
@@ -1192,6 +1204,7 @@ void SettingsModel::SaveAll() {
     if (!config_.update_check_cvar.empty()) {
       names.push_back(config_.update_check_cvar);
     }
+    names.insert(names.end(), config_.extra_cvars.begin(), config_.extra_cvars.end());
     rex::cvar::SaveConfigValues(config_.settings_path, names);
   }
   if (vsync_changed && window_) {
@@ -1459,7 +1472,7 @@ std::vector<SettingsModel::ResolutionOption> SettingsModel::ResolutionOptions() 
 }
 
 std::vector<int> SettingsModel::FrameRates() const {
-  std::vector<int> rates = {kAutomaticFrameRate, 0, 60, 120, 144, 165, 240};
+  std::vector<int> rates = {kAutomaticFrameRate, 0, 60, 120, 144, 165, 240, kUnlockedFrameRate};
   // The display's own rate and its whole fractions: every frame stays up for the same number of
   // refreshes (60 FPS on a 144 Hz display alternates between 2 and 3).
   const float hz = displays_.empty() ? 0.0f : displays_[display_index_].refresh_hz;
@@ -1489,6 +1502,9 @@ int SettingsModel::DisplayHz() const {
 std::string SettingsModel::FrameRateLabel(int rate) const {
   if (rate == 60) {
     return "60 FPS (Recommended)";  // the console's rate (games where 60 isn't right hide the row)
+  }
+  if (rate == kUnlockedFrameRate) {
+    return "Unlocked";
   }
   if (rate > 0) {
     return fmt::format("{} FPS", rate);
@@ -1824,13 +1840,16 @@ void SettingsModel::ApplyNow() {
   {
     const bool match = frame_rate_ == 0;
     const bool even = frame_rate_ == kAutomaticFrameRate;
-    const double rate = frame_rate_ > 0 ? double(frame_rate_) : 60.0;
+    const bool unlocked = frame_rate_ == kUnlockedFrameRate;
+    const double rate = unlocked ? 240.0 : double(FixedFrameRate(frame_rate_));
     if (rex::cvar::Query<bool>("frame_rate_match_display") != match ||
         rex::cvar::Query<bool>("frame_rate_even") != even ||
+        rex::cvar::Query<bool>("frame_rate_unlocked") != unlocked ||
         (!match && !even &&
          std::abs(rex::cvar::Query<double>("video_mode_refresh_rate") - rate) > 0.01)) {
       rex::cvar::SetFlagByName("frame_rate_match_display", match ? "true" : "false");
       rex::cvar::SetFlagByName("frame_rate_even", even ? "true" : "false");
+      rex::cvar::SetFlagByName("frame_rate_unlocked", unlocked ? "true" : "false");
       rex::cvar::SetFlagByName("video_mode_refresh_rate", fmt::format("{}", rate));
       ResolveFrameRateForDisplay();
       REXLOG_INFO("Options: frame rate {:.2f} FPS applied now",
@@ -2481,6 +2500,8 @@ void LauncherDialog::OnDraw(ImGuiIO& io) {
         tip = "60 as on the console if your display can show that evenly. If not, the nearest rate "
               "above it that it can: 72 on a 144 Hz display, 82.5 on 165 Hz. The game keeps its "
               "normal speed.";
+      } else if (rate == kUnlockedFrameRate) {
+        tip = "As many frames as the PC can draw, with no limit. The game keeps its normal speed.";
       } else if (rate == 0) {
         tip = "Your display's own rate, found at each start (up to 240). Smoothest when the PC "
               "keeps up; when it can't, the frame rate drops and the motion stays even.";

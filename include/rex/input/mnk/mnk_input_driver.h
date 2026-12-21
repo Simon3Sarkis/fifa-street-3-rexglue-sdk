@@ -31,6 +31,14 @@ bool IsMouseLookActive();
 /// this sets mnk_mouse_to_stick = false so the mouse doesn't also move the right stick.
 bool TakeMouseLook(float* dx, float* dy);
 
+/// Direct mouse aim, for a camera hook that runs every frame: as TakeMouseLook, and while it keeps being
+/// called the mouse doesn't move the right stick (mnk_mouse_to_stick can stay on for everything else). The
+/// first call after a pause drops what was gathered meanwhile. With mnk_click_aim, the frame a left click is
+/// played in gets only the movement up to the click; the rest comes with the next call.
+bool TakeMouseLookDirect(float* dx, float* dy);
+/// True while a camera hook takes the mouse (called within the last 250 ms).
+bool IsMouseLookDirect();
+
 /// Tests (input scripts' `look` command): raw mouse motion for TakeMouseLook, as if captured.
 void InjectMouseLook(float dx, float dy);
 

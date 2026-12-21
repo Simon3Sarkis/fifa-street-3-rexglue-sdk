@@ -44,6 +44,7 @@ class SettingsModel {
     // That row's label and help line; empty = the built-in ones.
     std::string aspect_label;
     std::string aspect_help;
+    std::vector<std::string> extra_cvars;  // the game's own settings, saved with the rest
   };
   // One setting for a game's own menu: short texts, its choices and the current one.
   struct Row {
