@@ -540,6 +540,13 @@ void Window::SetTextInputActive(bool active) {
   }
 }
 
+void Window::SetMenuCursor(MenuCursorStyle style) {
+  menu_cursor_ = std::move(style);
+  if (CanApplyState()) {
+    ApplyNewMenuCursor();
+  }
+}
+
 void Window::SetCursorVisibility(CursorVisibility new_cursor_visibility) {
   if (cursor_visibility_ == new_cursor_visibility) {
     return;
