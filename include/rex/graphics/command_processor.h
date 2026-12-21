@@ -279,6 +279,7 @@ class CommandProcessor {
     std::vector<uint16_t> write_reg;  // float constant writes, in order
     std::vector<uint32_t> write_value;
     std::vector<uint64_t> draw_key;
+    std::vector<uint64_t> draw_ps;  // pixel shader ucode hash per draw (frame_interpolation_debug_draws)
     std::vector<uint32_t> draw_writes;  // float constant writes before each draw
     // Vertex data the game rewrites between draws of one frame (the XPS window, NOTES 20 of Top
     // Spin 3: skid marks): each such upload's bytes as the draw read them, in order.
@@ -294,6 +295,7 @@ class CommandProcessor {
       write_reg.clear();
       write_value.clear();
       draw_key.clear();
+      draw_ps.clear();
       draw_writes.clear();
       started = false;
     }
@@ -340,6 +342,11 @@ class CommandProcessor {
   std::vector<uint32_t> interp_scratch_;
   std::vector<uint32_t> interp_table_blend_, interp_table_exact_, interp_regs_end_;
   double interp_interval_ms_ = 16.67;
+  // The last measured swap-to-swap interval (not smoothed): the game switches between 60 FPS play and
+  // its 30 FPS close-ups, and the exact present's half-frame spacing must follow the new rate at the
+  // first frame (the smoothed EMA would still use the old rate for a few frames and put the exact
+  // present after the next frame's in-between one).
+  double interp_last_delta_ms_ = 16.67;
   std::chrono::steady_clock::time_point interp_last_swap_{};
   // frame_interpolation_deferred_present: the time before which the presenter must not paint the
   // swap being issued (the exact frame), 0/epoch = paint immediately.

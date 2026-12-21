@@ -256,6 +256,11 @@ class LauncherDialog final : public ImGuiDialog, public SettingsModel {
     std::vector<std::string> aspect_values;
     std::string aspect_label;
     std::string aspect_help;
+    // In-game menu only: games that have their own Frame rate (e.g. a smoothed frame option instead
+    // of the video mode's rate, which would play them fast) or Anti-aliasing row leave the
+    // launcher's out of the in-game overlay.
+    bool hide_frame_rate = false;
+    bool hide_anti_aliasing = false;
   };
   using CheckGameCallback = std::function<GameCheck(const std::filesystem::path&)>;
   using PlayCallback = std::function<void(const std::filesystem::path& game_path)>;

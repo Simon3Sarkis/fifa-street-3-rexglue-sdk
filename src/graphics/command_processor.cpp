@@ -98,6 +98,10 @@ REXCVAR_DEFINE_BOOL(frame_interpolation_capture_exact, true, "GPU",
                     "-> 32% and 127 -> 96 W with 120 smoothed). Needs the deferred present and a "
                     "presenter that can paint the held output (Vulkan); otherwise the exact frame is "
                     "replayed as before");
+REXCVAR_DEFINE_INT32(frame_interpolation_debug_draws, 0, "GPU/Debug",
+                     "Research: log the constant changes of the next N draws of the frame being blended "
+                     "(matched draws only): register, previous and current value")
+    .range(0, 100000);
 REXCVAR_DEFINE_INT32(frame_interpolation_log, 0, "GPU/Debug",
                      "Frame interpolation: log the next N frames (draws, matches, blended constants, times)");
 
@@ -1906,6 +1910,7 @@ bool CommandProcessor::ExecutePacketType3Draw(memory::RingBuffer* reader, uint32
                (uint64_t(vgt_draw_initiator.num_indices) << 4) ^ uint64_t(vgt_draw_initiator.prim_type);
         InterpFrame& frame = interp_frames_[interp_current_];
         frame.draw_key.push_back(key);
+        frame.draw_ps.push_back(active_pixel_shader_ ? active_pixel_shader_->ucode_data_hash() : 0);
         frame.draw_writes.push_back(uint32_t(frame.write_value.size()));
       }
       bool major_mode_explicit =
@@ -2269,6 +2274,35 @@ float CommandProcessor::InterpBuildTable(const InterpFrame& prev, const InterpFr
         jumped = true;
       }
     }
+    if (int32_t left = REXCVAR_GET(frame_interpolation_debug_draws); left > 0) {
+      REXCVAR_SET(frame_interpolation_debug_draws, left - 1);
+      uint32_t changed = 0;
+      float max_rel = 0.0f;
+      std::string detail, worst;
+      uint32_t worst_reg = 0;
+      float worst_a = 0.0f, worst_b = 0.0f;
+      for (uint32_t w = c0; w < c1; ++w) {
+        const float a = InterpAsFloat(prev.write_value[p0 + (w - c0)]);
+        const float b = InterpAsFloat(cur.write_value[w]);
+        if (a != b) {
+          ++changed;
+          const float rel = std::fabs(b - a) / std::max({std::fabs(a), std::fabs(b), 1.0f});
+          if (rel > max_rel) {
+            max_rel = rel;
+            worst_reg = uint32_t(cur.write_reg[w]) + kInterpFloatFirst;
+            worst_a = a;
+            worst_b = b;
+          }
+          if (changed <= 8) {
+            detail += fmt::format(" r{:03X}({:g}->{:g})", uint32_t(cur.write_reg[w]) + kInterpFloatFirst,
+                                  a, b);
+          }
+        }
+      }
+      REXGPU_INFO("[interp draw] {} ps {:016X} writes {} changed {} maxrel {:.3} jumped {} worst r{:03X}({:g}->{:g}):{}",
+                  d, d < cur.draw_ps.size() ? cur.draw_ps[d] : uint64_t(0), c1 - c0, changed, max_rel,
+                  jumped, worst_reg, worst_a, worst_b, detail);
+    }
     if (jumped) {
       ++*changed_draws;
       continue;
@@ -2359,6 +2393,7 @@ bool CommandProcessor::InterpSwap(uint32_t frontbuffer_ptr, uint32_t frontbuffer
     const double ms = std::chrono::duration<double, std::milli>(now - interp_last_swap_).count();
     if (ms > 4.0 && ms < 50.0) {
       interp_interval_ms_ += (ms - interp_interval_ms_) * 0.1;
+      interp_last_delta_ms_ = ms;
     }
   }
   interp_last_swap_ = now;
@@ -2435,7 +2470,8 @@ bool CommandProcessor::InterpSwap(uint32_t frontbuffer_ptr, uint32_t frontbuffer
         t1 = std::chrono::steady_clock::now();
         const double guest_ms =
             1000.0 / std::clamp(REXCVAR_GET(video_mode_refresh_rate), 24.0, 240.0);
-        const double frames = std::clamp(std::round(interp_interval_ms_ / guest_ms), 1.0, 4.0);
+        const double frames =
+            std::clamp(std::round(interp_last_delta_ms_ / guest_ms), 1.0, 4.0);
         const auto half = std::chrono::microseconds(int64_t(0.5 * frames * guest_ms * 1000.0));
         presenter->ScheduleHeldGuestOutput(t1 + half);
         t2 = t1;
@@ -2460,7 +2496,8 @@ bool CommandProcessor::InterpSwap(uint32_t frontbuffer_ptr, uint32_t frontbuffer
           // 11 ms + 11 ms).
           const double guest_ms =
               1000.0 / std::clamp(REXCVAR_GET(video_mode_refresh_rate), 24.0, 240.0);
-          const double frames = std::clamp(std::round(interp_interval_ms_ / guest_ms), 1.0, 4.0);
+          const double frames =
+              std::clamp(std::round(interp_last_delta_ms_ / guest_ms), 1.0, 4.0);
           const auto half = std::chrono::microseconds(int64_t(0.5 * frames * guest_ms * 1000.0));
           deadline = std::max(t2, t1 + half);
         }

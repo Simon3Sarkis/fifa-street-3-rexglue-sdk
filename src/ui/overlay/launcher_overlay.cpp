@@ -2460,13 +2460,15 @@ void LauncherDialog::OnDraw(ImGuiIO& io) {
       ApplyLive();
     }
 
-    row_label("Anti-aliasing", Applies::kNow);
-    if (DrawCombo("##fxaa", fxaa_index_,
-                  {{"Off (original)", "The game's own picture."},
-                   {"FXAA", "Smooths jagged edges, slightly softer picture."},
-                   {"FXAA (extreme)", "Stronger smoothing, softer still."}},
-                  true, field_w)) {
-      ApplyLive();
+    if (!options_.hide_anti_aliasing) {
+      row_label("Anti-aliasing", Applies::kNow);
+      if (DrawCombo("##fxaa", fxaa_index_,
+                    {{"Off (original)", "The game's own picture."},
+                     {"FXAA", "Smooths jagged edges, slightly softer picture."},
+                     {"FXAA (extreme)", "Stronger smoothing, softer still."}},
+                    true, field_w)) {
+        ApplyLive();
+      }
     }
 
   } else if (tab_ == 2) {
@@ -2506,9 +2508,11 @@ void LauncherDialog::OnDraw(ImGuiIO& io) {
       frame_rates.push_back({std::move(label), std::move(tip)});
     }
     int rate_index = FrameRateIndex();
-    row_label("Frame rate", Applies::kRestart);
-    if (DrawCombo("##framerate", rate_index, frame_rates, true, field_w)) {
-      frame_rate_ = rates[rate_index];
+    if (!options_.hide_frame_rate) {
+      row_label("Frame rate", Applies::kRestart);
+      if (DrawCombo("##framerate", rate_index, frame_rates, true, field_w)) {
+        frame_rate_ = rates[rate_index];
+      }
     }
     if (has_smooth_pacing_) {
       row_label("Frame pacing", Applies::kNow);
