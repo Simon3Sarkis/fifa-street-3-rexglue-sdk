@@ -24,6 +24,8 @@
 #include <rex/ui/immediate_drawer.h>
 #include <rex/ui/overlay/perf_overlay.h>
 
+#include "text_utf8.h"
+
 namespace rex::ui {
 
 namespace perf_overlay {
@@ -72,12 +74,9 @@ bool RasterizeFont(const Font& font, float pixel_size, Font& out, bool latin = f
 // A bitmap font drawn `factor` times bigger with its edges kept sharp, for screens far larger than
 // it was made for.
 Font EnlargeBitmapFont(const Font& font, int factor);
-
-// The next UTF-8 character of `text` from byte `i`, which moves past it.
-uint32_t NextCodepoint(std::string_view text, size_t& i);
-
-// ASCII and accented Latin-1 letters in capitals.
-std::string Upper(std::string text, bool upper);
+// A bitmap font drawn smaller (`scale` below 1): every pixel is the average of the ones it covers,
+// so small text stays clean where the drawing's bilinear filter would skip pixels.
+Font ShrinkBitmapFont(const Font& font, float scale);
 
 struct TextFont {
   const GlyphSet* set = nullptr;  // nullptr: plain font only
@@ -87,6 +86,8 @@ struct TextFont {
   // from it sit on the game font's line (the performance overlay leaves them as they are).
   float plain_scale = 1.0f;
   float plain_shift = 0.0f;
+  // Every letter starts on a whole pixel: sharper, for sets drawn at exactly `size`.
+  bool whole_pixels = false;
 
   // The degree sign is drawn as a ring sized from the digits (game fonts often have none, or a
   // small one with a wide advance): its top at the digits' top, its diameter a third of their

@@ -448,36 +448,74 @@ Font EnlargeBitmapFont(const Font& font, int factor) {
   return out;
 }
 
-uint32_t NextCodepoint(std::string_view text, size_t& i) {
-  const auto c = uint8_t(text[i++]);
-  if (c < 0x80) {
-    return c;
+Font ShrinkBitmapFont(const Font& font, float scale) {
+  Font out;
+  out.name = font.name;
+  out.pixel_size = font.pixel_size * scale;
+  out.glyphs = font.glyphs;
+  // Placed first: each glyph's box grows to whole pixels of the new size.
+  const int width = std::max(256, int(std::ceil(float(font.atlas_width) * scale)));
+  int x = 1, y = 1, row = 0;
+  for (Font::Glyph& g : out.glyphs) {
+    const float x0 = g.offset_x * scale, y0 = g.offset_y * scale;
+    const float x1 = x0 + float(g.width) * scale, y1 = y0 + float(g.height) * scale;
+    g.advance *= scale;
+    if (g.width <= 0 || g.height <= 0) {
+      continue;
+    }
+    g.offset_x = std::floor(x0);
+    g.offset_y = std::floor(y0);
+    g.width = std::min(int(std::ceil(x1) - g.offset_x), width - 2);
+    g.height = int(std::ceil(y1) - g.offset_y);
+    if (x + g.width + 1 > width) {
+      x = 1;
+      y += row + 1;
+      row = 0;
+    }
+    g.x = x;
+    g.y = y;
+    x += g.width + 1;
+    row = std::max(row, g.height);
   }
-  int extra = c >= 0xF0 ? 3 : c >= 0xE0 ? 2 : c >= 0xC0 ? 1 : 0;
-  uint32_t cp = c & (0x3F >> extra);
-  while (extra-- > 0 && i < text.size()) {
-    cp = (cp << 6) | (uint8_t(text[i++]) & 0x3F);
-  }
-  return cp;
-}
-
-std::string Upper(std::string text, bool upper) {
-  if (!upper) {
-    return text;
-  }
-  for (size_t i = 0; i < text.size(); ++i) {
-    char& c = text[i];
-    if (c >= 'a' && c <= 'z') {
-      c = char(c - 'a' + 'A');
-    } else if (uint8_t(c) == 0xC3 && i + 1 < text.size()) {
-      // U+00E0..U+00FE but the division sign: 0x20 below in UTF-8's second byte.
-      const uint8_t next = uint8_t(text[++i]);
-      if (next >= 0xA0 && next <= 0xBE && next != 0xB7) {
-        text[i] = char(next - 0x20);
+  out.atlas_width = width;
+  out.atlas_height = y + row + 1;
+  out.atlas.assign(size_t(width) * out.atlas_height, 0);
+  // How much of the old pixels [first, first + count) the new pixel from `from` covers, in `parts`.
+  auto cover = [&](float from, int limit, int& first, std::vector<float>& parts) {
+    const float to = from + 1.0f / scale;
+    first = std::max(0, int(std::floor(from)));
+    parts.clear();
+    for (int i = first; i < limit && float(i) < to; ++i) {
+      parts.push_back((std::min(to, float(i + 1)) - std::max(from, float(i))) * scale);
+    }
+  };
+  std::vector<float> across, down;
+  for (size_t i = 0; i < out.glyphs.size(); ++i) {
+    const Font::Glyph& g = out.glyphs[i];
+    const Font::Glyph& from = font.glyphs[i];
+    if (g.width <= 0 || g.height <= 0) {
+      continue;
+    }
+    for (int py = 0; py < g.height; ++py) {
+      int first_y = 0;
+      cover((g.offset_y + float(py)) / scale - from.offset_y, from.height, first_y, down);
+      for (int px = 0; px < g.width; ++px) {
+        int first_x = 0;
+        cover((g.offset_x + float(px)) / scale - from.offset_x, from.width, first_x, across);
+        float v = 0.0f;
+        for (size_t b = 0; b < down.size(); ++b) {
+          const uint8_t* src = font.atlas.data() +
+                               size_t(from.y + first_y + int(b)) * font.atlas_width + from.x +
+                               first_x;
+          for (size_t a = 0; a < across.size(); ++a) {
+            v += down[b] * across[a] * float(src[a]);
+          }
+        }
+        out.atlas[size_t(g.y + py) * width + g.x + px] = uint8_t(std::min(255.0f, v + 0.5f));
       }
     }
   }
-  return text;
+  return out;
 }
 
 TextFont::Degree TextFont::DegreeMetrics() const {
@@ -556,7 +594,10 @@ void TextFont::Draw(ImDrawList* list, float x, float y, ImU32 color, std::string
         const Font::Glyph& g = it->second;
         const float k = size / set->pixel_size;
         if (g.width > 0 && g.height > 0) {
-          const ImVec2 p0(x + g.offset_x * k, y + g.offset_y * k);
+          ImVec2 p0(x + g.offset_x * k, y + g.offset_y * k);
+          if (whole_pixels) {
+            p0 = ImVec2(std::round(p0.x), std::round(p0.y));
+          }
           const ImVec2 p1(p0.x + g.width * k, p0.y + g.height * k);
           list->AddImage(reinterpret_cast<ImTextureID>(set->texture.get()), p0, p1,
                          ImVec2(g.x / set->width, g.y / set->height),
