@@ -33,6 +33,10 @@ set(REXUI_OVERLAY_SOURCES
     overlay/console_overlay.cpp
     overlay/fps_overlay.cpp
     overlay/overlay_text.cpp
+    overlay/pause_menu.cpp
+    overlay/pause_menu_draw.cpp
+    overlay/pause_menu_settings.cpp
+    overlay/pause_menu_state.cpp
     overlay/quit_overlay.cpp
     overlay/acquire_wizard_overlay.cpp
     overlay/install_wizard_overlay.cpp
