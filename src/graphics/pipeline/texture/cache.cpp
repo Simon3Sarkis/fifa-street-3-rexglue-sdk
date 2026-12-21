@@ -33,6 +33,8 @@
 #include <rex/perf/counter.h>
 #include <rex/system/xmemory.h>
 
+REXCVAR_DECLARE(int32_t, vulkan_debug_log_team_profile_background_draws_remaining);
+
 REXCVAR_DEFINE_INT32(texture_cache_memory_limit_render_to_texture, 128, "GPU",
                      "Texture cache memory limit for render-to-texture (MB)")
     .range(1, 256)
@@ -832,11 +834,11 @@ bool TextureCache::DebugIsTeamProfileBackgroundTexture(const Texture& texture) c
   // Identifying the texture requires hashing up to 32 KB of guest memory, and
   // candidate keys (128x256 DXT4_5) can be bound across many draws per frame.
   // Never pay that cost unless one of the team-profile-background debug logs
-  // is armed. The draws cvar is defined in the Vulkan command processor, so it
-  // is read through the registry rather than REXCVAR_GET.
+  // is armed. The draws cvar is defined in the Vulkan command processor (same library): declared
+  // above and read directly, as a registry lookup by name here ran for every candidate binding.
   if (REXCVAR_GET(vulkan_debug_log_team_profile_background_candidates_remaining) <= 0 &&
       REXCVAR_GET(vulkan_debug_log_team_profile_background_bindings_remaining) <= 0 &&
-      rex::cvar::Query<int32_t>("vulkan_debug_log_team_profile_background_draws_remaining") <= 0) {
+      REXCVAR_GET(vulkan_debug_log_team_profile_background_draws_remaining) <= 0) {
     return false;
   }
   const uint8_t* data = shared_memory().DebugTranslatePhysical(key.base_page << 12);

@@ -220,10 +220,16 @@ REXCVAR_DEFINE_BOOL(vulkan_memexport_barrier_elision, false, "GPU/Vulkan",
 REXCVAR_DEFINE_INT32(debug_log_barrier_pass_ends_remaining, 0, "GPU/Debug",
                      "Log this many render pass ends caused by barriers other than shared memory "
                      "ones (buffers, image layouts and access masks)");
-REXCVAR_DEFINE_BOOL(gpu_skip_unchanged_fetch_constant_writes, false, "GPU/Vulkan",
-                    "Don't invalidate texture bindings, the fetch constant buffer and vertex buffer "
-                    "residency when the guest rewrites a fetch constant with the value it already "
-                    "has")
+REXCVAR_DEFINE_BOOL(gpu_skip_unchanged_fetch_constant_writes, true, "GPU/Vulkan",
+                    "Don't invalidate texture bindings and the fetch constant buffer when the "
+                    "guest rewrites a fetch constant with the value it already has (vertex buffer "
+                    "residency is still invalidated so in-place vertex updates are checked)")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(gpu_fast_state_register_writes, true, "GPU/Vulkan",
+                    "Store runs and single writes of plain state registers (not shader float, bool, "
+                    "loop or fetch constants, and not the scratch, COHER or gamma ramp LUT registers) "
+                    "straight into the register file, instead of through the per-register checks in "
+                    "CommandProcessor::WriteRegister")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_INT32(debug_log_frame_timing, 0, "GPU/Debug",
                      "Log this many frames' timing: '[frame cpu]' (swap interval, command processor "
@@ -252,17 +258,17 @@ REXCVAR_DEFINE_BOOL(vulkan_skip_inert_no_pixel_draws, false, "GPU/Vulkan",
                     "occlusion side effects")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
-REXCVAR_DEFINE_BOOL(vulkan_reuse_transient_texture_descriptors, false, "GPU/Vulkan",
+REXCVAR_DEFINE_BOOL(vulkan_reuse_transient_texture_descriptors, true, "GPU/Vulkan",
                     "Reuse texture/sampler descriptor sets within a frame when the bindings are "
                     "unchanged instead of allocating and writing new ones for every draw")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
-REXCVAR_DEFINE_BOOL(vulkan_push_constants_descriptors, false, "GPU/Vulkan",
+REXCVAR_DEFINE_BOOL(vulkan_push_constants_descriptors, true, "GPU/Vulkan",
                     "Use VK_KHR_push_descriptor for the guest constant buffer descriptor set "
                     "instead of allocating and writing a transient descriptor set whenever "
                     "constants change (requires driver support; applied at startup)");
 
-REXCVAR_DEFINE_BOOL(vulkan_reuse_unchanged_draw_bindings, false, "GPU/Vulkan",
+REXCVAR_DEFINE_BOOL(vulkan_reuse_unchanged_draw_bindings, true, "GPU/Vulkan",
                     "Skip the per-draw sampler cache walks and texture descriptor "
                     "gathering/hashing entirely when the previous draw in the same submission "
                     "used the same shaders with identical sampler parameters and texture "
@@ -2660,7 +2666,45 @@ void VulkanCommandProcessor::ShutdownContext() {
   CommandProcessor::ShutdownContext();
 }
 
+namespace {
+// Registers whose writes are plain stores into the register file: no shader/fetch constant buffer
+// invalidation, no scratch writeback, no gamma ramp LUT sequence and no out-of-range storage.
+inline bool IsPlainStateRegisterIndex(uint32_t index) {
+  if (index >= RegisterFile::kRegisterCount) {
+    return false;
+  }
+  if (index >= XE_GPU_REG_SHADER_CONSTANT_000_X && index <= XE_GPU_REG_SHADER_CONSTANT_511_W) {
+    return false;
+  }
+  if (index >= XE_GPU_REG_SHADER_CONSTANT_BOOL_000_031 &&
+      index <= XE_GPU_REG_SHADER_CONSTANT_LOOP_31) {
+    return false;
+  }
+  if (index >= XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0 &&
+      index <= XE_GPU_REG_SHADER_CONSTANT_FETCH_31_5) {
+    return false;
+  }
+  if (index >= XE_GPU_REG_SCRATCH_REG0 && index <= XE_GPU_REG_SCRATCH_REG7) {
+    return false;
+  }
+  switch (index) {
+    case XE_GPU_REG_COHER_STATUS_HOST:
+    case XE_GPU_REG_DC_LUT_RW_INDEX:
+    case XE_GPU_REG_DC_LUT_SEQ_COLOR:
+    case XE_GPU_REG_DC_LUT_PWL_DATA:
+    case XE_GPU_REG_DC_LUT_30_COLOR:
+      return false;
+    default:
+      return true;
+  }
+}
+}  // namespace
+
 void VulkanCommandProcessor::WriteRegister(uint32_t index, uint32_t value) {
+  if (REXCVAR_GET(gpu_fast_state_register_writes) && IsPlainStateRegisterIndex(index)) {
+    register_file_->values[index] = value;
+    return;
+  }
   const bool is_fetch_constant =
       index >= XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0 && index <= XE_GPU_REG_SHADER_CONSTANT_FETCH_31_5;
   const uint32_t old_value = is_fetch_constant ? register_file_->values[index] : 0;
@@ -2670,8 +2714,10 @@ void VulkanCommandProcessor::WriteRegister(uint32_t index, uint32_t value) {
     if (old_value != value) {
       ++fetch_constant_dwords_changed_;
     } else if (REXCVAR_GET(gpu_skip_unchanged_fetch_constant_writes)) {
-      // Same value as already in the register: the texture binding, the fetch constant buffer and
-      // the vertex buffer residency derived from it are all still valid.
+      // Same value as already in the register: the texture binding and fetch constant buffer are
+      // still valid (textures are tracked by write watches). Vertex buffer residency is NOT cleared
+      // by write watches, so still invalidate it in case the CPU rewrote vertex data in place.
+      InvalidateVertexBufferResidency((index - XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0) / 2);
       return;
     }
   }
@@ -2796,21 +2842,44 @@ void VulkanCommandProcessor::WriteRegistersFromMem(uint32_t start_index, uint32_
       fetch_constant_dwords_changed_ += changed_last - changed_first + 1;
     }
     memory::copy_and_swap(register_file_->values + start_index, base, num_registers);
+    const uint32_t written_first_dword = start_index - XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0;
+    const uint32_t written_last_dword = end_index - XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0;
     const bool skip_unchanged = REXCVAR_GET(gpu_skip_unchanged_fetch_constant_writes);
     if (skip_unchanged && changed_first == UINT32_MAX) {
+      // Texture bindings and the fetch constant buffer are still valid, but always invalidate
+      // vertex residency so IssueDraw checks dirty pages / XPS re-uploads for in-place updates.
+      InvalidateVertexBufferResidencyRange(written_first_dword / 2, written_last_dword / 2);
       return;
     }
     current_constant_buffers_up_to_date_ &=
         ~(UINT32_C(1) << SpirvShaderTranslator::kConstantBufferFetch);
-    uint32_t first_fetch_dword = start_index - XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0 +
-                                 (skip_unchanged ? changed_first : 0);
-    uint32_t last_fetch_dword = skip_unchanged
-                                    ? start_index - XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0 + changed_last
-                                    : end_index - XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0;
+    uint32_t first_fetch_dword = written_first_dword + (skip_unchanged ? changed_first : 0);
+    uint32_t last_fetch_dword =
+        skip_unchanged ? written_first_dword + changed_last : written_last_dword;
     if (texture_cache_) {
       texture_cache_->TextureFetchConstantsWritten(first_fetch_dword / 6, last_fetch_dword / 6);
     }
-    InvalidateVertexBufferResidencyRange(first_fetch_dword / 2, last_fetch_dword / 2);
+    InvalidateVertexBufferResidencyRange(written_first_dword / 2, written_last_dword / 2);
+    return;
+  }
+
+  if (REXCVAR_GET(gpu_fast_state_register_writes)) {
+    uint32_t plain_run_start = 0;
+    for (uint32_t i = 0; i < num_registers; ++i) {
+      if (IsPlainStateRegisterIndex(start_index + i)) {
+        continue;
+      }
+      if (i > plain_run_start) {
+        memory::copy_and_swap(register_file_->values + start_index + plain_run_start,
+                              base + plain_run_start, i - plain_run_start);
+      }
+      WriteRegister(start_index + i, memory::load_and_swap<uint32_t>(base + i));
+      plain_run_start = i + 1;
+    }
+    if (num_registers > plain_run_start) {
+      memory::copy_and_swap(register_file_->values + start_index + plain_run_start,
+                            base + plain_run_start, num_registers - plain_run_start);
+    }
     return;
   }
 

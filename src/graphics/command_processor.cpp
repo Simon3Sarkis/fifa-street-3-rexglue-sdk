@@ -57,6 +57,10 @@
 REXCVAR_DEFINE_BOOL(debug_log_wait_reg_mem, false, "GPU",
                     "Every 5 s, log the WAIT_REG_MEM packets seen (target, compare function, reference)");
 REXCVAR_DEFINE_BOOL(vsync, false, "GPU", "Enable vertical sync");
+REXCVAR_DEFINE_BOOL(gpu_batch_type0_writes, true, "GPU",
+                    "Type-0 packets that write a run of registers go through WriteRegistersFromMem (the "
+                    "backend's batched path: shader constants copied at once, one invalidation per run) "
+                    "instead of one WriteRegister call per register");
 
 REXCVAR_DEFINE_INT32(wait_reg_mem_spin_us, 2000, "GPU",
                      "WAIT_REG_MEM: poll with yields for this long before sleeping between polls "
@@ -937,6 +941,12 @@ bool CommandProcessor::ExecutePacketType0(memory::RingBuffer* reader, uint32_t p
 
   uint32_t base_index = (packet & 0x7FFF);
   uint32_t write_one_reg = (packet >> 15) & 0x1;
+  if (!write_one_reg && count > 1 && REXCVAR_GET(gpu_batch_type0_writes)) {
+    // The same registers in the same order; WriteRegistersFromMem falls back to WriteRegister for runs
+    // the backend has no batched form of.
+    WriteRegisterRangeFromRing(reader, base_index, count);
+    return true;
+  }
   for (uint32_t m = 0; m < count; m++) {
     uint32_t reg_data = reader->ReadAndSwap<uint32_t>();
     uint32_t target_index = write_one_reg ? base_index : base_index + m;
