@@ -19,6 +19,8 @@
 #include <rex/ui/overlay/launcher_overlay.h>
 #include <rex/ui/overlay/pause_menu.h>
 
+#include "pause_menu_pending.h"
+
 namespace rex::ui {
 
 namespace {
@@ -58,12 +60,13 @@ bool SameValue(const std::string& a, const std::string& b) {
 class ModelSettings : public PauseMenuSettings {
  public:
   ModelSettings(SettingsModel* model, PauseMenuExtras extras)
-      : model_(model), extras_(std::move(extras)) {}
+      : has_model_(model != nullptr), model_(model), extras_(std::move(extras)) {}
 
   std::vector<Row> Rows() override {
     std::vector<Row> rows;
-    if (model_) {
-      for (SettingsModel::Row& from : model_->Rows()) {
+    if (has_model_) {
+      std::vector<SettingsModel::Row> from_model = model_.Rows();
+      for (SettingsModel::Row& from : from_model) {
         if (std::find(extras_.hide.begin(), extras_.hide.end(), from.key) != extras_.hide.end()) {
           continue;
         }
@@ -112,16 +115,16 @@ class ModelSettings : public PauseMenuSettings {
 
   void Hold(bool hold) override {
     pending_.clear();
-    if (model_) {
-      model_->HoldChanges(hold);
+    if (has_model_) {
+      model_.Hold(hold);
     }
   }
 
   void Choose(std::string_view key, int index) override {
     const PauseMenuExtras::CvarRow* row = FindRow(key);
     if (!row) {
-      if (model_) {
-        model_->Choose(key, index);
+      if (has_model_) {
+        model_.Choose(key, index);
       }
       return;
     }
@@ -141,7 +144,7 @@ class ModelSettings : public PauseMenuSettings {
   }
 
   bool HasPendingChanges() override {
-    return !pending_.empty() || (model_ && model_->HasPendingChanges());
+    return !pending_.empty() || (has_model_ && model_.HasChanges());
   }
 
   void Apply() override {
@@ -156,22 +159,22 @@ class ModelSettings : public PauseMenuSettings {
       rex::cvar::SaveConfigValues(extras_.settings_path, names);
     }
     pending_.clear();
-    if (model_ && model_->HasPendingChanges()) {
-      model_->ApplyChanges();
+    if (has_model_) {
+      model_.Apply();
     }
   }
 
   void Revert() override {
     pending_.clear();
-    if (model_) {
-      model_->RevertChanges();
+    if (has_model_) {
+      model_.Revert();
     }
   }
 
   bool HasDefaults() override { return true; }
   void RestoreDefaults() override {
-    if (model_) {
-      model_->RestoreDefaults();
+    if (has_model_) {
+      model_.RestoreDefaults();
     }
     auto restore = [&](const std::string& name) {
       if (const auto* info = rex::cvar::GetFlagInfo(name)) {
@@ -204,7 +207,8 @@ class ModelSettings : public PauseMenuSettings {
     }
   }
 
-  SettingsModel* model_;
+  bool has_model_;
+  pause_menu::PendingModel<SettingsModel> model_;
   PauseMenuExtras extras_;
   std::map<std::string, std::string> pending_;  // cvar: value, until Apply
 };
