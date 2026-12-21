@@ -40,6 +40,9 @@
 #include <rex/ui/surface_gnulinux.h>
 #endif
 
+REXCVAR_DEFINE_BOOL(menu_cursor, true, "UI", "Mouse cursor in the game's own menu style (off: the system's arrow)");
+REXCVAR_DEFINE_DOUBLE(menu_cursor_scale, 1.0, "UI", "Size of the game-style mouse cursor (0.5 to 3)");
+
 namespace rex::ui {
 
 namespace {
@@ -181,6 +184,7 @@ bool WindowSDL::OpenImpl() {
   if (destruction_receiver.IsWindowDestroyed()) {
     return true;
   }
+  UpdateMenuCursor(true);
   if (SDL_GetWindowFlags(sdl_window_) & SDL_WINDOW_INPUT_FOCUS) {
     OnFocusUpdate(true, destruction_receiver);
   }
@@ -206,6 +210,7 @@ void WindowSDL::DestroySDLWindow() {
     SDL_RemoveTimer(cursor_hide_timer_);
     cursor_hide_timer_ = 0;
   }
+  DestroyMenuCursor();
   if (sdl_window_) {
     sdl_app_context().UnregisterWindow(sdl_window_id_);
     SDL_DestroyWindow(sdl_window_);
@@ -467,6 +472,63 @@ void WindowSDL::ApplyCursorVisibilityNow() {
   }
 }
 
+void WindowSDL::ApplyNewMenuCursor() {
+  UpdateMenuCursor(true);
+}
+
+void WindowSDL::DestroyMenuCursor() {
+  if (menu_cursors_[0] || menu_cursors_[1]) {
+    // The current cursor must not be freed while it is shown.
+    SDL_SetCursor(SDL_GetDefaultCursor());
+  }
+  for (SDL_Cursor*& cursor : menu_cursors_) {
+    if (cursor) {
+      SDL_DestroyCursor(cursor);
+      cursor = nullptr;
+    }
+  }
+  menu_cursor_height_ = 0.0f;
+}
+
+void WindowSDL::UpdateMenuCursor(bool style_changed) {
+  if (!sdl_window_) {
+    return;
+  }
+  const MenuCursorStyle& style = GetMenuCursor();
+  const uint32_t picture_height = GetActualPhysicalHeight();
+  if (style.normal.empty() || !REXCVAR_GET(menu_cursor) || !picture_height) {
+    DestroyMenuCursor();
+    return;
+  }
+  // SDL takes cursor sizes in window coordinates and scales them by the pixel density itself on some platforms.
+  const float height = MenuCursorHeight(picture_height, REXCVAR_GET(menu_cursor_scale)) / GetPixelDensity();
+  if (style_changed || height != menu_cursor_height_ || !menu_cursors_[0]) {
+    DestroyMenuCursor();
+    const std::vector<MenuCursorLayer>* states[2] = {&style.normal, &style.pressed};
+    for (int i = 0; i < 2; ++i) {
+      if (states[i]->empty()) {
+        continue;
+      }
+      MenuCursorImage image = RenderMenuCursor(*states[i], height);
+      SDL_Surface* surface = SDL_CreateSurfaceFrom(image.width, image.height, SDL_PIXELFORMAT_RGBA32,
+                                                   image.rgba.data(), image.width * 4);
+      if (surface) {
+        menu_cursors_[i] = SDL_CreateColorCursor(surface, image.hot_x, image.hot_y);
+        SDL_DestroySurface(surface);
+      }
+      if (!menu_cursors_[i]) {
+        REXLOG_WARN("Menu cursor {}x{} failed: {}", image.width, image.height, SDL_GetError());
+      }
+    }
+    menu_cursor_height_ = height;
+  }
+  const bool pressed = SDL_GetMouseState(nullptr, nullptr) != 0;
+  SDL_Cursor* wanted = pressed && menu_cursors_[1] ? menu_cursors_[1] : menu_cursors_[0];
+  if (wanted && SDL_GetCursor() != wanted) {
+    SDL_SetCursor(wanted);
+  }
+}
+
 void WindowSDL::RearmCursorAutoHideTimer() {
   if (cursor_hide_timer_) {
     SDL_RemoveTimer(cursor_hide_timer_);
@@ -554,6 +616,9 @@ void WindowSDL::HandleWindowEvent(SDL_Event& event) {
     case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
       OnActualSizeUpdate(uint32_t(event.window.data1), uint32_t(event.window.data2),
                          destruction_receiver);
+      if (!destruction_receiver.IsWindowDestroyed()) {
+        UpdateMenuCursor(false);
+      }
       break;
     case SDL_EVENT_WINDOW_RESIZED: {
       // Track the user-driven size as the desired size for the normal state
@@ -681,6 +746,9 @@ void WindowSDL::HandleMouseEvent(SDL_Event& event) {
         OnMouseDown(e, destruction_receiver);
       } else {
         OnMouseUp(e, destruction_receiver);
+      }
+      if (!destruction_receiver.IsWindowDestroyed()) {
+        UpdateMenuCursor(false);
       }
       break;
     }
