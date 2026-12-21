@@ -19,8 +19,8 @@
  * In the game's hooks (its guest thread):
  *
  * @code
- * pause_menu->Open(rows);    // the game has just paused
- * pause_menu->RunActions();  // every frame while it is paused: runs what the player chose
+ * pause_menu->Open(rows);    // the game has just paused; the Resume row's action unpauses it
+ * pause_menu->RunActions();  // every frame, paused or not: runs what the player chose
  * @endcode
  *
  * Threads: Open, Close, IsOpen, HidesGameMenu and Prepare from any thread. The rows' actions,
@@ -191,7 +191,9 @@ struct PauseMenuConfig {
   // True while one of the SDK's own windows is over the menu (the quit question): the menu then
   // takes no input. UI thread.
   std::function<bool()> covered;
-  // The menu is gone, whichever way it closed. Runs in RunActions().
+  // The menu has faded out, whichever way it closed: after the chosen row's action, which runs at
+  // once. For cleaning up; the Resume row's action is what lets the game go on. Runs in
+  // RunActions().
   std::function<void()> closed;
   // True = no fade or slide (the game's own "reduce motion"). Asked at each opening, UI thread.
   std::function<bool()> no_motion;
