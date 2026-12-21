@@ -19,6 +19,7 @@
 #include <utility>
 
 #include <rex/platform.h>
+#include <rex/ui/menu_cursor.h>
 #include <rex/ui/menu_item.h>
 #include <rex/ui/presenter.h>
 #include <rex/ui/surface.h>
@@ -390,6 +391,12 @@ class Window {
   // the auto-hide timer is armed (the next mouse motion).
   void SetCursorAutoHideDelayMs(uint32_t delay_ms) { cursor_auto_hide_delay_ms_ = delay_ms; }
 
+  // A cursor drawn in the game's menu style (menu_cursor.h), used whenever the
+  // cursor is visible over the window; an empty style is the system's arrow.
+  // UI thread.
+  const MenuCursorStyle& GetMenuCursor() const { return menu_cursor_; }
+  void SetMenuCursor(MenuCursorStyle style);
+
   bool HasFocus() const { return HasActualState() ? has_focus_ : false; }
   // May be applied in a delayed way or dropped at all, HasFocus will not
   // necessarily be true immediately.
@@ -603,6 +610,7 @@ class Window {
   virtual void ApplyNewMouseCapture() {}
   virtual void ApplyNewMouseRelease() {}
   virtual void ApplyNewTextInputActive() {}
+  virtual void ApplyNewMenuCursor() {}
   virtual void ApplyNewCursorVisibility(CursorVisibility old_cursor_visibility) {
     (void)old_cursor_visibility;
   }
@@ -783,6 +791,7 @@ class Window {
   bool text_input_active_ = false;
 
   CursorVisibility cursor_visibility_ = CursorVisibility::kVisible;
+  MenuCursorStyle menu_cursor_;
 
   uint32_t cursor_auto_hide_delay_ms_ = kDefaultCursorAutoHideMilliseconds;
 

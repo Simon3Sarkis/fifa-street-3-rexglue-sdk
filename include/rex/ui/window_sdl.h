@@ -56,6 +56,7 @@ class WindowSDL final : public Window {
   void ApplyNewTitle() override;
   void ApplyNewMouseCapture() override;
   void ApplyNewMouseRelease() override;
+  void ApplyNewMenuCursor() override;
   void ApplyNewCursorVisibility(CursorVisibility old_cursor_visibility) override;
   void ApplyNewTextInputActive() override;
   void FocusImpl() override;
@@ -77,6 +78,10 @@ class WindowSDL final : public Window {
   void MoveToConfiguredDisplay();
   void ApplyFullscreenDisplayMode();
   void ApplyCursorVisibilityNow();
+  // Redraws the menu cursor when the style, the picture's height or the size setting changed, and shows the
+  // normal or the pressed one.
+  void UpdateMenuCursor(bool style_changed);
+  void DestroyMenuCursor();
   void ApplyTextInputActiveNow();
   void RearmCursorAutoHideTimer();
 
@@ -89,6 +94,9 @@ class WindowSDL final : public Window {
   std::atomic<bool> paint_pending_{false};
   // Auto-hide cursor bookkeeping (CursorVisibility::kAutoHidden).
   SDL_TimerID cursor_hide_timer_ = 0;
+  // The menu cursor as drawn: [0] normal, [1] a button held (null = as normal).
+  SDL_Cursor* menu_cursors_[2] = {};
+  float menu_cursor_height_ = 0.0f;
 };
 
 }  // namespace rex::ui
