@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "host.h"
+#include "pause_menu_pending.h"
 #include "scenes.h"
 
 using namespace rex::ui;
@@ -815,9 +816,105 @@ void CheckLayouts(Host& host) {
   }
 }
 
+// Stand-ins for SettingsModel: one that applies at once, one that holds changes itself.
+struct PlainModel {
+  struct Row {
+    std::string key;
+    std::vector<std::string> choices;
+    int index = 0;
+  };
+  std::vector<Row> rows = {{"size", {"720", "1080", "2160"}, 1}, {"sync", {"Off", "On"}, 0}};
+  std::vector<std::string> chosen;
+  int saved = 0;
+
+  std::vector<Row> Rows() const { return rows; }
+  std::vector<Row> DefaultRows() const {
+    auto out = rows;
+    out[0].index = 0;
+    out[1].index = 0;
+    return out;
+  }
+  bool Choose(std::string_view key, int index) {
+    for (Row& row : rows) {
+      if (row.key == key) {
+        row.index = index;
+        chosen.push_back(row.key);
+        return true;
+      }
+    }
+    return false;
+  }
+  void RestoreDefaults() { rows = DefaultRows(); }
+  void SaveAll() { ++saved; }
+};
+
+struct HoldingModel : PlainModel {
+  std::vector<Row> applied;
+  bool held = false;
+  int applies = 0;
+
+  void HoldChanges(bool hold) {
+    held = hold;
+    applied = rows;
+  }
+  bool HasPendingChanges() const { return held && chosen.size() > 0; }
+  void ApplyChanges() {
+    ++applies;
+    chosen.clear();
+    applied = rows;
+  }
+  void RevertChanges() {
+    rows = applied;
+    chosen.clear();
+  }
+};
+
+// Settings wait for Apply with either kind of model.
+void CheckPending() {
+  g_part = "pending settings";
+  PlainModel plain;
+  PendingModel<PlainModel> menu(&plain);
+  menu.Hold(true);
+  CHECK(!menu.HasChanges());
+  menu.Choose("sync", 1);
+  menu.Choose("size", 2);
+  CHECK(menu.HasChanges() && menu.Rows()[0].index == 2 && menu.Rows()[1].index == 1);
+  CHECK(plain.chosen.empty() && plain.rows[0].index == 1);
+  menu.Choose("size", 1);  // back to what it was: no change left there
+  menu.Choose("sync", 0);
+  CHECK(!menu.HasChanges());
+  menu.Choose("size", 2);
+  menu.Revert();
+  CHECK(!menu.HasChanges() && menu.Rows()[0].index == 1 && plain.chosen.empty());
+  menu.Apply();
+  CHECK(plain.saved == 0);  // nothing to do
+  menu.Choose("sync", 1);
+  menu.Choose("size", 2);
+  menu.Apply();
+  CHECK(plain.chosen == (std::vector<std::string>{"size", "sync"}));  // in the model's order
+  CHECK(plain.rows[0].index == 2 && plain.rows[1].index == 1 && plain.saved == 1);
+  CHECK(!menu.HasChanges());
+  menu.RestoreDefaults();
+  CHECK(menu.HasChanges() && menu.Rows()[0].index == 0 && plain.rows[0].index == 2);
+  menu.Hold(false);
+  CHECK(!menu.HasChanges() && plain.rows[0].index == 2);
+
+  HoldingModel holding;
+  PendingModel<HoldingModel> other(&holding);
+  other.Hold(true);
+  other.Choose("size", 2);
+  CHECK(holding.held && holding.rows[0].index == 2 && other.HasChanges());
+  other.Revert();
+  CHECK(holding.rows[0].index == 1 && !other.HasChanges());
+  other.Choose("size", 0);
+  other.Apply();
+  CHECK(holding.applies == 1 && holding.saved == 0 && holding.rows[0].index == 0);
+}
+
 }  // namespace
 
 int RunChecks(Host& host) {
+  CheckPending();
   CheckFitting();
   CheckPrompts();
   CheckFocus(host);
