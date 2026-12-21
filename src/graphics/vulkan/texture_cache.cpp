@@ -71,6 +71,11 @@ REXCVAR_DEFINE_BOOL(vulkan_storage_image_depth_float_loads, false, "GPU/Vulkan",
                     "float) scaled-resolve texture loads while vulkan_storage_image_texture_loads "
                     "is on; off uses the buffer + copy path (no run has compared the two yet)")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(vulkan_storage_image_unscaled_loads, false, "GPU/Vulkan",
+                    "vulkan_storage_image_texture_loads also for textures that aren't scaled resolves: every "
+                    "render target the game samples at 1x resolution (the Steam Deck). The scaled load shaders "
+                    "at scale 1 read the same texels (no run has compared the two yet)")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
 namespace rex::graphics::vulkan {
 
@@ -2131,7 +2136,9 @@ bool VulkanTextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture,
   // conversion pass).
   VkPipeline pipeline_storage_dest = VK_NULL_HANDLE;
   VkDescriptorSet descriptor_set_dest_storage = VK_NULL_HANDLE;
-  if (texture_key.scaled_resolve && texture_key.tiled && pipeline_float_convert == VK_NULL_HANDLE &&
+  // The load shaders take the scale from the constants: 1x1 (not a scaled resolve) is the plain tiled layout.
+  if ((texture_key.scaled_resolve || REXCVAR_GET(vulkan_storage_image_unscaled_loads)) &&
+      texture_key.tiled && pipeline_float_convert == VK_NULL_HANDLE &&
       REXCVAR_GET(vulkan_storage_image_texture_loads)) {
     static int storage_dest_fallback_logs_remaining = 8;
     auto log_storage_fallback = [&](const char* reason) {
