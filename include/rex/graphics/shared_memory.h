@@ -10,6 +10,7 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
+#include <atomic>
 #include <cstdint>
 #include <mutex>
 #include <utility>
@@ -79,6 +80,12 @@ class SharedMemory {
   // upload / GPU write).
   bool IsRangeValid(uint32_t start, uint32_t length);
 
+  // Goes up whenever pages lose their valid flag (the CPU wrote to watched memory, or everything
+  // was invalidated): while it stays the same, a range requested before is still up to date.
+  uint32_t invalidation_generation() const {
+    return invalidation_generation_.load(std::memory_order_acquire);
+  }
+
   // Checks if the range has been updated, uploads new data if needed and
   // ensures the host GPU memory backing the range are resident. Returns true if
   // the range has been fully updated and is usable.
@@ -112,6 +119,9 @@ class SharedMemory {
   // the pages they touch, the CPU data is properly loaded to the unmodified
   // regions in those pages.
   void RangeWrittenByGpu(uint32_t start, uint32_t length);
+
+ private:
+  std::atomic<uint32_t> invalidation_generation_{0};
 
  protected:
   SharedMemory(memory::Memory& memory);

@@ -80,6 +80,13 @@ REXCVAR_DEFINE_COMMAND_ARGS(debug_clear_gpu_caches,
                             "Clear GPU caches at the next frame end: 1 all, 2 textures only, 3 "
                             "guest memory copy only; 4 compare the guest memory copy (no clear)");
 
+REXCVAR_DEFINE_BOOL(vulkan_vertex_buffer_recheck_written, false, "GPU/Vulkan",
+                    "Check a vertex buffer again when the CPU has written to watched memory since "
+                    "the last check, even at the same address and size. Off (stock): a vertex "
+                    "buffer rewritten in place keeps its old data on the GPU until its fetch "
+                    "constant names another address")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
 REXCVAR_DEFINE_BOOL(host_render_target_clamp_7e3, true, "GPU/Vulkan",
                     "Host render target path: clamp pixel shader output for k_2_10_10_10_FLOAT "
                     "targets to the 7e3 range (RGB 0..31.875, alpha 0..1, NaN to 0), as the "
@@ -5757,6 +5764,10 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
   {
     rex::perf::ScopedCounterTimer stage_timer(rex::perf::CounterId::kDrawStageVertexBuffersUs);
     const Shader::ConstantRegisterMap& constant_map_vertex = vertex_shader->constant_register_map();
+    // Read before any check, so a write during one of them is seen at the next draw.
+    const bool recheck_written = REXCVAR_GET(vulkan_vertex_buffer_recheck_written);
+    const uint32_t memory_generation =
+        recheck_written ? shared_memory_->invalidation_generation() : 0;
     for (uint32_t i = 0; i < rex::countof(constant_map_vertex.vertex_fetch_bitmap); ++i) {
       uint32_t vfetch_bits_remaining = constant_map_vertex.vertex_fetch_bitmap[i];
       uint32_t j;
@@ -5764,7 +5775,9 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
         vfetch_bits_remaining &= ~(uint32_t(1) << j);
         uint32_t vfetch_index = i * 32 + j;
         uint64_t vfetch_bit = uint64_t(1) << (vfetch_index & 63);
-        if (vertex_buffers_in_sync_[vfetch_index >> 6] & vfetch_bit) {
+        VertexBufferState& state = vertex_buffer_states_[vfetch_index];
+        if ((vertex_buffers_in_sync_[vfetch_index >> 6] & vfetch_bit) &&
+            (!recheck_written || state.generation == memory_generation)) {
           continue;
         }
         xenos::xe_gpu_vertex_fetch_t vfetch_constant = regs.GetVertexFetch(vfetch_index);
@@ -5787,10 +5800,22 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
                         vfetch_index, vfetch_constant.dword_0, vfetch_constant.dword_1);
             return false;
         }
-        VertexBufferState& state = vertex_buffer_states_[vfetch_index];
         if (state.address == vfetch_constant.address && state.size == vfetch_constant.size) {
-          vertex_buffers_in_sync_[vfetch_index >> 6] |= vfetch_bit;
-          continue;
+          if (!recheck_written || state.generation == memory_generation ||
+              shared_memory_->IsRangeValid(vfetch_constant.address << 2,
+                                           vfetch_constant.size << 2)) {
+            state.generation = memory_generation;
+            vertex_buffers_in_sync_[vfetch_index >> 6] |= vfetch_bit;
+            continue;
+          }
+          // Logged at 1, 2, 4, 8...: how often the stock skip would have drawn old vertex data.
+          static uint64_t rewritten_in_place = 0;
+          ++rewritten_in_place;
+          if ((rewritten_in_place & (rewritten_in_place - 1)) == 0) {
+            REXGPU_INFO("[vertex buffers] {} rewritten in place and uploaded again (last "
+                        "0x{:08X}, size {})",
+                        rewritten_in_place, vfetch_constant.address << 2, vfetch_constant.size << 2);
+          }
         }
         if (!shared_memory_->RequestRange(vfetch_constant.address << 2, vfetch_constant.size << 2)) {
           REXGPU_ERROR(
@@ -5801,6 +5826,7 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
         }
         state.address = vfetch_constant.address;
         state.size = vfetch_constant.size;
+        state.generation = memory_generation;
         vertex_buffers_in_sync_[vfetch_index >> 6] |= vfetch_bit;
       }
     }

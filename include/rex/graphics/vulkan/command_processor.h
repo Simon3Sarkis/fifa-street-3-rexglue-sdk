@@ -920,6 +920,8 @@ class VulkanCommandProcessor : public CommandProcessor {
   struct VertexBufferState {
     uint32_t address = UINT32_MAX;
     uint32_t size = UINT32_MAX;
+    // SharedMemory::invalidation_generation at the last check (vulkan_vertex_buffer_recheck_written).
+    uint32_t generation = 0;
   };
   std::array<VertexBufferState, 96> vertex_buffer_states_{};
   uint64_t vertex_buffers_in_sync_[2] = {};

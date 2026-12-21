@@ -586,6 +586,7 @@ bool ReXApp::ConstructRuntime(const PathConfig& paths) {
     return false;
   }
 
+  ui::ApplyFrameRateSetting();
   if (window_) {
     ui::ResolveFrameRateForDisplay();
   }

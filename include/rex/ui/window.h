@@ -49,8 +49,13 @@ double EvenFrameRateNear60(double display_hz);
 // The refresh rate of the display the game is shown on (monitor, fullscreen_refresh_rate). 0 if
 // unknown.
 double GameDisplayRefreshHz();
-// At the game's start: sets video_mode_refresh_rate as frame_rate_match_display and
-// frame_rate_even ask.
+// video_mode_refresh_rate while the frame rate is unlocked: the highest the guest video mode takes.
+inline constexpr double kUnlockedGuestRate = 240.0;
+// Once at the game's start: frame_rate (display, unlocked or a number), if set, into the settings
+// below, which the menus read and change.
+void ApplyFrameRateSetting();
+// At the game's start: sets video_mode_refresh_rate as frame_rate_match_display, frame_rate_even
+// and frame_rate_unlocked ask.
 void ResolveFrameRateForDisplay();
 // Whether the frame rate is the automatic one (frame_rate_even), also after the start has set it.
 bool FrameRateIsAutomatic();
