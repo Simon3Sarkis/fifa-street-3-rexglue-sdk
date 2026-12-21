@@ -2692,8 +2692,10 @@ void VulkanCommandProcessor::WriteRegister(uint32_t index, uint32_t value) {
     if (old_value != value) {
       ++fetch_constant_dwords_changed_;
     } else if (REXCVAR_GET(gpu_skip_unchanged_fetch_constant_writes)) {
-      // Same value as already in the register: the texture binding, the fetch constant buffer and
-      // the vertex buffer residency derived from it are all still valid.
+      // Same value as already in the register: the texture binding and fetch constant buffer are
+      // still valid (textures are tracked by write watches). Vertex buffer residency is NOT cleared
+      // by write watches, so still invalidate it in case the CPU rewrote vertex data in place.
+      InvalidateVertexBufferResidency((index - XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0) / 2);
       return;
     }
   }
@@ -2818,21 +2820,24 @@ void VulkanCommandProcessor::WriteRegistersFromMem(uint32_t start_index, uint32_
       fetch_constant_dwords_changed_ += changed_last - changed_first + 1;
     }
     memory::copy_and_swap(register_file_->values + start_index, base, num_registers);
+    const uint32_t written_first_dword = start_index - XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0;
+    const uint32_t written_last_dword = end_index - XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0;
     const bool skip_unchanged = REXCVAR_GET(gpu_skip_unchanged_fetch_constant_writes);
     if (skip_unchanged && changed_first == UINT32_MAX) {
+      // Texture bindings and the fetch constant buffer are still valid, but always invalidate
+      // vertex residency so IssueDraw checks dirty pages / XPS re-uploads for in-place updates.
+      InvalidateVertexBufferResidencyRange(written_first_dword / 2, written_last_dword / 2);
       return;
     }
     current_constant_buffers_up_to_date_ &=
         ~(UINT32_C(1) << SpirvShaderTranslator::kConstantBufferFetch);
-    uint32_t first_fetch_dword = start_index - XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0 +
-                                 (skip_unchanged ? changed_first : 0);
-    uint32_t last_fetch_dword = skip_unchanged
-                                    ? start_index - XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0 + changed_last
-                                    : end_index - XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0;
+    uint32_t first_fetch_dword = written_first_dword + (skip_unchanged ? changed_first : 0);
+    uint32_t last_fetch_dword =
+        skip_unchanged ? written_first_dword + changed_last : written_last_dword;
     if (texture_cache_) {
       texture_cache_->TextureFetchConstantsWritten(first_fetch_dword / 6, last_fetch_dword / 6);
     }
-    InvalidateVertexBufferResidencyRange(first_fetch_dword / 2, last_fetch_dword / 2);
+    InvalidateVertexBufferResidencyRange(written_first_dword / 2, written_last_dword / 2);
     return;
   }
 
