@@ -70,6 +70,9 @@ struct PauseMenuRow {
   // The menu stays on screen after the row was chosen, taking no more input, until Close(): for
   // quit to desktop, and rows whose next screen takes a moment.
   bool stay_open = false;
+  // The menu opens on this row instead of the first: the one it was left on, when it comes back
+  // after a page of the game's own.
+  bool focus = false;
   // A row with a value of the game's own (camera, subtitles): left and right step through
   // `choices`.
   std::vector<std::string> choices;
@@ -213,7 +216,7 @@ class PauseMenu {
   PauseMenu(const PauseMenu&) = delete;
   PauseMenu& operator=(const PauseMenu&) = delete;
 
-  // Shows the menu with these rows, the focus on the first. While it is open: new rows, the focus
+  // Shows the menu with these rows, the focus on the first or the one marked `focus`. While it is open: new rows, the focus
   // stays on the same id.
   void Open(std::vector<PauseMenuRow> rows);
   // Fades it out, as if the game had resumed; pending settings are dropped.

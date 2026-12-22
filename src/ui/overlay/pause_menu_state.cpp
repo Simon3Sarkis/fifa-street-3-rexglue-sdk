@@ -276,7 +276,9 @@ void State::Open(std::vector<PauseMenuRow> rows, bool motion, double now) {
   phase_ = Phase::kOpen;
   phase_since_ = now;
   fade_done_ = false;
-  row_ = 0;
+  const auto start = std::find_if(rows_.begin(), rows_.end(),
+                                  [](const PauseMenuRow& row) { return row.focus; });
+  row_ = start != rows_.end() ? size_t(start - rows_.begin()) : 0;
   rows_scroll_ = list_scroll_ = 0;
   reveal_row_ = reveal_setting_ = true;
   in_settings_ = false;
