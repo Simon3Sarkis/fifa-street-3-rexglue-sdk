@@ -10,6 +10,7 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
+#include <atomic>
 #include <memory>
 #include <mutex>
 #include <vector>
@@ -285,7 +286,37 @@ class VulkanDevice {
 
   Queue::Acquisition AcquireQueue(const uint32_t queue_family_index,
                                   const uint32_t queue_index) const {
+    // Whatever is submitted now may use what the submissions already handed to the submission thread produce,
+    // so it goes to the queue after them.
+    AwaitPostedSubmissions(0);
+    return AcquireQueueUnordered(queue_family_index, queue_index);
+  }
+  // For the submission thread itself, and for work ordered by semaphores only.
+  Queue::Acquisition AcquireQueueUnordered(const uint32_t queue_family_index,
+                                           const uint32_t queue_index) const {
     return queue_families()[queue_family_index].queues[queue_index]->Acquire();
+  }
+
+  // Submissions handed to another thread (the command processor's vulkan_submit_thread): how many were posted and how
+  // many of them have reached the queue.
+  void NoteSubmissionPosted() const { submissions_posted_.fetch_add(1, std::memory_order_release); }
+  void NotePostedSubmissionDone() const {
+    submissions_done_.fetch_add(1, std::memory_order_release);
+    submissions_done_.notify_all();
+  }
+  uint64_t PostedSubmissionsPending() const {
+    const uint64_t done = submissions_done_.load(std::memory_order_acquire);
+    const uint64_t posted = submissions_posted_.load(std::memory_order_acquire);
+    return posted > done ? posted - done : 0;
+  }
+  // Waits until at most `allowed` of the submissions posted before the call are not on the queue yet.
+  void AwaitPostedSubmissions(const uint64_t allowed) const {
+    const uint64_t posted = submissions_posted_.load(std::memory_order_acquire);
+    uint64_t done = submissions_done_.load(std::memory_order_acquire);
+    while (done + allowed < posted) {
+      submissions_done_.wait(done, std::memory_order_acquire);
+      done = submissions_done_.load(std::memory_order_acquire);
+    }
   }
 
   struct MemoryTypes {
@@ -315,6 +346,9 @@ class VulkanDevice {
   uint32_t queue_family_sparse_binding_ = UINT32_MAX;
 
   MemoryTypes memory_types_;
+
+  mutable std::atomic<uint64_t> submissions_posted_{0};
+  mutable std::atomic<uint64_t> submissions_done_{0};
 };
 
 }  // namespace vulkan

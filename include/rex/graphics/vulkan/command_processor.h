@@ -10,6 +10,9 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
+#include <thread>
+#include <mutex>
+#include <condition_variable>
 #include <array>
 #include <atomic>
 #include <climits>
@@ -493,7 +496,13 @@ class VulkanCommandProcessor : public CommandProcessor {
   // debug_log_frame_timing: timestamp the start (begin = true) or end of a queue submission
   // belonging to the current frame, for the frame's GPU busy time.
   void GpuTimestampSubmissionEdge(bool begin);
-  void ResolveGpuTimestampFrame(VkCommandBuffer command_buffer);
+  // The queries to copy at the end of the closing frame's last submission; count 0 = none.
+  struct GpuTimestampCopy {
+    uint32_t query_base = 0;
+    uint32_t query_count = 0;
+  };
+  GpuTimestampCopy GetGpuTimestampFrameCopy() const;
+  void ResolveGpuTimestampFrame(VkCommandBuffer command_buffer, const GpuTimestampCopy& copy) const;
   void ProcessGpuTimestampResults();
   // vs/ps/vertices label the interval in per-draw traces (vulkan_gpu_timestamp_per_draw).
   uint32_t BeginGpuTimestampedDraw(rex::perf::DrawBucket bucket, uint64_t vs_hash = 0,
@@ -635,6 +644,28 @@ class VulkanCommandProcessor : public CommandProcessor {
   std::vector<CommandBuffer> command_buffers_writable_;
   std::deque<std::pair<uint64_t, CommandBuffer>> command_buffers_submitted_;
   DeferredCommandBuffer deferred_command_buffer_;
+
+  // vulkan_submit_thread: a submission handed to a thread of its own, which records it into the Vulkan command
+  // buffer and submits it, in order. Everything in it belongs to that thread until NotePostedSubmissionDone.
+  struct SubmissionJob {
+    std::vector<uintmax_t> stream;
+    CommandBuffer command_buffer;
+    VkFence fence = VK_NULL_HANDLE;
+    std::vector<VkSemaphore> wait_semaphores;
+    std::vector<VkPipelineStageFlags> wait_stage_masks;
+    GpuTimestampCopy timestamp_copy;
+  };
+  void PostSubmission(CommandBuffer command_buffer, VkFence fence, const GpuTimestampCopy& timestamp_copy);
+  void SubmissionThread();
+  bool RecordAndSubmit(const SubmissionJob& job);
+  void StopSubmissionThread();
+  std::thread submission_thread_;
+  std::mutex submission_mutex_;
+  std::condition_variable submission_cond_;
+  std::deque<SubmissionJob> submission_jobs_;
+  std::vector<SubmissionJob> submission_jobs_free_;  // for their memory
+  bool submission_thread_stop_ = false;
+  std::atomic<bool> submission_thread_failed_{false};
 
   std::vector<VkSparseMemoryBind> sparse_memory_binds_;
   std::vector<SparseBufferBind> sparse_buffer_binds_;
