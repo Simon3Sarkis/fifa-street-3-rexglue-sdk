@@ -967,6 +967,13 @@ class Shader {
     return nullptr;
   }
   Translation* GetOrCreateTranslation(uint64_t modification, bool* is_new = nullptr);
+  // The same for draws, from the GPU command thread only: a shader's draws nearly always use one modification.
+  Translation* GetDrawTranslation(uint64_t modification) {
+    if (!draw_translation_ || draw_translation_->modification() != modification) {
+      draw_translation_ = GetOrCreateTranslation(modification);
+    }
+    return draw_translation_;
+  }
   // For shader storage loading, to remove a modification in case of translation
   // failure. Not thread-safe.
   void DestroyTranslation(uint64_t modification);
@@ -1039,6 +1046,7 @@ class Shader {
 
   // Modification bits -> translation.
   std::unordered_map<uint64_t, Translation*> translations_;
+  Translation* draw_translation_ = nullptr;
 
   uint32_t ucode_storage_index_ = UINT32_MAX;
 

@@ -16,6 +16,7 @@
 #include <string_view>
 #include <utility>
 
+#include <rex/graphics/util/bit_scan.h>
 #include <rex/assert.h>
 #include <rex/chrono/clock.h>
 #include <rex/cvar.h>
@@ -584,7 +585,7 @@ void TextureCache::RequestTextures(uint32_t used_texture_mask) {
     }
   };
   uint32_t index = 0;
-  while (rex::bit_scan_forward(textures_remaining, &index)) {
+  while (rex::graphics::ScanLowestBit(textures_remaining, &index)) {
     uint32_t index_bit = UINT32_C(1) << index;
     textures_remaining &= ~index_bit;
     TextureBinding& binding = texture_bindings_[index];
@@ -856,7 +857,7 @@ bool TextureCache::DebugFindTeamProfileBackgroundBinding(uint32_t used_texture_m
                                                          uint32_t* texture_length_out) const {
   uint32_t textures_remaining = used_texture_mask;
   uint32_t index = 0;
-  while (rex::bit_scan_forward(textures_remaining, &index)) {
+  while (rex::graphics::ScanLowestBit(textures_remaining, &index)) {
     textures_remaining &= ~(UINT32_C(1) << index);
     const TextureBinding* binding = GetValidTextureBinding(index);
     if (binding == nullptr) {
@@ -892,6 +893,10 @@ bool TextureCache::DebugFindTeamProfileBackgroundBinding(uint32_t used_texture_m
 void TextureCache::DebugLogTeamProfileBackgroundTextureCandidate(const char* action,
                                                                  uint32_t fetch_index,
                                                                  const Texture& texture) {
+  if (REXCVAR_GET(vulkan_debug_log_team_profile_background_bindings_remaining) <= 0 &&
+      REXCVAR_GET(vulkan_debug_log_team_profile_background_candidates_remaining) <= 0) {
+    return;  // before touching the texture: this runs for every bound texture
+  }
   const TextureKey& key = texture.key();
   if (!DebugIsTeamProfileBackgroundCandidateKey(key)) {
     return;
@@ -1025,7 +1030,7 @@ void TextureCache::DebugLogScaledTextureBindings(uint32_t used_texture_mask) {
       REXCVAR_GET(vulkan_debug_log_team_profile_background_bindings_remaining) > 0) {
     uint32_t textures_remaining = used_texture_mask;
     uint32_t index = 0;
-    while (rex::bit_scan_forward(textures_remaining, &index)) {
+    while (rex::graphics::ScanLowestBit(textures_remaining, &index)) {
       textures_remaining &= ~(UINT32_C(1) << index);
       const TextureBinding* binding = GetValidTextureBinding(index);
       if (binding == nullptr) {
@@ -1131,7 +1136,7 @@ void TextureCache::DebugLogScaledTextureBindings(uint32_t used_texture_mask) {
 
   uint32_t textures_remaining = used_texture_mask;
   uint32_t index = 0;
-  while (rex::bit_scan_forward(textures_remaining, &index)) {
+  while (rex::graphics::ScanLowestBit(textures_remaining, &index)) {
     textures_remaining &= ~(UINT32_C(1) << index);
     const TextureBinding* binding = GetValidTextureBinding(index);
     if (binding == nullptr) {
@@ -1627,7 +1632,7 @@ bool TextureCache::IsRangeScaledResolved(uint32_t start_unscaled, uint32_t lengt
       l2_block &= (UINT64_C(1) << ((block_last & 63) + 1)) - 1;
     }
     uint32_t block_relative_index;
-    while (rex::bit_scan_forward(l2_block, &block_relative_index)) {
+    while (rex::graphics::ScanLowestBit(l2_block, &block_relative_index)) {
       l2_block &= ~(UINT64_C(1) << block_relative_index);
       uint32_t block_index = (i << 6) + block_relative_index;
       uint32_t check_bits = UINT32_MAX;
@@ -1712,7 +1717,7 @@ void TextureCache::ScaledResolveGlobalWatchCallback(
       }
     }
     uint32_t resolve_block_relative_index;
-    while (rex::bit_scan_forward(resolve_l2_block, &resolve_block_relative_index)) {
+    while (rex::graphics::ScanLowestBit(resolve_l2_block, &resolve_block_relative_index)) {
       resolve_l2_block &= ~(UINT64_C(1) << resolve_block_relative_index);
       uint32_t resolve_block_index = (i << 6) + resolve_block_relative_index;
       uint32_t resolve_keep_bits = 0;

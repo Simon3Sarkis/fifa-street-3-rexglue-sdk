@@ -939,6 +939,20 @@ bool CommandProcessor::ExecutePacketType2(memory::RingBuffer* reader, uint32_t p
   return true;
 }
 
+std::string CommandProcessor::TakeLongestPackets() {
+  std::string text;
+  for (uint32_t n = 0; n < 4; ++n) {
+    uint32_t* longest = std::max_element(std::begin(packet_longest_us_), std::end(packet_longest_us_));
+    if (!*longest) {
+      break;
+    }
+    text += fmt::format("{}{:02X}:{}", n ? "," : "", longest - packet_longest_us_, *longest);
+    *longest = 0;
+  }
+  std::fill(std::begin(packet_longest_us_), std::end(packet_longest_us_), 0);
+  return text.empty() ? "-" : text;
+}
+
 bool CommandProcessor::ExecutePacketType3(memory::RingBuffer* reader, uint32_t packet) {
   // Type-3 packet.
   uint32_t opcode = (packet >> 8) & 0x7F;
@@ -963,6 +977,28 @@ bool CommandProcessor::ExecutePacketType3(memory::RingBuffer* reader, uint32_t p
       return true;
     }
   }
+
+  struct PacketTime {
+    explicit PacketTime(uint32_t op)
+        : opcode(packet_times_ && op != PM4_WAIT_REG_MEM && op != PM4_INDIRECT_BUFFER &&
+                         op != PM4_INDIRECT_BUFFER_PFD
+                     ? op
+                     : UINT32_MAX) {
+      if (opcode != UINT32_MAX) {
+        start = std::chrono::steady_clock::now();
+      }
+    }
+    ~PacketTime() {
+      if (opcode != UINT32_MAX) {
+        const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
+                            std::chrono::steady_clock::now() - start)
+                            .count();
+        packet_longest_us_[opcode] = std::max(packet_longest_us_[opcode], uint32_t(us));
+      }
+    }
+    uint32_t opcode;
+    std::chrono::steady_clock::time_point start;
+  } packet_time(opcode);
 
   bool result = false;
   switch (opcode) {
@@ -1451,6 +1487,9 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
       if (!wait_reg_mem_waiting_) {
         wait_reg_mem_waiting_ = true;
         wait_reg_mem_start_ = wait_start;
+        if (graphics_system_) {
+          graphics_system_->RequestVblank();
+        }
         // Counted once per wait; the polls below add only their time.
         ++wait_stat_n_[uint32_t(WaitStat::kWaitRegMem)];
       }
@@ -1514,10 +1553,13 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
           return false;
         }
       }
-      wait_stat_us_[uint32_t(WaitStat::kWaitRegMem)] +=
-          uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
-                       std::chrono::steady_clock::now() - wait_start)
-                       .count());
+      // In ns with the rest carried over: a poll can take less than 1 us, and whole us lost all of it.
+      static uint64_t wait_ns = 0;
+      wait_ns += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                              std::chrono::steady_clock::now() - wait_start)
+                              .count());
+      wait_stat_us_[uint32_t(WaitStat::kWaitRegMem)] += wait_ns / 1000;
+      wait_ns %= 1000;
     }
   } while (!matched);
   wait_reg_mem_waiting_ = false;

@@ -21,6 +21,7 @@
 
 #include <SPIRV/GLSL.std.450.h>
 
+#include <rex/graphics/util/bit_scan.h>
 #include <rex/assert.h>
 #include <rex/cvar.h>
 #include <rex/graphics/flags.h>
@@ -774,7 +775,7 @@ bool VulkanRenderTargetCache::Initialize(uint32_t shared_memory_binding_count) {
       uint32_t transfer_pipeline_layout_descriptor_sets_remaining =
           transfer_pipeline_layout_info.used_descriptor_sets;
       uint32_t transfer_pipeline_layout_descriptor_set_index;
-      while (rex::bit_scan_forward(transfer_pipeline_layout_descriptor_sets_remaining,
+      while (rex::graphics::ScanLowestBit(transfer_pipeline_layout_descriptor_sets_remaining,
                                    &transfer_pipeline_layout_descriptor_set_index)) {
         transfer_pipeline_layout_descriptor_sets_remaining &=
             ~(uint32_t(1) << transfer_pipeline_layout_descriptor_set_index);
@@ -2425,7 +2426,7 @@ VulkanRenderTargetCache::GetHostRenderTargetsFramebuffer(
   uint32_t attachment_count = 0;
   uint32_t depth_and_color_rts_remaining = render_pass_key.depth_and_color_used;
   uint32_t rt_index;
-  while (rex::bit_scan_forward(depth_and_color_rts_remaining, &rt_index)) {
+  while (rex::graphics::ScanLowestBit(depth_and_color_rts_remaining, &rt_index)) {
     depth_and_color_rts_remaining &= ~(uint32_t(1) << rt_index);
     const auto& vulkan_rt =
         *static_cast<const VulkanRenderTarget*>(depth_and_color_render_targets[rt_index]);
@@ -3260,7 +3261,7 @@ VkShaderModule VulkanRenderTargetCache::GetTransferShader(TransferShaderKey key)
       uint32_t source_color_components_remaining = source_color_texture_component_mask;
       uint32_t source_color_component_index;
       while (
-          rex::bit_scan_forward(source_color_components_remaining, &source_color_component_index)) {
+          rex::graphics::ScanLowestBit(source_color_components_remaining, &source_color_component_index)) {
         source_color_components_remaining &= ~(uint32_t(1) << source_color_component_index);
         source_color[i][source_color_component_index] = builder.createCompositeExtract(
             source_color_vec4, source_color_component_type, source_color_component_index);

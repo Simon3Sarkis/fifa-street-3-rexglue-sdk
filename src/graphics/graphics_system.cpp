@@ -39,6 +39,7 @@
 #include <rex/system/kernel_state.h>
 #include <rex/system/xthread.h>
 #include <rex/thread.h>
+#include <rex/ui/flags.h>
 #include <rex/ui/graphics_provider.h>
 #include <rex/ui/window.h>
 #include <rex/ui/windowed_app_context.h>
@@ -51,6 +52,12 @@ REXCVAR_DEFINE_BOOL(store_shaders, true, "GPU",
                     "Store shaders persistently and load them when loading games to avoid "
                     "runtime spikes and freezes when playing the game not for the first time.");
 
+// Off in this branch: GRAW 2 unlocked never waits for a vblank, and its vblank should follow the display.
+REXCVAR_DEFINE_BOOL(vblank_on_demand, false, "GPU",
+                    "With frame_rate_unlocked: raise the guest vblank as soon as the GPU commands wait for it "
+                    "(at most 1000 a second). Off: vblanks only 240 times a second, so a game that waits for "
+                    "one each frame can only run at 240, 120, 80 or 60 FPS")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_BOOL(vblank_host_clock_pacing, false, "GPU",
                     "Pace guest vblank from an absolute host-clock schedule instead of repeatedly "
                     "polling the guest clock")
@@ -339,6 +346,7 @@ X_STATUS GraphicsSystem::SetupGuestGpu(runtime::FunctionDispatcher* function_dis
         // change while the game runs: checked about 10 times a second, the schedule restarts at the
         // new rate.
         uint64_t rate_checked_host_tick = chrono::Clock::QueryHostTickCount();
+        uint64_t vblank_last_host_tick = 0;  // vblank_on_demand
         auto follow_rate_change = [&]() {
           const uint64_t now = chrono::Clock::QueryHostTickCount();
           if (now - rate_checked_host_tick < host_tick_frequency / 10) {
@@ -389,6 +397,23 @@ X_STATUS GraphicsSystem::SetupGuestGpu(runtime::FunctionDispatcher* function_dis
 #if REX_PLATFORM_WIN32
             display_locked = false;
 #endif
+            continue;
+          }
+          if (REXCVAR_GET(frame_rate_unlocked) && REXCVAR_GET(vblank_on_demand)) {
+            // The next vblank when a frame waits for it, or after the usual interval.
+            {
+              std::unique_lock lock(vblank_request_mutex_);
+              vblank_request_cond_.wait_for(
+                  lock, std::chrono::duration<double>(1.0 / refresh_rate_hz),
+                  [this] { return vblank_requested_ || !vsync_worker_running_; });
+              vblank_requested_ = false;
+            }
+            PreciseWaitUntilHostTick(vblank_last_host_tick + host_tick_frequency / 1000,
+                                     host_tick_frequency);
+            MarkVblank();
+            vblank_last_host_tick = chrono::Clock::QueryHostTickCount();
+            next_frame_time = chrono::Clock::QueryGuestTickCount() + vsync_interval_ticks;
+            next_frame_host_tick = vblank_last_host_tick + vsync_interval_host_ticks;
             continue;
           }
 #if REX_PLATFORM_WIN32
@@ -677,6 +702,17 @@ void GraphicsSystem::DispatchInterruptCallback(uint32_t source, uint32_t cpu) {
   uint64_t args[] = {source, interrupt_callback_data_};
   function_dispatcher_->ExecuteInterrupt(thread->thread_state(), interrupt_callback_, args,
                                          rex::countof(args));
+}
+
+void GraphicsSystem::RequestVblank() {
+  if (!REXCVAR_GET(frame_rate_unlocked) || !REXCVAR_GET(vblank_on_demand)) {
+    return;
+  }
+  {
+    std::lock_guard lock(vblank_request_mutex_);
+    vblank_requested_ = true;
+  }
+  vblank_request_cond_.notify_one();
 }
 
 void GraphicsSystem::MarkVblank() {

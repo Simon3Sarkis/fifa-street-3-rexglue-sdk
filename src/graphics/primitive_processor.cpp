@@ -14,6 +14,7 @@
 #include <functional>
 #include <utility>
 
+#include <rex/graphics/util/bit_scan.h>
 #include <rex/assert.h>
 #include <rex/cvar.h>
 #include <rex/dbg.h>
@@ -1458,7 +1459,7 @@ std::pair<uint32_t, uint32_t> PrimitiveProcessor::MemoryInvalidationCallback(
     // Loop until any bits in the 64-bit portion of the L2 bit set are left.
     while (bucket_l2_bits_mask) {
       uint32_t bucket_l2_bit_shift;
-      if (!rex::bit_scan_forward(
+      if (!rex::graphics::ScanLowestBit(
               cache_buckets_non_empty_l2_[bucket_l2_bits_index] & bucket_l2_bits_mask,
               &bucket_l2_bit_shift)) {
         break;
@@ -1477,7 +1478,7 @@ std::pair<uint32_t, uint32_t> PrimitiveProcessor::MemoryInvalidationCallback(
       // set are left.
       while (bucket_l1_bits_mask) {
         uint32_t bucket_l1_bit_shift;
-        if (!rex::bit_scan_forward(
+        if (!rex::graphics::ScanLowestBit(
                 cache_buckets_non_empty_l1_[bucket_l1_bits_index] & bucket_l1_bits_mask,
                 &bucket_l1_bit_shift)) {
           break;

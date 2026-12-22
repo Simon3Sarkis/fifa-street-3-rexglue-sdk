@@ -19,6 +19,7 @@
 #include <vector>
 #include <cmath>
 
+#include <rex/graphics/util/bit_scan.h>
 #include <rex/assert.h>
 #include <rex/cvar.h>
 #include <rex/graphics/flags.h>
@@ -191,7 +192,7 @@ bool IsPixelShaderNeededWithRasterization(const Shader& shader, const RegisterFi
   uint32_t rb_color_mask = regs[XE_GPU_REG_RB_COLOR_MASK];
   uint32_t rts_remaining = shader.writes_color_targets();
   uint32_t rt_index;
-  while (rex::bit_scan_forward(rts_remaining, &rt_index)) {
+  while (rex::graphics::ScanLowestBit(rts_remaining, &rt_index)) {
     rts_remaining &= ~(uint32_t(1) << rt_index);
     uint32_t format_component_count = GetColorRenderTargetFormatComponentCount(
         regs.Get<reg::RB_COLOR_INFO>(reg::RB_COLOR_INFO::rt_register_indices[rt_index])

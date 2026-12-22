@@ -14,6 +14,7 @@
 #include "rex/system/function_dispatcher.h"
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -58,6 +59,8 @@ class GraphicsSystem : public system::IGraphicsSystem {
   ::rex::ui::GraphicsProvider* provider() const override { return provider_.get(); }
   ::rex::ui::Presenter* presenter() const override { return presenter_.get(); }
   // steady_clock time of the last guest vblank, in nanoseconds since its epoch.
+  // The GPU commands wait for something a vblank may bring (vblank_on_demand, only with frame_rate_unlocked).
+  void RequestVblank();
   int64_t last_vblank_steady_ns() const {
     return last_vblank_steady_ns_.load(std::memory_order_relaxed);
   }
@@ -114,6 +117,9 @@ class GraphicsSystem : public system::IGraphicsSystem {
 
   void MarkVblank();
   std::atomic<int64_t> last_vblank_steady_ns_{0};
+  std::mutex vblank_request_mutex_;
+  std::condition_variable vblank_request_cond_;
+  bool vblank_requested_ = false;
 
   memory::Memory* memory_ = nullptr;
   runtime::FunctionDispatcher* function_dispatcher_ = nullptr;
