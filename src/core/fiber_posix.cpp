@@ -69,9 +69,13 @@ void Fiber::SwitchTo(Fiber* target) {
 }
 
 void Fiber::Destroy() {
-  // Thread fibers are destroyed from the owning thread itself.
+  // A thread's own fiber may be destroyed from another thread: ~XThread runs on whichever thread
+  // drops the last reference. That thread's current fiber must stay: without it its next SwitchTo
+  // has nowhere to save to.
   if (is_thread_fiber_) {
-    tls_current_ = nullptr;
+    if (tls_current_ == this) {
+      tls_current_ = nullptr;
+    }
   } else {
     assert(this != tls_current_ && "Destroy called on the currently running fiber");
   }

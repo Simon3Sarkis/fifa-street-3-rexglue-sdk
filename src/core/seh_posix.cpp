@@ -11,7 +11,12 @@
 
 static_assert(REX_PLATFORM_LINUX || REX_PLATFORM_MAC, "This file is POSIX-only");
 
+#include <execinfo.h>
 #include <signal.h>
+#include <unistd.h>
+
+#include <atomic>
+#include <cstdio>
 #include <cstdlib>  // std::abort()
 
 #include <rex/platform/exceptions.h>
@@ -28,6 +33,23 @@ SehThreadState& seh_thread_state() {
 int seh_filter(uint32_t /*code*/, void* /*ep*/) {
   // Not used on POSIX - signal handlers throw directly
   return 0;
+}
+
+/// Says on stderr where the fault was: once the exception is thrown, the stack that led to it is
+/// gone, and a core dump shows only the handler that gave up. The first few faults only.
+static void report_fault(int sig, uintptr_t address) {
+  static std::atomic<int> reports{0};
+  if (reports.fetch_add(1, std::memory_order_relaxed) >= 8) {
+    return;
+  }
+  char line[96];
+  const int length = std::snprintf(line, sizeof(line), "SEH: signal %d at address %#zx, from:\n",
+                                   sig, size_t(address));
+  if (length > 0 && write(STDERR_FILENO, line, size_t(length)) < 0) {
+    return;
+  }
+  void* frames[24];
+  backtrace_symbols_fd(frames, backtrace(frames, 24), STDERR_FILENO);
 }
 
 /// Signal handler for SIGSEGV/SIGBUS/SIGFPE/SIGILL
@@ -62,6 +84,8 @@ static void signal_handler(int sig, siginfo_t* info, void* /*ucontext*/) {
 
   // Get fault address
   uintptr_t address = info ? reinterpret_cast<uintptr_t>(info->si_addr) : 0;
+
+  report_fault(sig, address);
 
   // Store in thread state for potential rethrow
   tls_seh_state.code = static_cast<uint32_t>(code);
