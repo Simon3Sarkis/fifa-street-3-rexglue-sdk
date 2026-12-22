@@ -26,6 +26,11 @@
  *   pressuntil B period X Y R G B tol ms
  *                         like waitpixel, pressing buttons B every period ms while waiting (e.g. START
  *                         until the main menu shows: can't miss the title or overshoot the menu)
+ *   waitset NAME TEXT ms  holds the script until setting NAME's value contains TEXT (!TEXT: no longer
+ *                         contains it), or ms pass (a game can
+ *                         keep where it is in a setting); later events shift as with waitpixel
+ *   pressuntilset B period NAME TEXT ms
+ *                         like waitset, pressing buttons B every period ms while waiting
  *   snap name             saves the game's output frame as <input_script_snap_dir>/<name>.bmp
  *                         (from the presenter, so other windows can't cover it)
  *   set name value        changes a setting at that time (rex::cvar::SetFlagByName), e.g. to turn
@@ -84,7 +89,7 @@ class InputScript {
     float x = 0, y = 0;
     std::string text;
     std::string value;
-    // waitpixel / pressuntil
+    // waitpixel / pressuntil; waitset / pressuntilset have the setting in text and its part in value
     uint8_t rgb[3] = {};
     int tolerance = 0;
     int64_t timeout_ms = 0;

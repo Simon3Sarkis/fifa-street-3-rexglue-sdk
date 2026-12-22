@@ -211,6 +211,20 @@ std::unique_ptr<InputScript> InputScript::Load(const std::filesystem::path& path
         ev.x = 1.0f;
       }
       ev.end_ms = time;
+    } else if (cmd == "WAITSET" || cmd == "PRESSUNTILSET") {
+      ev.kind = Kind::kWait;
+      if (cmd == "PRESSUNTILSET") {
+        std::string spec;
+        if (!(ss >> spec >> ev.period_ms) || !ParseButtons(spec, ev.buttons) || ev.period_ms < 200) {
+          bad("pressuntilset needs buttons and a period of at least 200 ms");
+          continue;
+        }
+      }
+      if (!(ss >> ev.text >> ev.value >> ev.timeout_ms) || ev.timeout_ms <= 0) {
+        bad("needs a setting, a text and timeout_ms");
+        continue;
+      }
+      ev.end_ms = time;
     } else if (cmd == "QUIT") {
       ev.kind = Kind::kQuit;
       ev.end_ms = time;
@@ -319,6 +333,12 @@ uint32_t InputScript::ApplyLocked(uint32_t user_index, X_INPUT_GAMEPAD& pad,
   auto run_wait = [&](int index) {
     const Event& w = events_[index];
     const int64_t waited = real - wait_begin_ms_;
+    if (!w.text.empty()) {
+      // "!TEXT": until it's no longer there.
+      const bool gone = w.value[0] == '!';
+      const std::string value = rex::cvar::GetFlagByName(w.text);
+      probe_matched_ = (value.find(w.value.substr(gone ? 1 : 0)) != std::string::npos) != gone;
+    }
     if (probe_matched_ || waited >= w.timeout_ms) {
       REXSYS_INFO("input_script: t={} ms (line {}): wait {} after {} ms", real, w.line,
                   probe_matched_ ? "matched" : "TIMED OUT", waited);
@@ -332,7 +352,7 @@ uint32_t InputScript::ApplyLocked(uint32_t user_index, X_INPUT_GAMEPAD& pad,
     if (w.period_ms > 0 && w.user == user_index && (waited % w.period_ms) < 150) {
       buttons |= w.buttons;
     }
-    if (real - last_probe_ms_ >= 250) {
+    if (w.text.empty() && real - last_probe_ms_ >= 250) {
       last_probe_ms_ = real;
       probe_event = index;
     }
@@ -352,9 +372,14 @@ uint32_t InputScript::ApplyLocked(uint32_t user_index, X_INPUT_GAMEPAD& pad,
         wait_begin_ms_ = real;
         last_probe_ms_ = 0;
         probe_matched_ = false;
-        REXSYS_INFO("input_script: t={} ms (line {}): {} for pixel {},{} ~ {},{},{} (tol {}, up to {} ms)",
-                    real, ev.line, ev.period_ms ? "press-until" : "wait", ev.x, ev.y, ev.rgb[0],
-                    ev.rgb[1], ev.rgb[2], ev.tolerance, ev.timeout_ms);
+        if (!ev.text.empty()) {
+          REXSYS_INFO("input_script: t={} ms (line {}): {} for {} ~ {} (up to {} ms)", real, ev.line,
+                      ev.period_ms ? "press-until" : "wait", ev.text, ev.value, ev.timeout_ms);
+        } else {
+          REXSYS_INFO("input_script: t={} ms (line {}): {} for pixel {},{} ~ {},{},{} (tol {}, up to {} ms)",
+                      real, ev.line, ev.period_ms ? "press-until" : "wait", ev.x, ev.y, ev.rgb[0],
+                      ev.rgb[1], ev.rgb[2], ev.tolerance, ev.timeout_ms);
+        }
         if (run_wait(int(i))) {
           break;
         }
