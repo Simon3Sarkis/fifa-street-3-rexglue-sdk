@@ -30,7 +30,11 @@ class DeferredCommandBuffer {
                         size_t initial_size_bytes = 1024 * 1024);
 
   void Reset();
-  void Execute(VkCommandBuffer command_buffer);
+  void Execute(VkCommandBuffer command_buffer) { ExecuteStream(command_buffer, command_stream_); }
+  // Any thread: a stream taken with SwapStream.
+  void ExecuteStream(VkCommandBuffer command_buffer, const std::vector<uintmax_t>& command_stream) const;
+  // Gives the recorded commands away and goes on with `stream`'s memory (Reset before recording again).
+  void SwapStream(std::vector<uintmax_t>& stream) { command_stream_.swap(stream); }
 
   // render_pass_begin->pNext of all barriers must be null.
   void CmdVkBeginRenderPass(const VkRenderPassBeginInfo* render_pass_begin,
