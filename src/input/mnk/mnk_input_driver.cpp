@@ -449,6 +449,10 @@ X_RESULT MnkInputDriver::GetDeviceState(DeviceId id, X_INPUT_STATE* out_state) {
   const bool injected = injected_count.load(std::memory_order_relaxed) > 0 ||
                         held_buttons.load(std::memory_order_relaxed) != 0;
   if ((!is_active() || !has_focus_) && !injected) {
+    // A test's key let go in the background: KeyDown must see it go up.
+    for (auto& down : keys_down) {
+      down.store(false, std::memory_order_relaxed);
+    }
     if (out_state) {
       std::memset(out_state, 0, sizeof(*out_state));
       out_state->packet_number = packet_number_;

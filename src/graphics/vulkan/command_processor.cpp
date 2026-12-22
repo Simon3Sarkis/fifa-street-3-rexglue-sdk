@@ -8819,6 +8819,7 @@ void VulkanCommandProcessor::PostSubmission(CommandBuffer command_buffer, VkFenc
 
 void VulkanCommandProcessor::SubmissionThread() {
   rex::thread::set_current_thread_name("GPU Submit");
+  REXGPU_INFO("Vulkan submissions: on a thread of their own (vulkan_submit_thread)");
   const ui::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
   std::unique_lock lock(submission_mutex_);
   while (true) {
