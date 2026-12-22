@@ -489,6 +489,7 @@ X_RESULT InputSystem::GetState(uint32_t user_index, X_INPUT_STATE* out_state) {
 
   X_INPUT_STATE merged = {};
   bool any = false;
+  GuestPadInfo pad_info;
   for (DeviceId id : ids) {
     auto* driver = DriverForDevice(id);
     if (!driver) {
@@ -499,6 +500,10 @@ X_RESULT InputSystem::GetState(uint32_t user_index, X_INPUT_STATE* out_state) {
       continue;
     }
     active_devices_.Observe(user_index, id, state.gamepad);
+    if (!IsNeutral(state.gamepad)) {
+      const DeviceInfo* info = DeviceInfoFor(id);
+      (info && info->synthetic ? pad_info.keyboard_used : pad_info.controller_used) = true;
+    }
     if (!any) {
       merged = state;
       any = true;
@@ -544,6 +549,9 @@ X_RESULT InputSystem::GetState(uint32_t user_index, X_INPUT_STATE* out_state) {
   }
   // Scripted test input goes on top, after the focus gate, so background runs still play it.
   if (script_ && !script_to_pad) {
+    X_INPUT_GAMEPAD scripted = {};
+    script_->Apply(user_index, scripted);
+    pad_info.controller_used = pad_info.controller_used || !IsNeutral(scripted);
     const uint32_t changes = script_->Apply(user_index, merged.gamepad);
     merged.packet_number = static_cast<uint32_t>(merged.packet_number) + changes;
     // A scripted chord counts too, so test scripts can open the menu.
@@ -551,6 +559,14 @@ X_RESULT InputSystem::GetState(uint32_t user_index, X_INPUT_STATE* out_state) {
                       (menu_chord_buttons != 0 &&
                        (static_cast<uint16_t>(merged.gamepad.buttons) & menu_chord_buttons) ==
                            menu_chord_buttons);
+  }
+  if (user_index == 0) {
+    std::lock_guard lock(guest_pad_hook_mutex_);
+    if (guest_pad_hook_) {
+      pad_info.active = active;
+      merged.packet_number = static_cast<uint32_t>(merged.packet_number) +
+                             guest_pad_hook_(merged.gamepad, pad_info);
+    }
   }
   if (menu_chord_down && !menu_chord_down_ && menu_chord_callback_) {
     menu_chord_callback_();

@@ -4822,6 +4822,14 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
           f(XE_GPU_REG_SHADER_CONSTANT_000_X + 13), f(XE_GPU_REG_SHADER_CONSTANT_000_X + 14),
           f(XE_GPU_REG_SHADER_CONSTANT_000_X + 15));
     }
+    if (log_remaining > 0 && HashInList(log_list, debug_ps_hash)) {
+      const xenos::xe_gpu_texture_fetch_t t0 = register_file_->GetTextureFetch(0);
+      REXGPU_INFO("[draw state+] tf0 {}x{} format {} pitch {} mips {}..{} filter mag {} min {} mip {}",
+                  uint32_t(t0.size_2d.width) + 1, uint32_t(t0.size_2d.height) + 1,
+                  uint32_t(t0.format), uint32_t(t0.pitch) << 5, uint32_t(t0.mip_min_level),
+                  uint32_t(t0.mip_max_level), uint32_t(t0.mag_filter), uint32_t(t0.min_filter),
+                  uint32_t(t0.mip_filter));
+    }
     if (HashInList(REXCVAR_GET(debug_skip_draws_ps), debug_ps_hash)) {
       return true;
     }

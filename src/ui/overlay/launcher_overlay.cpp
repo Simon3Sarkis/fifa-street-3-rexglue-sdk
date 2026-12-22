@@ -147,11 +147,12 @@ const AspectChoice kAspects[] = {
 // Button pictures for games that define the button_pictures cvar.
 const AspectChoice kButtonPictures[] = {
     {"auto", "Auto (your controller)",
-     "The buttons of the first connected controller; Xbox ones with none."},
+     "The buttons of the first connected controller; the keyboard's keys with none."},
     {"xbox", "Xbox (original)", "A, B, X, Y, LB, RB, LT, RT."},
     {"playstation", "PlayStation", "Cross, circle, square, triangle, L1, R1, L2, R2."},
     {"nintendo", "Nintendo",
      "Switch letters for the same buttons (see Nintendo buttons), L, R, ZL, ZR, + and -."},
+    {"keyboard", "Keyboard", "The keys that stand for the buttons."},
 };
 
 // Upscaling filter: how the game's picture is fitted to the window (present_effect). Bilinear is
@@ -194,8 +195,6 @@ constexpr AnisoLevel kAniso[] = {
     {"Game default (original)", -1}, {"2x anisotropic", 2}, {"4x anisotropic", 3},
     {"8x anisotropic", 4},           {"16x anisotropic", 5},
 };
-
-const char* const kFxaa[] = {"none", "fxaa", "fxaa_extreme"};
 
 const char* const kTabs[] = {"Display",  "Graphics", "Performance", "Audio",
                              "Controls", "Updates",  "Effects"};
@@ -241,7 +240,7 @@ constexpr int kDeadzones[] = {0, 5, 10, 15, 20, 25, 30};
 // The cvars LauncherDialog::ApplyLive sets; saved with the rest.
 const std::vector<std::string_view> kLiveCvars = {
     "present_effect",       "present_fsr_sharpness_reduction", "present_cas_additional_sharpness",
-    "anisotropic_override", "swap_post_effect",                "show_fps_counter",
+    "anisotropic_override", "show_fps_counter",
     "show_fps_counter_detail", "hid_rumble_enabled",            "hid_rumble_strength",
     "hid_trigger_effect",     "hid_light_bar",                   "hid_nintendo_button_labels",
     "hid_stick_deadzone",     "audio_volume",                    "present_variable_refresh",
@@ -552,14 +551,6 @@ void SettingsModel::LoadFromSettings() {
     }
   }
 
-  const std::string fxaa = Setting<std::string>("swap_post_effect");
-  fxaa_index_ = 0;
-  for (size_t i = 0; i < std::size(kFxaa); ++i) {
-    if (fxaa == kFxaa[i]) {
-      fxaa_index_ = int(i);
-    }
-  }
-
   // Performance overlay: 0 off, 1 Basic (show_fps_counter_detail 0), 2 Advanced (1 or 2).
   fps_index_ = !Setting<bool>("show_fps_counter")
                    ? 0
@@ -746,7 +737,6 @@ void SettingsModel::ApplyLive() {
   }
   rex::cvar::SetFlagByName("present_effect", effect);
   rex::cvar::SetFlagByName("anisotropic_override", std::to_string(kAniso[aniso_index_].value));
-  rex::cvar::SetFlagByName("swap_post_effect", kFxaa[fxaa_index_]);
   if (fps_index_ > 0) {
     rex::cvar::SetFlagByName("show_fps_counter_detail", std::to_string(fps_index_ - 1));
   }
@@ -1727,9 +1717,6 @@ std::vector<SettingsModel::Row> SettingsModel::Rows() const {
       "At once: built when first seen, a short hitch if it takes long. Background: no hitch, but "
       "the object can appear a moment late.",
       true, {"At once", "In background"}, async_shaders_index_);
-  add("Graphics", "edge_smoothing", "Edge smoothing",
-      "FXAA: smooths jagged edges in the finished picture; a little softer.",
-      false, {"Off", "FXAA", "FXAA extreme"}, fxaa_index_);
   add("Graphics", "texture_filtering", "Texture filtering",
       "Anisotropic filtering: sharper ground and walls at shallow angles.", false,
       {"Game default", "2x", "4x", "8x", "16x"}, aniso_index_);
@@ -1785,8 +1772,8 @@ std::vector<SettingsModel::Row> SettingsModel::Rows() const {
         std::move(deadzones), deadzone_index_);
     if (has_button_pictures_) {
       add("Controller", "button_pictures", "Button pictures",
-          "The buttons the game shows. Auto: the first controller connected.", true,
-          {"Auto", "Xbox", "PlayStation", "Nintendo"}, button_pictures_index_);
+          "The buttons the game shows. Auto: the first controller connected, or the keyboard.", true,
+          {"Auto", "Xbox", "PlayStation", "Nintendo", "Keyboard"}, button_pictures_index_);
     }
     add("Controller", "nintendo_buttons", "Nintendo buttons",
         "Switch pads. By position: the bottom button confirms, as on an Xbox pad. By label: A "
@@ -1852,9 +1839,6 @@ bool SettingsModel::Choose(std::string_view key, int index) {
     ApplyLive();
   } else if (key == "new_shaders") {
     pick(async_shaders_index_, 2);
-  } else if (key == "edge_smoothing") {
-    pick(fxaa_index_, int(std::size(kFxaa)));
-    ApplyLive();
   } else if (key == "texture_filtering") {
     pick(aniso_index_, int(std::size(kAniso)));
     ApplyLive();
@@ -2583,15 +2567,6 @@ void LauncherDialog::OnDraw(ImGuiIO& io) {
     }
     row_label("Texture filtering", Applies::kNow);
     if (DrawCombo("##aniso", aniso_index_, aniso, true, field_w)) {
-      ApplyLive();
-    }
-
-    row_label("Edge smoothing", Applies::kNow);
-    if (DrawCombo("##fxaa", fxaa_index_,
-                  {{"Off (original)", "The game's own picture."},
-                   {"FXAA", "Smooths jagged edges, slightly softer picture."},
-                   {"FXAA (extreme)", "Stronger smoothing, softer still."}},
-                  true, field_w)) {
       ApplyLive();
     }
 

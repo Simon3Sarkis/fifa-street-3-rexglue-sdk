@@ -57,6 +57,8 @@ REXCVAR_DEFINE_STRING(keybind_dpad_right, "Shift+Right", "Input/Keybinds/Control
 REXCVAR_DEFINE_STRING(keybind_back, "Z,Tab", "Input/Keybinds/Controller", "Back button");
 REXCVAR_DEFINE_STRING(keybind_start, "X,Return", "Input/Keybinds/Controller", "Start button");
 REXCVAR_DEFINE_STRING(keybind_guide, "", "Input/Keybinds/Controller", "Guide button");
+REXCVAR_DEFINE_STRING(mnk_debug_keys, "", "Input/Debug",
+                      "Test runs: keys held down (\"W,Shift\"), also without the window's focus");
 
 namespace rex::input::mnk {
 
@@ -66,11 +68,12 @@ namespace {
 constexpr rex::input::DeviceId kMnkDevice = static_cast<rex::input::DeviceId>(0x4D4E4B00);
 
 // Bind values are a comma-separated list of alternatives, each optionally
-// carrying modifier prefixes: "Q,I" or "Shift+W". Modifier matching is exact,
-// so "Up" stays silent while Shift is held and "Shift+Up" stays silent without
-// it. That is what lets the D-pad share the arrow keys. A consequence is
-// that binding a bare modifier name ("Shift") can never fire, since holding it
-// makes the live mask non-zero while the bind wants zero.
+// carrying modifier prefixes: "Q,I" or "Shift+W". "Shift+Up" stays silent
+// without Shift, and "Up" stays silent while Shift is held if "Shift+Up" is
+// bound to something: that is what lets the D-pad share the arrow keys. A key
+// whose combination isn't bound works with or without Shift and Ctrl, so that
+// they can be buttons of their own ("Shift" to sprint while "W" walks). With
+// Alt it doesn't: Alt+Enter and the like are for the window.
 constexpr uint8_t kModShift = 1u << 0;
 constexpr uint8_t kModCtrl = 1u << 1;
 constexpr uint8_t kModAlt = 1u << 2;
@@ -122,9 +125,44 @@ std::string_view TrimSpaces(std::string_view s) {
   return s;
 }
 
+template <typename F>
+bool AnyToken(std::string_view binds, F&& check) {
+  while (!binds.empty()) {
+    const size_t comma = binds.find(',');
+    const std::string_view token = TrimSpaces(binds.substr(0, comma));
+    binds = comma == std::string_view::npos ? std::string_view() : binds.substr(comma + 1);
+    if (!token.empty() && check(token)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Whether any button is bound to this key with exactly these modifiers.
+bool CombinationBound(rex::ui::VirtualKey vk, uint8_t mods) {
+  auto bound = [&](const std::string& binds) {
+    return AnyToken(binds, [&](std::string_view token) {
+      return TakeModifiers(token) == mods && rex::ui::ParseVirtualKey(token) == vk;
+    });
+  };
+  return bound(REXCVAR_GET(keybind_a)) || bound(REXCVAR_GET(keybind_b)) ||
+         bound(REXCVAR_GET(keybind_x)) || bound(REXCVAR_GET(keybind_y)) ||
+         bound(REXCVAR_GET(keybind_left_trigger)) || bound(REXCVAR_GET(keybind_right_trigger)) ||
+         bound(REXCVAR_GET(keybind_left_shoulder)) || bound(REXCVAR_GET(keybind_right_shoulder)) ||
+         bound(REXCVAR_GET(keybind_lstick_up)) || bound(REXCVAR_GET(keybind_lstick_down)) ||
+         bound(REXCVAR_GET(keybind_lstick_left)) || bound(REXCVAR_GET(keybind_lstick_right)) ||
+         bound(REXCVAR_GET(keybind_lstick_press)) || bound(REXCVAR_GET(keybind_rstick_up)) ||
+         bound(REXCVAR_GET(keybind_rstick_down)) || bound(REXCVAR_GET(keybind_rstick_left)) ||
+         bound(REXCVAR_GET(keybind_rstick_right)) || bound(REXCVAR_GET(keybind_rstick_press)) ||
+         bound(REXCVAR_GET(keybind_dpad_up)) || bound(REXCVAR_GET(keybind_dpad_down)) ||
+         bound(REXCVAR_GET(keybind_dpad_left)) || bound(REXCVAR_GET(keybind_dpad_right)) ||
+         bound(REXCVAR_GET(keybind_back)) || bound(REXCVAR_GET(keybind_start)) ||
+         bound(REXCVAR_GET(keybind_guide));
+}
+
 bool TokenPressed(const bool (&key_down)[256], std::string_view token, uint8_t live_mods) {
-  uint8_t want = TakeModifiers(token);
-  if (want != live_mods) {
+  const uint8_t want = TakeModifiers(token);
+  if (want && want != live_mods) {
     return false;
   }
   rex::ui::VirtualKey vk = rex::ui::ParseVirtualKey(token);
@@ -132,7 +170,9 @@ bool TokenPressed(const bool (&key_down)[256], std::string_view token, uint8_t l
     return false;
   }
   uint16_t idx = static_cast<uint16_t>(vk);
-  return idx < 256 && key_down[idx];
+  return idx < 256 && key_down[idx] &&
+         (want || !live_mods || vk == rex::ui::VirtualKey::kMenu ||
+          (!(live_mods & kModAlt) && !CombinationBound(vk, live_mods)));
 }
 
 std::atomic<bool> mouse_look_active{true};
@@ -202,21 +242,9 @@ bool MnkInputDriver::IsEnabled() const {
 
 static bool IsBindPressed(const bool (&key_down)[256], const std::string& cvar_val) {
   const uint8_t live_mods = LiveModifiers(key_down);
-  std::string_view rest(cvar_val);
-  while (!rest.empty()) {
-    size_t comma = rest.find(',');
-    std::string_view token = rest.substr(0, comma);
-    if (comma == std::string_view::npos) {
-      rest = std::string_view();
-    } else {
-      rest.remove_prefix(comma + 1);
-    }
-    token = TrimSpaces(token);
-    if (!token.empty() && TokenPressed(key_down, token, live_mods)) {
-      return true;
-    }
-  }
-  return false;
+  return AnyToken(cvar_val, [&](std::string_view token) {
+    return TokenPressed(key_down, token, live_mods);
+  });
 }
 
 void MnkInputDriver::EnumerateDevices(std::vector<DeviceInfo>& out) {
@@ -264,7 +292,8 @@ X_RESULT MnkInputDriver::GetDeviceState(DeviceId id, X_INPUT_STATE* out_state) {
   QueueMouseCaptureUpdate(IsEnabled() && REXCVAR_GET(mnk_mouse) && IsMouseLookActive() &&
                           has_focus_ && is_active());
 
-  if (!is_active() || !has_focus_) {
+  const std::string debug_keys = REXCVAR_GET(mnk_debug_keys);
+  if (!is_active() || (!has_focus_ && debug_keys.empty())) {
     if (out_state) {
       std::memset(out_state, 0, sizeof(*out_state));
       out_state->packet_number = packet_number_;
@@ -274,61 +303,70 @@ X_RESULT MnkInputDriver::GetDeviceState(DeviceId id, X_INPUT_STATE* out_state) {
 
   std::lock_guard lock(state_mutex_);
 
+  bool key_down[256];  // with the test's
+  std::copy(std::begin(key_down_), std::end(key_down_), key_down);
+  AnyToken(debug_keys, [&](std::string_view token) {
+    if (const auto vk = static_cast<uint16_t>(rex::ui::ParseVirtualKey(token)); vk && vk < 256) {
+      key_down[vk] = true;
+    }
+    return false;
+  });
+
   uint16_t buttons = 0;
-  if (IsBindPressed(key_down_, REXCVAR_GET(keybind_a)))
+  if (IsBindPressed(key_down, REXCVAR_GET(keybind_a)))
     buttons |= X_INPUT_GAMEPAD_A;
-  if (IsBindPressed(key_down_, REXCVAR_GET(keybind_b)))
+  if (IsBindPressed(key_down, REXCVAR_GET(keybind_b)))
     buttons |= X_INPUT_GAMEPAD_B;
-  if (IsBindPressed(key_down_, REXCVAR_GET(keybind_x)))
+  if (IsBindPressed(key_down, REXCVAR_GET(keybind_x)))
     buttons |= X_INPUT_GAMEPAD_X;
-  if (IsBindPressed(key_down_, REXCVAR_GET(keybind_y)))
+  if (IsBindPressed(key_down, REXCVAR_GET(keybind_y)))
     buttons |= X_INPUT_GAMEPAD_Y;
-  if (IsBindPressed(key_down_, REXCVAR_GET(keybind_left_shoulder)))
+  if (IsBindPressed(key_down, REXCVAR_GET(keybind_left_shoulder)))
     buttons |= X_INPUT_GAMEPAD_LEFT_SHOULDER;
-  if (IsBindPressed(key_down_, REXCVAR_GET(keybind_right_shoulder)))
+  if (IsBindPressed(key_down, REXCVAR_GET(keybind_right_shoulder)))
     buttons |= X_INPUT_GAMEPAD_RIGHT_SHOULDER;
-  if (IsBindPressed(key_down_, REXCVAR_GET(keybind_lstick_press)))
+  if (IsBindPressed(key_down, REXCVAR_GET(keybind_lstick_press)))
     buttons |= X_INPUT_GAMEPAD_LEFT_THUMB;
-  if (IsBindPressed(key_down_, REXCVAR_GET(keybind_rstick_press)))
+  if (IsBindPressed(key_down, REXCVAR_GET(keybind_rstick_press)))
     buttons |= X_INPUT_GAMEPAD_RIGHT_THUMB;
-  if (IsBindPressed(key_down_, REXCVAR_GET(keybind_back)))
+  if (IsBindPressed(key_down, REXCVAR_GET(keybind_back)))
     buttons |= X_INPUT_GAMEPAD_BACK;
-  if (IsBindPressed(key_down_, REXCVAR_GET(keybind_start)))
+  if (IsBindPressed(key_down, REXCVAR_GET(keybind_start)))
     buttons |= X_INPUT_GAMEPAD_START;
-  if (IsBindPressed(key_down_, REXCVAR_GET(keybind_guide)))
+  if (IsBindPressed(key_down, REXCVAR_GET(keybind_guide)))
     buttons |= X_INPUT_GAMEPAD_GUIDE;
-  if (IsBindPressed(key_down_, REXCVAR_GET(keybind_dpad_up)))
+  if (IsBindPressed(key_down, REXCVAR_GET(keybind_dpad_up)))
     buttons |= X_INPUT_GAMEPAD_DPAD_UP;
-  if (IsBindPressed(key_down_, REXCVAR_GET(keybind_dpad_down)))
+  if (IsBindPressed(key_down, REXCVAR_GET(keybind_dpad_down)))
     buttons |= X_INPUT_GAMEPAD_DPAD_DOWN;
-  if (IsBindPressed(key_down_, REXCVAR_GET(keybind_dpad_left)))
+  if (IsBindPressed(key_down, REXCVAR_GET(keybind_dpad_left)))
     buttons |= X_INPUT_GAMEPAD_DPAD_LEFT;
-  if (IsBindPressed(key_down_, REXCVAR_GET(keybind_dpad_right)))
+  if (IsBindPressed(key_down, REXCVAR_GET(keybind_dpad_right)))
     buttons |= X_INPUT_GAMEPAD_DPAD_RIGHT;
 
-  uint8_t lt = IsBindPressed(key_down_, REXCVAR_GET(keybind_left_trigger)) ? 0xFF : 0;
-  uint8_t rt = IsBindPressed(key_down_, REXCVAR_GET(keybind_right_trigger)) ? 0xFF : 0;
+  uint8_t lt = IsBindPressed(key_down, REXCVAR_GET(keybind_left_trigger)) ? 0xFF : 0;
+  uint8_t rt = IsBindPressed(key_down, REXCVAR_GET(keybind_right_trigger)) ? 0xFF : 0;
 
   int32_t lx = 0;
   int32_t ly = 0;
-  if (IsBindPressed(key_down_, REXCVAR_GET(keybind_lstick_left)))
+  if (IsBindPressed(key_down, REXCVAR_GET(keybind_lstick_left)))
     lx -= INT16_MAX;
-  if (IsBindPressed(key_down_, REXCVAR_GET(keybind_lstick_right)))
+  if (IsBindPressed(key_down, REXCVAR_GET(keybind_lstick_right)))
     lx += INT16_MAX;
-  if (IsBindPressed(key_down_, REXCVAR_GET(keybind_lstick_up)))
+  if (IsBindPressed(key_down, REXCVAR_GET(keybind_lstick_up)))
     ly += INT16_MAX;
-  if (IsBindPressed(key_down_, REXCVAR_GET(keybind_lstick_down)))
+  if (IsBindPressed(key_down, REXCVAR_GET(keybind_lstick_down)))
     ly -= INT16_MAX;
 
   int32_t rx = 0;
   int32_t ry = 0;
-  if (IsBindPressed(key_down_, REXCVAR_GET(keybind_rstick_left)))
+  if (IsBindPressed(key_down, REXCVAR_GET(keybind_rstick_left)))
     rx -= INT16_MAX;
-  if (IsBindPressed(key_down_, REXCVAR_GET(keybind_rstick_right)))
+  if (IsBindPressed(key_down, REXCVAR_GET(keybind_rstick_right)))
     rx += INT16_MAX;
-  if (IsBindPressed(key_down_, REXCVAR_GET(keybind_rstick_up)))
+  if (IsBindPressed(key_down, REXCVAR_GET(keybind_rstick_up)))
     ry += INT16_MAX;
-  if (IsBindPressed(key_down_, REXCVAR_GET(keybind_rstick_down)))
+  if (IsBindPressed(key_down, REXCVAR_GET(keybind_rstick_down)))
     ry -= INT16_MAX;
 
   if (REXCVAR_GET(mnk_mouse) && IsMouseLookActive()) {

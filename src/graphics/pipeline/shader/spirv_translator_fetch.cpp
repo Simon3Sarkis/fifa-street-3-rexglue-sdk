@@ -11,9 +11,12 @@
 
 #include <climits>
 #include <cmath>
+#include <cstdio>
 #include <memory>
 #include <sstream>
+#include <string>
 #include <utility>
+#include <vector>
 
 #include <SPIRV/GLSL.std.450.h>
 #include <fmt/format.h>
@@ -1855,6 +1858,14 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
           SampleTexture(texture_parameters, image_operands_mask, image_2d_array_or_cube_unsigned,
                         image_2d_array_or_cube_signed, sampler, is_any_unsigned, is_any_signed,
                         sample_result_unsigned, sample_result_signed);
+          if (use_computed_lod && instr.dimension == xenos::FetchOpDimension::k2D &&
+              is_pixel_shader() && SharpMagnificationWanted()) {
+            // Alpha weighting only makes sense where the texture is a picture with coverage.
+            sample_result_unsigned = SampleMagnifiedSharp(
+                image_2d_array_or_cube_unsigned, sampler, coordinates[0], coordinates[1],
+                gradients_h, gradients_v, is_any_unsigned, sample_result_unsigned,
+                used_result_components == 0b1111);
+          }
         }
 
         // Swizzle the result components manually if needed, to `result`.
@@ -2221,6 +2232,218 @@ void SpirvShaderTranslator::SampleTexture(spv::Builder::TextureParameters& textu
     (i ? result_signed_out : result_unsigned_out) =
         sign_if.createMergePhi(sign_result, const_float4_0_);
   }
+}
+
+bool SpirvShaderTranslator::SharpMagnificationWanted() const {
+  const std::string& list = REXCVAR_GET(texture_sharp_magnification_ps);
+  if (list.empty()) {
+    return false;
+  }
+  char hash[17];
+  std::snprintf(hash, sizeof(hash), "%016llX",
+                static_cast<unsigned long long>(current_shader().ucode_data_hash()));
+  return list.find(hash) != std::string::npos;
+}
+
+// Edge-directed 12-texel reconstruction for enlarged 2D art, after the EASU filter of AMD FidelityFX
+// Super Resolution 1 (MIT license): the direction and strength of the edge are taken from the
+// brightness of the 12 texels around the position, and a Lanczos-like kernel is stretched along that
+// edge. A contrast step then narrows the edges that enlarging has widened. The result never leaves
+// the range of the surrounding texels, so no halos appear. Texels are read through the sampler at
+// their centers, which keeps the wrapping modes. Applies only where a texel covers more than about
+// 1.25 pixels; elsewhere `bilinear` is returned.
+spv::Id SpirvShaderTranslator::SampleMagnifiedSharp(spv::Id image, spv::Id sampler, spv::Id u,
+                                                    spv::Id v, spv::Id gradient_h,
+                                                    spv::Id gradient_v, spv::Id is_needed,
+                                                    spv::Id bilinear, bool alpha_weighted) {
+  using Id = spv::Id;
+  SpirvBuilder& b = *builder_;
+  const Id f1 = type_float_;
+  const Id f4 = type_float4_;
+  const Id one = b.makeFloatConstant(1.0f);
+  const Id zero = const_float_0_;
+  auto k = [&](float x) { return b.makeFloatConstant(x); };
+  auto add = [&](Id x, Id y) { return b.createBinOp(spv::OpFAdd, f1, x, y); };
+  auto sub = [&](Id x, Id y) { return b.createBinOp(spv::OpFSub, f1, x, y); };
+  auto mul = [&](Id x, Id y) { return b.createBinOp(spv::OpFMul, f1, x, y); };
+  auto div = [&](Id x, Id y) { return b.createBinOp(spv::OpFDiv, f1, x, y); };
+  auto ext1 = [&](int op, Id x) {
+    return b.createUnaryBuiltinCall(f1, ext_inst_glsl_std_450_, op, x);
+  };
+  auto ext2 = [&](Id type, int op, Id x, Id y) {
+    return b.createBinBuiltinCall(type, ext_inst_glsl_std_450_, op, x, y);
+  };
+  auto abs1 = [&](Id x) { return ext1(GLSLstd450FAbs, x); };
+  auto max1 = [&](Id x, Id y) { return ext2(f1, GLSLstd450FMax, x, y); };
+  auto min1 = [&](Id x, Id y) { return ext2(f1, GLSLstd450FMin, x, y); };
+  auto saturate = [&](Id x) {
+    return b.createTriBuiltinCall(f1, ext_inst_glsl_std_450_, GLSLstd450FClamp, x, zero, one);
+  };
+  auto add4 = [&](Id x, Id y) { return b.createBinOp(spv::OpFAdd, f4, x, y); };
+  auto sub4 = [&](Id x, Id y) { return b.createBinOp(spv::OpFSub, f4, x, y); };
+  auto scale4 = [&](Id x, Id s) { return b.createBinOp(spv::OpVectorTimesScalar, f4, x, s); };
+  auto min4 = [&](Id x, Id y) { return ext2(f4, GLSLstd450FMin, x, y); };
+  auto max4 = [&](Id x, Id y) { return ext2(f4, GLSLstd450FMax, x, y); };
+  auto component = [&](Id x, unsigned int i) {
+    return b.createCompositeExtract(x, b.getContainedTypeId(b.getTypeId(x)), i);
+  };
+  auto splat4 = [&](Id x) {
+    return b.createCompositeConstruct(f4, std::vector<Id>{x, x, x, x});
+  };
+
+  // The real size of the host image (render targets may be larger than the guest texture).
+  b.addCapability(spv::CapabilityImageQuery);
+  spv::Builder::TextureParameters size_parameters = {};
+  size_parameters.sampler = image;
+  size_parameters.lod = const_int_0_;
+  Id size = b.createTextureQueryCall(spv::OpImageQuerySizeLod, size_parameters, false);
+  Id width = b.createUnaryOp(spv::OpConvertSToF, f1, component(size, 0));
+  Id height = b.createUnaryOp(spv::OpConvertSToF, f1, component(size, 1));
+  // Texels per pixel, along the pixel axis that covers more of them.
+  auto squared_texels = [&](Id gradient) {
+    Id x = mul(component(gradient, 0), width);
+    Id y = mul(component(gradient, 1), height);
+    return add(mul(x, x), mul(y, y));
+  };
+  Id texels_squared = max1(squared_texels(gradient_h), squared_texels(gradient_v));
+  Id is_magnified =
+      b.createBinOp(spv::OpLogicalAnd, type_bool_, is_needed,
+                    b.createBinOp(spv::OpFOrdLessThan, type_bool_, texels_squared, k(0.64f)));
+
+  SpirvBuilder::IfBuilder if_magnified(is_magnified, spv::SelectionControlDontFlattenMask, b);
+  Id sharp;
+  {
+    Id position_x = sub(mul(u, width), k(0.5f));
+    Id position_y = sub(mul(v, height), k(0.5f));
+    Id base_x = ext1(GLSLstd450Floor, position_x);
+    Id base_y = ext1(GLSLstd450Floor, position_y);
+    Id px = sub(position_x, base_x);
+    Id py = sub(position_y, base_y);
+    Id qx = sub(one, px);
+    Id qy = sub(one, py);
+
+    //      b c
+    //    e f g h
+    //    i j k l
+    //      n o
+    enum Tap { kB, kC, kE, kF, kG, kH, kI, kJ, kK, kL, kN, kO, kTapCount };
+    static constexpr int kOffsets[kTapCount][2] = {{0, -1}, {1, -1}, {-1, 0}, {0, 0},
+                                                   {1, 0},  {2, 0},  {-1, 1}, {0, 1},
+                                                   {1, 1},  {2, 1},  {0, 2},  {1, 2}};
+    Id sampled_image = b.createBinOp(
+        spv::OpSampledImage, b.makeSampledImageType(b.getTypeId(image)), image, sampler);
+    Id taps[kTapCount], luma[kTapCount];
+    for (int i = 0; i < kTapCount; ++i) {
+      spv::Builder::TextureParameters tap_parameters = {};
+      tap_parameters.sampler = sampled_image;
+      tap_parameters.coords = b.createCompositeConstruct(
+          type_float3_, std::vector<Id>{div(add(base_x, k(float(kOffsets[i][0]) + 0.5f)), width),
+                                        div(add(base_y, k(float(kOffsets[i][1]) + 0.5f)), height),
+                                        zero});
+      tap_parameters.lod = zero;
+      Id tap = b.createTextureCall(spv::NoPrecision, f4, false, false, false, false, false,
+                                   tap_parameters, spv::ImageOperandsLodMask);
+      if (alpha_weighted) {
+        Id a = component(tap, 3);
+        tap = b.createCompositeConstruct(
+            f4, std::vector<Id>{mul(component(tap, 0), a), mul(component(tap, 1), a),
+                                mul(component(tap, 2), a), a});
+      }
+      taps[i] = tap;
+      luma[i] = add(add(mul(add(component(tap, 0), component(tap, 2)), k(0.5f)), component(tap, 1)),
+                    component(tap, 3));
+    }
+
+    // Edge direction and length, from the four plus-shaped neighborhoods of f, g, j and k.
+    Id direction_x = zero, direction_y = zero, edge = zero;
+    auto analyze = [&](Id weight, Tap up, Tap left, Tap center, Tap right, Tap down) {
+      auto axis = [&](Id low, Id middle, Id high, Id& direction) {
+        Id step = max1(abs1(sub(high, middle)), abs1(sub(middle, low)));
+        Id difference = sub(high, low);
+        direction = add(direction, mul(difference, weight));
+        Id amount = saturate(div(abs1(difference), max1(step, k(1.0f / 65536.0f))));
+        edge = add(edge, mul(mul(amount, amount), weight));
+      };
+      axis(luma[left], luma[center], luma[right], direction_x);
+      axis(luma[up], luma[center], luma[down], direction_y);
+    };
+    analyze(mul(qx, qy), kB, kE, kF, kG, kJ);
+    analyze(mul(px, qy), kC, kF, kG, kH, kK);
+    analyze(mul(qx, py), kF, kI, kJ, kK, kN);
+    analyze(mul(px, py), kG, kJ, kK, kL, kO);
+
+    Id length_squared = add(mul(direction_x, direction_x), mul(direction_y, direction_y));
+    Id is_flat =
+        b.createBinOp(spv::OpFOrdLessThan, type_bool_, length_squared, k(1.0f / 32768.0f));
+    Id length_reciprocal = ext1(GLSLstd450InverseSqrt, max1(length_squared, k(1.0f / 32768.0f)));
+    direction_x =
+        b.createTriOp(spv::OpSelect, f1, is_flat, one, mul(direction_x, length_reciprocal));
+    direction_y =
+        b.createTriOp(spv::OpSelect, f1, is_flat, zero, mul(direction_y, length_reciprocal));
+    edge = mul(edge, k(0.5f));
+    edge = mul(edge, edge);
+    Id stretch = div(one, max1(abs1(direction_x), abs1(direction_y)));
+    Id scale_along = add(one, mul(sub(stretch, one), edge));
+    Id scale_across = add(one, mul(edge, k(-0.5f)));
+    Id lobe = add(k(0.5f), mul(edge, k(-0.29f)));
+    Id clip = div(one, lobe);
+
+    Id sum = splat4(zero), weights = zero;
+    for (int i = 0; i < kTapCount; ++i) {
+      Id x = sub(k(float(kOffsets[i][0])), px);
+      Id y = sub(k(float(kOffsets[i][1])), py);
+      Id along = mul(add(mul(x, direction_x), mul(y, direction_y)), scale_along);
+      Id across = mul(sub(mul(y, direction_x), mul(x, direction_y)), scale_across);
+      Id d2 = min1(add(mul(along, along), mul(across, across)), clip);
+      Id window_b = sub(mul(d2, k(0.4f)), one);
+      Id window_a = sub(mul(lobe, d2), one);
+      window_b = sub(mul(mul(window_b, window_b), k(25.0f / 16.0f)), k(9.0f / 16.0f));
+      Id weight = mul(window_b, mul(window_a, window_a));
+      sum = add4(sum, scale4(taps[i], weight));
+      weights = add(weights, weight);
+    }
+    Id color = scale4(sum, div(one, weights));
+    Id inner_min = min4(min4(taps[kF], taps[kG]), min4(taps[kJ], taps[kK]));
+    Id inner_max = max4(max4(taps[kF], taps[kG]), max4(taps[kJ], taps[kK]));
+    color = min4(max4(color, inner_min), inner_max);
+
+    // Narrow the edges: push away from the local average, by how much contrast there is.
+    Id average = splat4(zero);
+    Id all_min = taps[0], all_max = taps[0], luma_min = luma[0], luma_max = luma[0];
+    for (int i = 0; i < kTapCount; ++i) {
+      bool is_inner = i == kF || i == kG || i == kJ || i == kK;
+      average = add4(average, scale4(taps[i], k(is_inner ? 2.0f / 16.0f : 1.0f / 16.0f)));
+      if (i) {
+        all_min = min4(all_min, taps[i]);
+        all_max = max4(all_max, taps[i]);
+        luma_min = min1(luma_min, luma[i]);
+        luma_max = max1(luma_max, luma[i]);
+      }
+    }
+    Id contrast = saturate(div(sub(luma_max, luma_min), k(0.6f)));
+    Id pixels_per_texel =
+        ext1(GLSLstd450InverseSqrt, max1(texels_squared, k(1.0f / 65536.0f)));
+    Id amount = mul(mul(contrast, k(0.6f)), saturate(sub(pixels_per_texel, one)));
+    color = add4(color, scale4(sub4(color, average), amount));
+    color = min4(max4(color, all_min), all_max);
+
+    if (alpha_weighted) {
+      Id a = component(color, 3);
+      Id has_color = b.createBinOp(spv::OpFOrdGreaterThan, type_bool_, a, k(1.0f / 512.0f));
+      Id a_reciprocal = div(one, max1(a, k(1.0f / 512.0f)));
+      std::vector<Id> components;
+      for (unsigned int i = 0; i < 3; ++i) {
+        components.push_back(b.createTriOp(spv::OpSelect, f1, has_color,
+                                           min1(mul(component(color, i), a_reciprocal), one),
+                                           component(bilinear, i)));
+      }
+      components.push_back(a);
+      color = b.createCompositeConstruct(f4, components);
+    }
+    sharp = color;
+  }
+  if_magnified.makeEndIf();
+  return if_magnified.createMergePhi(sharp, bilinear);
 }
 
 spv::Id SpirvShaderTranslator::QueryTextureLod(spv::Builder::TextureParameters& texture_parameters,

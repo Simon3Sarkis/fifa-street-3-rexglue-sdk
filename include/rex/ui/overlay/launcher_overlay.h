@@ -146,7 +146,7 @@ class SettingsModel {
   bool hold_ = false;   // HoldChanges: ApplyDisplay / ApplyLive do nothing
   Snapshot applied_;    // the choices last applied (HoldChanges, ApplyChanges)
   // The options that change while the game runs (upscaling filter, sharpening, texture
-  // filtering, FXAA, FPS counter, controller, volume): set their cvars now.
+  // filtering, FPS counter, controller, volume): set their cvars now.
   void ApplyLive();
   void SaveForNextStart();
   std::vector<Choice> RefreshChoices() const;
@@ -196,7 +196,6 @@ class SettingsModel {
   int upscale_index_ = 0;      // see kUpscalers in the .cpp (0 = bilinear, the original)
   int sharpness_index_ = 3;    // see kSharpness in the .cpp
   int aniso_index_ = 0;        // 0 = the game's own filtering, then 2x..16x
-  int fxaa_index_ = 0;         // 0 off, 1 FXAA, 2 FXAA (extreme)
   int fps_index_ = 0;          // 0 off, 1 FPS, 2 FPS + frame time, 3 detailed
   int update_check_index_ = 1; // 0 off, 1 on (Options::update_check_cvar)
   // Controls tab (SDL input's hid_* settings).

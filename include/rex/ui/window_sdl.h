@@ -34,6 +34,8 @@ class WindowSDL final : public Window {
   void* GetNativeWindowHandle() const override;
   bool SetRelativeMouseMode(bool enable) override;
   bool WarpMouseToCenter(int32_t& x_out, int32_t& y_out) override;
+  bool SetCursorImage(const uint8_t* rgba, uint32_t width, uint32_t height, uint32_t hot_x,
+                      uint32_t hot_y) override;
   void ApplyDisplaySettings() override;
   SDL_Window* sdl_window() const { return sdl_window_; }
 
@@ -89,6 +91,7 @@ class WindowSDL final : public Window {
   std::atomic<bool> paint_pending_{false};
   // Auto-hide cursor bookkeeping (CursorVisibility::kAutoHidden).
   SDL_TimerID cursor_hide_timer_ = 0;
+  SDL_Cursor* cursor_image_ = nullptr;  // SetCursorImage's; null = the system's own
 };
 
 }  // namespace rex::ui

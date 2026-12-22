@@ -15,6 +15,7 @@
 
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <vector>
 
 #include <rex/input/device_assignment.h>
@@ -48,6 +49,20 @@ class InputSystem : public system::IInputSystem {
   /// it is released (per button), so the press that closed the menu doesn't reach the game.
   /// Also done by itself whenever the active callback turns from false to true.
   void IgnoreButtonsHeldNow();
+  /// The game's own say over user 0's pad, on the guest thread that polls input: `pad` is what the
+  /// guest is about to get (all zero while a host menu is open, `active` false); the hook may add
+  /// presses. `controller_used`: a controller (or a test script), not the keyboard, is in use right
+  /// now; `keyboard_used`: the keyboard is. Returns how often its own presses have changed so far.
+  struct GuestPadInfo {
+    bool active = true;
+    bool controller_used = false;
+    bool keyboard_used = false;
+  };
+  using GuestPadHook = std::function<uint32_t(X_INPUT_GAMEPAD& pad, const GuestPadInfo& info)>;
+  void SetGuestPadHook(GuestPadHook hook) {
+    std::lock_guard lock(guest_pad_hook_mutex_);
+    guest_pad_hook_ = std::move(hook);
+  }
   /// Timed test input merged into the guest pad (see input_script.h). Null turns it off.
   void SetScript(std::unique_ptr<InputScript> script) { script_ = std::move(script); }
   /// Hook for the script's `snap` command (no-op without a script).
@@ -85,6 +100,8 @@ class InputSystem : public system::IInputSystem {
   std::function<bool()> active_callback_ = nullptr;
   std::function<void()> menu_chord_callback_ = nullptr;
   bool menu_chord_down_ = false;
+  std::mutex guest_pad_hook_mutex_;
+  GuestPadHook guest_pad_hook_;
 
   // Per guest user: keeping the menu chord's buttons and buttons held across a host menu away
   // from the guest (FilterGuestButtons).

@@ -43,10 +43,6 @@
 #include <rex/ui/window.h>
 #include <rex/ui/windowed_app_context.h>
 
-REXCVAR_DEFINE_STRING(swap_post_effect, "none", "GPU", "Swap post effect: none, fxaa, fxaa_extreme")
-    .allowed({"none", "fxaa", "fxaa_extreme"})
-    .lifecycle(rex::cvar::Lifecycle::kHotReload);
-
 REXCVAR_DEFINE_BOOL(store_shaders, true, "GPU",
                     "Store shaders persistently and load them when loading games to avoid "
                     "runtime spikes and freezes when playing the game not for the first time.");
@@ -100,25 +96,6 @@ REXCVAR_DEFINE_BOOL(keep_timer_resolution, true, "GPU",
 REXCVAR_DEFINE_BOOL(vblank_no_vsync_use_present_limiter, false, "GPU",
                     "Use the host present limiter FPS as the guest no-vsync vblank cadence")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
-
-namespace {
-
-rex::graphics::CommandProcessor::SwapPostEffect ParseSwapPostEffect(
-    const std::string& effect_name) {
-  std::string lowered = effect_name;
-  std::transform(lowered.begin(), lowered.end(), lowered.begin(), [](unsigned char c) {
-    c = static_cast<unsigned char>(std::tolower(c));
-    return c == '-' ? '_' : char(c);
-  });
-  if (lowered == "fxaa") {
-    return rex::graphics::CommandProcessor::SwapPostEffect::kFxaa;
-  }
-  if (lowered == "fxaa_extreme" || lowered == "extreme") {
-    return rex::graphics::CommandProcessor::SwapPostEffect::kFxaaExtreme;
-  }
-  return rex::graphics::CommandProcessor::SwapPostEffect::kNone;
-}
-}  // namespace
 
 namespace rex::graphics {
 
@@ -273,16 +250,6 @@ X_STATUS GraphicsSystem::SetupGuestGpu(runtime::FunctionDispatcher* function_dis
     REXGPU_ERROR("Unable to initialize command processor");
     return X_STATUS_UNSUCCESSFUL;
   }
-  command_processor_->SetDesiredSwapPostEffect(ParseSwapPostEffect(REXCVAR_GET(swap_post_effect)));
-  // The options menu (and input-script `set`) switch FXAA while the game runs; the command
-  // processor takes it at its next swap.
-  rex::cvar::RegisterChangeCallback("swap_post_effect", [this](std::string_view, std::string_view) {
-    if (command_processor_) {
-      command_processor_->SetDesiredSwapPostEffect(
-          ParseSwapPostEffect(REXCVAR_GET(swap_post_effect)));
-    }
-  });
-
   // Register GPU MMIO handlers
   // GPU registers are at 0x7FC80000-0x7FCFFFFF
   memory_->AddVirtualMappedRange(0x7FC80000,  // base address
@@ -540,7 +507,6 @@ X_STATUS GraphicsSystem::SetupGuestGpu(runtime::FunctionDispatcher* function_dis
 
 void GraphicsSystem::Shutdown() {
   shutting_down_.store(true, std::memory_order_release);
-  rex::cvar::UnregisterChangeCallbacks("swap_post_effect");
 
   if (command_processor_) {
     command_processor_->Shutdown();

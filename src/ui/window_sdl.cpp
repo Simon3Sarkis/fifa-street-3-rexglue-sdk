@@ -202,6 +202,11 @@ void WindowSDL::PerformClose() {
 }
 
 void WindowSDL::DestroySDLWindow() {
+  if (cursor_image_) {
+    SDL_SetCursor(SDL_GetDefaultCursor());
+    SDL_DestroyCursor(cursor_image_);
+    cursor_image_ = nullptr;
+  }
   if (cursor_hide_timer_) {
     SDL_RemoveTimer(cursor_hide_timer_);
     cursor_hide_timer_ = 0;
@@ -440,6 +445,30 @@ void WindowSDL::ApplyTextInputActiveNow() {
 void WindowSDL::ApplyNewCursorVisibility(CursorVisibility old_cursor_visibility) {
   (void)old_cursor_visibility;
   ApplyCursorVisibilityNow();
+}
+
+bool WindowSDL::SetCursorImage(const uint8_t* rgba, uint32_t width, uint32_t height,
+                               uint32_t hot_x, uint32_t hot_y) {
+  SDL_Cursor* cursor = nullptr;
+  if (rgba) {
+    SDL_Surface* surface =
+        SDL_CreateSurfaceFrom(int(width), int(height), SDL_PIXELFORMAT_RGBA32,
+                              const_cast<uint8_t*>(rgba), int(width * 4));
+    if (surface) {
+      cursor = SDL_CreateColorCursor(surface, int(hot_x), int(hot_y));
+      SDL_DestroySurface(surface);
+    }
+    if (!cursor) {
+      REXLOG_WARN("Cursor picture: {}", SDL_GetError());
+      return false;
+    }
+  }
+  SDL_SetCursor(cursor ? cursor : SDL_GetDefaultCursor());
+  if (cursor_image_) {
+    SDL_DestroyCursor(cursor_image_);
+  }
+  cursor_image_ = cursor;
+  return true;
 }
 
 void WindowSDL::ApplyCursorVisibilityNow() {

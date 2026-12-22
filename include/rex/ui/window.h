@@ -378,6 +378,13 @@ class Window {
   // the cursor in fullscreen, to allow going into the fullscreen mode to hide
   // the cursor instantly.
   void SetCursorVisibility(CursorVisibility new_cursor_visibility);
+  // Replaces the pointer's picture over this program's windows: RGBA (straight alpha), `hot_x`,
+  // `hot_y` the pixel that points. Null: the system's own again. Returns whether it took.
+  virtual bool SetCursorImage(const uint8_t* rgba, uint32_t width, uint32_t height, uint32_t hot_x,
+                              uint32_t hot_y) {
+    (void)rgba, (void)width, (void)height, (void)hot_x, (void)hot_y;
+    return false;
+  }
 
 
   uint32_t GetCursorAutoHideDelayMs() const { return cursor_auto_hide_delay_ms_; }

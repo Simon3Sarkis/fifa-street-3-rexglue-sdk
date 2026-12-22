@@ -698,6 +698,13 @@ class SpirvShaderTranslator : public ShaderTranslator {
                      spv::Id& result_signed_out, spv::Id lerp_factor = spv::NoResult,
                      spv::Id lerp_first_unsigned = spv::NoResult,
                      spv::Id lerp_first_signed = spv::NoResult);
+  // Whether the shader is in texture_sharp_magnification_ps.
+  bool SharpMagnificationWanted() const;
+  // Sharper replacement for bilinear filtering of a 2D texture drawn larger than its size; returns
+  // `bilinear` where it isn't enlarged.
+  spv::Id SampleMagnifiedSharp(spv::Id image, spv::Id sampler, spv::Id u, spv::Id v,
+                               spv::Id gradient_h, spv::Id gradient_v, spv::Id is_needed,
+                               spv::Id bilinear, bool alpha_weighted);
   // `texture_parameters` need to be set up except for `sampler`, which will be
   // set internally.
   spv::Id QueryTextureLod(spv::Builder::TextureParameters& texture_parameters,

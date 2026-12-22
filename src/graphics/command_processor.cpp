@@ -85,6 +85,11 @@ REXCVAR_DEFINE_BOOL(clear_memory_page_state, false, "GPU",
                     "Disable for minor CPU overhead reduction, but may break memory coherency.")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
+REXCVAR_DEFINE_STRING(
+    texture_sharp_magnification_ps, "", "GPU/Shader",
+    "Comma-separated pixel shader ucode hashes (hex, 16 upper case digits) whose 2D textures are "
+    "enlarged with an edge-directed filter instead of bilinear, for menus and other 2D art drawn "
+    "above the resolution it was made for");
 REXCVAR_DEFINE_BOOL(draw_resolution_scaled_texture_offsets, true, "GPU/Shader",
                     "Scale texture offsets with draw resolution");
 
