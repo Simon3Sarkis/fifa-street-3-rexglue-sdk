@@ -3935,6 +3935,14 @@ bool VulkanTextureCache::Initialize() {
     }
   }
 
+  // Compiled here rather than at the first load, which would be a hitch in play.
+  if (REXCVAR_GET(vulkan_storage_image_texture_loads) ||
+      REXCVAR_GET(vulkan_storage_image_texture_loads_unscaled)) {
+    GetLoadPipelineScaledStorageDest(kLoadShaderIndex32bpb);
+    GetLoadPipelineScaledStorageDest(kLoadShaderIndexDepthFloat);
+    GetLoadPipelineScaledStorageDest(kLoadShaderIndexDepthUnorm);
+  }
+
   // Load pipelines, only the ones needed for the formats that will be used.
 
   bool load_shaders_needed[kLoadShaderCount] = {};
