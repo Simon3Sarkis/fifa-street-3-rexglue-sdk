@@ -5507,6 +5507,12 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
           &debug_team_profile_bg_texture_base, &debug_team_profile_bg_texture_length);
 
   const VulkanPipelineCache::PipelineLayoutProvider* pipeline_layout_provider;
+  if (!pixel_shader && !memexport_writes_possible && is_rasterization_done &&
+      !active_occlusion_query_.valid &&
+      render_target_cache_->TryAliasedStencilClear(normalized_depth_control, normalized_color_mask,
+                                                   *vertex_shader)) {
+    return true;
+  }
   // Set up the render targets - this may perform dispatches and draws.
   {
     rex::perf::ScopedCounterTimer stage_timer(rex::perf::CounterId::kDrawStageRenderTargetUs);

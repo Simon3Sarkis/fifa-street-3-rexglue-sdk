@@ -1355,6 +1355,100 @@ bool RenderTargetCache::DrawOverwritesRange(RenderTargetKey key, uint32_t rt_bit
   return true;
 }
 
+RenderTargetCache::RenderTarget* RenderTargetCache::FindAliasedStencilClearOwner(
+    reg::RB_DEPTHCONTROL normalized_depth_control, uint32_t normalized_color_mask,
+    const Shader& vertex_shader, Transfer::Rectangle& rectangle_out, uint8_t& stencil_out) {
+  if (GetPath() != Path::kHostRenderTargets || normalized_color_mask ||
+      normalized_depth_control.z_enable || !normalized_depth_control.stencil_enable ||
+      normalized_depth_control.stencilfunc != xenos::CompareFunction::kAlways ||
+      normalized_depth_control.stencilzpass != xenos::StencilOp::kReplace) {
+    return nullptr;
+  }
+  const RegisterFile& regs = register_file();
+  auto stencil_ref_mask = regs.Get<reg::RB_STENCILREFMASK>();
+  auto initiator = regs.Get<reg::VGT_DRAW_INITIATOR>();
+  if (stencil_ref_mask.stencilwritemask != 0xFF ||
+      initiator.prim_type != xenos::PrimitiveType::kRectangleList || initiator.num_indices != 3) {
+    return nullptr;
+  }
+  auto surface_info = regs.Get<reg::RB_SURFACE_INFO>();
+  auto depth_info = regs.Get<reg::RB_DEPTH_INFO>();
+  const uint32_t msaa_x_log2 = uint32_t(surface_info.msaa_samples >= xenos::MsaaSamples::k4X);
+  const uint32_t msaa_y_log2 = uint32_t(surface_info.msaa_samples >= xenos::MsaaSamples::k2X);
+  const uint32_t pitch_tiles =
+      ((surface_info.surface_pitch << msaa_x_log2) + (xenos::kEdramTileWidthSamples - 1)) /
+      xenos::kEdramTileWidthSamples;
+  // The owner of the first tile: the same place, layout and format, with other samples per pixel.
+  const uint32_t base_tiles = depth_info.depth_base;
+  auto owner_at = [&](uint32_t tile) {
+    auto it = ownership_ranges_.upper_bound(tile);
+    return it == ownership_ranges_.begin() ? ownership_ranges_.end() : std::prev(it);
+  };
+  auto first = owner_at(base_tiles);
+  if (!pitch_tiles || first == ownership_ranges_.end() || first->second.end_tiles <= base_tiles) {
+    return nullptr;
+  }
+  const RenderTargetKey owner = first->second.render_target;
+  if (owner.IsEmpty() || !owner.is_depth || owner.base_tiles != base_tiles ||
+      owner.pitch_tiles_at_32bpp != pitch_tiles ||
+      owner.resource_format != uint32_t(depth_info.depth_format) ||
+      owner.msaa_samples == surface_info.msaa_samples) {
+    return nullptr;
+  }
+  float x0, y0, x1, y1;
+  if (!draw_extent_estimator_.EstimateRectangleListBounds(vertex_shader, x0, y0, x1, y1)) {
+    return nullptr;
+  }
+  // The pixels whose centers are inside, then the scissor and the surface's own width.
+  auto first_pixel = [](float edge) {
+    return uint32_t(std::ceil(std::clamp(edge - 0.5f, 0.0f, float(xenos::kTexture2DCubeMaxWidthHeight))));
+  };
+  draw_util::Scissor scissor;
+  draw_util::GetScissor(regs, scissor);
+  const uint32_t left = std::max(first_pixel(x0), scissor.offset[0]);
+  const uint32_t top = std::max(first_pixel(y0), scissor.offset[1]);
+  const uint32_t right =
+      std::min({first_pixel(x1), scissor.offset[0] + scissor.extent[0],
+                (pitch_tiles * xenos::kEdramTileWidthSamples) >> msaa_x_log2});
+  const uint32_t bottom = std::min({first_pixel(y1), scissor.offset[1] + scissor.extent[1],
+                                    GetRenderTargetHeight(pitch_tiles, surface_info.msaa_samples)});
+  if (left >= right || top >= bottom) {
+    return nullptr;
+  }
+  // In samples, which both share; whole pixels of the owner only.
+  const uint32_t owner_x_log2 = uint32_t(owner.msaa_samples >= xenos::MsaaSamples::k4X);
+  const uint32_t owner_y_log2 = uint32_t(owner.msaa_samples >= xenos::MsaaSamples::k2X);
+  const uint32_t sample_left = left << msaa_x_log2, sample_right = right << msaa_x_log2;
+  const uint32_t sample_top = top << msaa_y_log2, sample_bottom = bottom << msaa_y_log2;
+  if (((sample_left | sample_right) & ((1u << owner_x_log2) - 1)) ||
+      ((sample_top | sample_bottom) & ((1u << owner_y_log2) - 1)) ||
+      (sample_bottom >> owner_y_log2) > GetRenderTargetHeight(pitch_tiles, owner.msaa_samples)) {
+    return nullptr;
+  }
+  // All the rows of tiles touched must be the owner's.
+  const uint32_t tiles_start = base_tiles + sample_top / xenos::kEdramTileHeightSamples * pitch_tiles;
+  const uint32_t tiles_end =
+      base_tiles + (sample_bottom + (xenos::kEdramTileHeightSamples - 1)) /
+                       xenos::kEdramTileHeightSamples * pitch_tiles;
+  if (tiles_end > xenos::kEdramTileCount) {
+    return nullptr;
+  }
+  for (uint32_t tile = tiles_start; tile < tiles_end;) {
+    auto it = owner_at(tile);
+    if (it == ownership_ranges_.end() || it->second.end_tiles <= tile ||
+        it->second.render_target != owner) {
+      return nullptr;
+    }
+    tile = it->second.end_tiles;
+  }
+  rectangle_out.x_pixels = sample_left >> owner_x_log2;
+  rectangle_out.y_pixels = sample_top >> owner_y_log2;
+  rectangle_out.width_pixels = (sample_right - sample_left) >> owner_x_log2;
+  rectangle_out.height_pixels = (sample_bottom - sample_top) >> owner_y_log2;
+  stencil_out = uint8_t(stencil_ref_mask.stencilref);
+  return GetOrCreateRenderTarget(owner);
+}
+
 void RenderTargetCache::ChangeOwnership(RenderTargetKey dest, uint32_t start_tiles_base_relative,
                                         uint32_t length_tiles,
                                         std::vector<Transfer>* transfers_append_out,

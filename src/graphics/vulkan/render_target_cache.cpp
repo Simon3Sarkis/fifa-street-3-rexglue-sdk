@@ -57,6 +57,13 @@ REXCVAR_DEFINE_BOOL(vulkan_deferred_resolve_clears, false, "GPU/Vulkan",
                     "with an attachment clear per resolve")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
+REXCVAR_DEFINE_BOOL(vulkan_aliased_stencil_clears, false, "GPU/Vulkan",
+                    "Host render targets: do a stencil clear drawn through a surface with another "
+                    "sample count (Direct3D 9's way, e.g. for every mask of a Flash menu or HUD) as a "
+                    "plain clear of the render target that holds the memory, without copying the whole "
+                    "depth buffer there and back")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
 REXCVAR_DEFINE_BOOL(vulkan_debug_log_msaa_samples, false, "GPU/Vulkan",
                     "Research: once a second, log how many render passes of each guest MSAA level ran");
 REXCVAR_DEFINE_BOOL(vulkan_allow_inexact_rt_transfers, false, "GPU/Vulkan",
@@ -6728,14 +6735,42 @@ VkClearColorValue VulkanRenderTargetCache::GetResolveClearColorValue(
   return color_value;
 }
 
+bool VulkanRenderTargetCache::TryAliasedStencilClear(reg::RB_DEPTHCONTROL normalized_depth_control,
+                                                     uint32_t normalized_color_mask,
+                                                     const Shader& vertex_shader) {
+  if (!REXCVAR_GET(vulkan_aliased_stencil_clears)) {
+    return false;
+  }
+  Transfer::Rectangle rectangle;
+  uint8_t stencil;
+  RenderTarget* owner = FindAliasedStencilClearOwner(normalized_depth_control, normalized_color_mask,
+                                                     vertex_shader, rectangle, stencil);
+  if (!owner) {
+    return false;
+  }
+  static uint64_t cleared = 0;
+  if (!(cleared++ % 16384)) {
+    REXGPU_INFO("vulkan_aliased_stencil_clears: {} done so far ({}, {}x{} at {},{}, value {})",
+                cleared, owner->key().GetDebugName(), rectangle.width_pixels,
+                rectangle.height_pixels, rectangle.x_pixels, rectangle.y_pixels, stencil);
+  }
+  // The clear value as RB_DEPTH_CLEAR has it: the stencil in the low 8 bits.
+  DeferResolveClear(*static_cast<VulkanRenderTarget*>(owner), rectangle, stencil, true);
+  // The render target may be bound right now: the next draw enters its render pass again, and the clear
+  // is done there, after the draws before it.
+  command_processor_.EndRenderPass();
+  return true;
+}
+
 void VulkanRenderTargetCache::DeferResolveClear(VulkanRenderTarget& render_target,
                                                 const Transfer::Rectangle& clear_rectangle,
-                                                uint64_t clear_value) {
+                                                uint64_t clear_value, bool stencil_only) {
   assert_true(GetPath() == Path::kHostRenderTargets);
   RenderTargetKey rt_key = render_target.key();
   VulkanRenderTarget::DeferredClear deferred_clear;
   deferred_clear.rectangle = clear_rectangle;
   deferred_clear.clear_value = clear_value;
+  deferred_clear.stencil_only = stencil_only;
   // Conservative full-tile-row coverage of the rectangle for read
   // intersection checks.
   uint32_t tile_row_height_pixels = xenos::kEdramTileHeightSamples >>
@@ -6828,7 +6863,9 @@ void VulkanRenderTargetCache::FlushDeferredResolveClears(VulkanRenderTarget& ren
       clear_attachment.colorAttachment = 0;
       std::memset(&clear_attachment.clearValue, 0, sizeof(clear_attachment.clearValue));
       if (dest_rt_key.is_depth) {
-        clear_attachment.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+        clear_attachment.aspectMask =
+            VK_IMAGE_ASPECT_STENCIL_BIT |
+            (deferred_clear.stencil_only ? 0 : VK_IMAGE_ASPECT_DEPTH_BIT);
         clear_attachment.clearValue.depthStencil =
             GetResolveClearDepthStencilValue(dest_rt_key, deferred_clear.clear_value);
       } else {
@@ -6940,7 +6977,9 @@ void VulkanRenderTargetCache::FlushDeferredResolveClearsIntoEnteredRenderPass(
       VkClearAttachment clear_attachment;
       std::memset(&clear_attachment.clearValue, 0, sizeof(clear_attachment.clearValue));
       if (i == 0) {
-        clear_attachment.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+        clear_attachment.aspectMask =
+            VK_IMAGE_ASPECT_STENCIL_BIT |
+            (deferred_clear.stencil_only ? 0 : VK_IMAGE_ASPECT_DEPTH_BIT);
         clear_attachment.colorAttachment = 0;
         clear_attachment.clearValue.depthStencil =
             GetResolveClearDepthStencilValue(rt_key, deferred_clear.clear_value);

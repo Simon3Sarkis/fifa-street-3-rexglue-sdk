@@ -474,6 +474,18 @@ class RenderTargetCache {
   uint32_t GetRenderTargetHeight(uint32_t pitch_tiles_at_32bpp,
                                  xenos::MsaaSamples msaa_samples) const;
 
+  // Host render targets only. Whether the current draw does nothing but set the stencil of a
+  // rectangle to one value, through a surface with another sample count than the depth / stencil
+  // render target holding that memory now (Direct3D 9 clears a 1280-wide 1x surface as a 640-wide
+  // 4x one). The same samples are written either way, so the clear can be done in the owner, without
+  // the two ownership transfers (there and back) the draw would need. Gives the owner, the rectangle
+  // in its guest pixels and the stencil value; no ownership changes.
+  RenderTarget* FindAliasedStencilClearOwner(reg::RB_DEPTHCONTROL normalized_depth_control,
+                                             uint32_t normalized_color_mask,
+                                             const Shader& vertex_shader,
+                                             Transfer::Rectangle& rectangle_out,
+                                             uint8_t& stencil_out);
+
   virtual RenderTarget* CreateRenderTarget(RenderTargetKey key) = 0;
 
   // Whether depth buffer is encoded differently on the host, thus after

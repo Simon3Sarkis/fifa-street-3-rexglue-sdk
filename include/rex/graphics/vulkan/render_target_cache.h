@@ -113,6 +113,11 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
 
   bool Update(bool is_rasterization_done, reg::RB_DEPTHCONTROL normalized_depth_control,
               uint32_t normalized_color_mask, const Shader& vertex_shader) override;
+  // vulkan_aliased_stencil_clears: does the current draw as a plain clear of the render target that
+  // holds its memory, if that is all it is (FindAliasedStencilClearOwner). Instead of Update; the draw
+  // is done then. For draws with no pixel shader, memory export or occlusion query.
+  bool TryAliasedStencilClear(reg::RB_DEPTHCONTROL normalized_depth_control,
+                              uint32_t normalized_color_mask, const Shader& vertex_shader);
   // Binding information for the last successful update.
   RenderPassKey last_update_render_pass_key() const { return last_update_render_pass_key_; }
   VkRenderPass last_update_render_pass() const { return last_update_render_pass_; }
@@ -375,6 +380,8 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
     struct DeferredClear {
       Transfer::Rectangle rectangle;
       uint64_t clear_value;
+      // Depth render targets: leave the depth as it is.
+      bool stencil_only;
       // Absolute EDRAM tile range (may wrap across the addressing period)
       // conservatively covering the rectangle, for read intersection checks.
       uint32_t tiles_start;
@@ -853,7 +860,8 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
   // pass and layout transition overhead, which is a large fixed cost on some
   // hosts.
   void DeferResolveClear(VulkanRenderTarget& render_target,
-                         const Transfer::Rectangle& clear_rectangle, uint64_t clear_value);
+                         const Transfer::Rectangle& clear_rectangle, uint64_t clear_value,
+                         bool stencil_only = false);
   // Emits the pending deferred clears of the render target in a standalone
   // ownership transfer render pass.
   void FlushDeferredResolveClears(VulkanRenderTarget& render_target);
