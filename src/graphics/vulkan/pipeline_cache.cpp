@@ -1142,6 +1142,7 @@ void VulkanPipelineCache::Shutdown() {
     delete it.second;
   }
   shaders_.clear();
+  loaded_shaders_ = {};
   shader_storage_index_ = 0;
   texture_binding_layout_map_.clear();
   texture_binding_layouts_.clear();
@@ -1155,6 +1156,22 @@ VulkanShader* VulkanPipelineCache::LoadShader(xenos::ShaderType shader_type,
   // Hash the input memory and lookup the shader.
   return LoadShader(shader_type, host_address, dword_count,
                     XXH3_64bits(host_address, dword_count * sizeof(uint32_t)));
+}
+
+VulkanShader* VulkanPipelineCache::LoadShader(xenos::ShaderType shader_type, uint32_t guest_address,
+                                              const uint32_t* host_address, uint32_t dword_count) {
+  LoadedShader& loaded =
+      loaded_shaders_[((guest_address >> 2) * UINT32_C(2654435761)) >> (32 - 10)];
+  if (loaded.shader && loaded.guest_address == guest_address &&
+      loaded.shader->type() == shader_type && loaded.ucode.size() == dword_count &&
+      !std::memcmp(loaded.ucode.data(), host_address, dword_count * sizeof(uint32_t))) {
+    return loaded.shader;
+  }
+  // The copy first, so the shader made from it is the one it is compared with even if the guest writes there now.
+  loaded.guest_address = guest_address;
+  loaded.ucode.assign(host_address, host_address + dword_count);
+  loaded.shader = LoadShader(shader_type, loaded.ucode.data(), dword_count);
+  return loaded.shader;
 }
 
 VulkanShader* VulkanPipelineCache::LoadShader(xenos::ShaderType shader_type,

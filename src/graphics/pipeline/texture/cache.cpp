@@ -345,6 +345,7 @@ void TextureCache::CompletedSubmissionUpdated(uint64_t completed_submission_inde
       // doesn't imply that it's not bound currently. Reset bindings if
       // any texture has been destroyed.
       ResetTextureBindings();
+      recent_textures_.fill(nullptr);
     }
     // Remove the texture from the map and destroy it via its unique_ptr.
     auto found_texture_it = textures_.find(texture->key());
@@ -1316,6 +1317,7 @@ void TextureCache::WatchCallback(const std::unique_lock<std::recursive_mutex>& g
 
 void TextureCache::DestroyAllTextures(bool from_destructor) {
   ResetTextureBindings(from_destructor);
+  recent_textures_.fill(nullptr);
   textures_.clear();
   COUNT_profile_set("gpu/texture_cache/textures", 0);
 }
@@ -1418,8 +1420,13 @@ TextureCache::Texture* TextureCache::FindOrCreateTexture(TextureKey key) {
   // Try to find an existing texture.
   // TODO(Triang3l): Reuse a texture with mip_page unchanged, but base_page
   // previously 0, now not 0, to save memory - common case in streaming.
+  Texture*& recent_texture = recent_textures_[RecentTextureIndex(key)];
+  if (recent_texture && recent_texture->key() == key) {
+    return recent_texture;
+  }
   auto found_texture_it = textures_.find(key);
   if (found_texture_it != textures_.end()) {
+    recent_texture = found_texture_it->second.get();
     DebugLogTeamProfileBackgroundTextureCandidate("reuse", UINT32_MAX,
                                                   *found_texture_it->second);
     return found_texture_it->second.get();

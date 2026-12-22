@@ -10,6 +10,7 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <cstddef>
@@ -70,6 +71,9 @@ class VulkanPipelineCache {
   void ShutdownShaderStorage();
   void EndSubmission();
 
+  // For the command processor: remembers what was loaded from the address.
+  VulkanShader* LoadShader(xenos::ShaderType shader_type, uint32_t guest_address,
+                           const uint32_t* host_address, uint32_t dword_count);
   VulkanShader* LoadShader(xenos::ShaderType shader_type, const uint32_t* host_address,
                            uint32_t dword_count);
   // Analyze shader microcode on the translator thread.
@@ -626,6 +630,13 @@ class VulkanPipelineCache {
 
   // Ucode hash -> shader.
   std::unordered_map<uint64_t, VulkanShader*, rex::IdentityHasher<uint64_t>> shaders_;
+  // What was last loaded from a guest address: comparing the microcode is quicker than hashing it for every load.
+  struct LoadedShader {
+    uint32_t guest_address = 0;
+    VulkanShader* shader = nullptr;
+    std::vector<uint32_t> ucode;
+  };
+  std::array<LoadedShader, 1024> loaded_shaders_;
 
   // Geometry shaders for Xenos primitive types not supported by Vulkan.
   // Stores VK_NULL_HANDLE if failed to create.
