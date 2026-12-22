@@ -225,11 +225,13 @@ class VulkanTextureCache final : public TextureCache {
     VkImageView GetView(bool is_signed, uint32_t host_swizzle, bool is_array = true);
     VkImageView GetOrCreate3DAs2DImageView(bool is_signed, uint32_t host_swizzle);
 
-    // Descriptor set with an R32_UINT storage image view of mip 0 layer 0, for
+    // Descriptor set with an R32_UINT storage image view of a level of layer 0, for
     // direct load shader writes. VK_NULL_HANDLE if unavailable (the image was
     // not created with storage usage, or creation failed). Created lazily,
     // released in the destructor.
-    VkDescriptorSet GetStorageDescriptorSet();
+    // Levels the load shaders can write directly; textures with more use the buffer.
+    static constexpr uint32_t kMaxStorageLevels = 8;
+    VkDescriptorSet GetStorageDescriptorSet(uint32_t level);
     bool image_storage_capable() const { return image_storage_capable_; }
     void SetImageStorageCapable(bool capable) { image_storage_capable_ = capable; }
 
@@ -297,9 +299,12 @@ class VulkanTextureCache final : public TextureCache {
     // Whether the image was created with storage usage and an R32_UINT view
     // format for direct load shader writes.
     bool image_storage_capable_ = false;
-    VkImageView storage_view_ = VK_NULL_HANDLE;
-    size_t storage_descriptor_set_index_ = SIZE_MAX;
-    bool storage_binding_attempted_ = false;
+    struct StorageLevel {
+      VkImageView view = VK_NULL_HANDLE;
+      size_t descriptor_set_index = SIZE_MAX;
+      bool attempted = false;
+    };
+    std::array<StorageLevel, kMaxStorageLevels> storage_levels_;
   };
 
   static const char* DebugVulkanTextureUsageName(VulkanTexture::Usage usage);
