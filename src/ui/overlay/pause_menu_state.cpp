@@ -268,7 +268,7 @@ void State::SortRows() {
                    [](const PauseMenuRow& a, const PauseMenuRow& b) { return a.place < b.place; });
 }
 
-void State::Open(std::vector<PauseMenuRow> rows, bool motion, double now) {
+void State::Open(std::vector<PauseMenuRow> rows, bool motion, double now, std::string_view focus) {
   rows_ = std::move(rows);
   SortRows();
   motion_ = motion;
@@ -276,7 +276,9 @@ void State::Open(std::vector<PauseMenuRow> rows, bool motion, double now) {
   phase_ = Phase::kOpen;
   phase_since_ = now;
   fade_done_ = false;
-  row_ = 0;
+  const auto it = std::find_if(rows_.begin(), rows_.end(),
+                               [&](const PauseMenuRow& row) { return row.id == focus; });
+  row_ = it != rows_.end() ? size_t(it - rows_.begin()) : 0;
   rows_scroll_ = list_scroll_ = 0;
   reveal_row_ = reveal_setting_ = true;
   in_settings_ = false;

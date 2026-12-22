@@ -214,8 +214,9 @@ class PauseMenu {
   PauseMenu& operator=(const PauseMenu&) = delete;
 
   // Shows the menu with these rows, the focus on the first. While it is open: new rows, the focus
-  // stays on the same id.
-  void Open(std::vector<PauseMenuRow> rows);
+  // stays on the same id. `focus`: the row that has the focus instead of the first, by its id (back
+  // from a page of the game's own).
+  void Open(std::vector<PauseMenuRow> rows, std::string focus = {});
   // Fades it out, as if the game had resumed; pending settings are dropped.
   void Close();
   // From Open() until the player closes it or Close(): the game has to stay paused.

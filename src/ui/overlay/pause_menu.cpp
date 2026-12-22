@@ -136,16 +136,17 @@ class PauseMenu::Impl : public std::enable_shared_from_this<PauseMenu::Impl>,
   }
 
   // Any thread.
-  void Open(std::vector<PauseMenuRow> rows) {
+  void Open(std::vector<PauseMenuRow> rows, std::string focus) {
     {
       std::lock_guard lock(mutex_);
       ++requests_;
       open_ = visible_ = true;
     }
     const bool queued =
-        context_.CallInUIThread([weak = weak_from_this(), rows = std::move(rows)]() mutable {
+        context_.CallInUIThread([weak = weak_from_this(), rows = std::move(rows),
+                                 focus = std::move(focus)]() mutable {
           if (auto self = weak.lock()) {
-            self->OpenFromUIThread(std::move(rows));
+            self->OpenFromUIThread(std::move(rows), std::move(focus));
           }
         });
     if (!queued) {  // the app is closing
@@ -214,7 +215,7 @@ class PauseMenu::Impl : public std::enable_shared_from_this<PauseMenu::Impl>,
     Impl* menu_;
   };
 
-  void OpenFromUIThread(std::vector<PauseMenuRow> rows) {
+  void OpenFromUIThread(std::vector<PauseMenuRow> rows, std::string focus) {
     {
       std::lock_guard lock(mutex_);
       --requests_;
@@ -236,6 +237,7 @@ class PauseMenu::Impl : public std::enable_shared_from_this<PauseMenu::Impl>,
       has_actions_ = true;
     }
     opening_rows_ = std::move(rows);
+    opening_focus_ = std::move(focus);
     opening_until_ = Now() + 0.25;
     Attach();
     UpdateFont();
@@ -250,7 +252,8 @@ class PauseMenu::Impl : public std::enable_shared_from_this<PauseMenu::Impl>,
     opening_ = false;
     TakeFont();
     UpdateDevice();
-    state_.Open(std::move(opening_rows_), !(config_.no_motion && config_.no_motion()), Now());
+    state_.Open(std::move(opening_rows_), !(config_.no_motion && config_.no_motion()), Now(),
+                opening_focus_);
     if (!dialog_) {
       dialog_ = std::make_unique<Dialog>(drawer_, this);
     }
@@ -603,6 +606,7 @@ class PauseMenu::Impl : public std::enable_shared_from_this<PauseMenu::Impl>,
   Painter painter_;
   std::unique_ptr<Dialog> dialog_;
   std::vector<PauseMenuRow> opening_rows_;
+  std::string opening_focus_;
   bool opening_ = false;  // waits for the font
   double opening_until_ = 0.0;
   bool attached_ = false;
@@ -634,8 +638,8 @@ PauseMenu::PauseMenu(ImGuiDrawer* drawer, Window* window, PauseMenuConfig config
 PauseMenu::~PauseMenu() {
   impl_->Shutdown();
 }
-void PauseMenu::Open(std::vector<PauseMenuRow> rows) {
-  impl_->Open(std::move(rows));
+void PauseMenu::Open(std::vector<PauseMenuRow> rows, std::string focus) {
+  impl_->Open(std::move(rows), std::move(focus));
 }
 void PauseMenu::Close() {
   impl_->Close();

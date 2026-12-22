@@ -168,7 +168,7 @@ class State {
         std::string (*key_name)(VirtualKey));
 
   // `motion` off: no fade, no slide.
-  void Open(std::vector<PauseMenuRow> rows, bool motion, double now);
+  void Open(std::vector<PauseMenuRow> rows, bool motion, double now, std::string_view focus = {});
   // New rows while it is open: the focus stays on the same id.
   void SetRows(std::vector<PauseMenuRow> rows);
   // The game closes it: no action, pending settings dropped.
