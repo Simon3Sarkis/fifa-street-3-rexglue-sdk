@@ -61,6 +61,9 @@ bool ParseButtons(const std::string& spec, uint16_t& out) {
 
 // Queued after the tick's snaps so a quit never cuts off a capture.
 const std::string kQuitMarker = "quit";
+// The same for a run that isn't where its script needs it.
+const std::string kFailMarker = "fail";
+constexpr int kFailExitCode = 3;
 
 int16_t AxisValue(float v) {
   v = std::clamp(v, -1.0f, 1.0f);
@@ -204,6 +207,16 @@ std::unique_ptr<InputScript> InputScript::Load(const std::filesystem::path& path
       ev.rgb[1] = uint8_t(std::clamp(g, 0, 255));
       ev.rgb[2] = uint8_t(std::clamp(b, 0, 255));
       ev.end_ms = time;
+    } else if (cmd == "REQUIRE") {
+      ev.kind = Kind::kRequire;
+      if (!(ss >> ev.text)) {
+        bad("require needs a setting's name");
+        continue;
+      }
+      if (!(ss >> ev.x)) {
+        ev.x = 1.0f;
+      }
+      ev.end_ms = time;
     } else if (cmd == "QUIT") {
       ev.kind = Kind::kQuit;
       ev.end_ms = time;
@@ -273,9 +286,9 @@ uint32_t InputScript::Apply(uint32_t user_index, X_INPUT_GAMEPAD& pad) {
   }
   // Captures read back a GPU image; do them without holding the script lock.
   for (const auto& name : snaps) {
-    if (name == kQuitMarker) {
+    if (name == kQuitMarker || name == kFailMarker) {
       rex::FlushLogging();
-      std::_Exit(0);
+      std::_Exit(name == kQuitMarker ? 0 : kFailExitCode);
     }
     if (snap_callback_) {
       snap_callback_(name);
@@ -379,6 +392,19 @@ uint32_t InputScript::ApplyLocked(uint32_t user_index, X_INPUT_GAMEPAD& pad,
           rex::input::mnk::InjectMouseLook(ev.x, ev.y);
           REXSYS_INFO("input_script: t={} ms (line {}): look {:.1f} {:.1f}", now, ev.line, ev.x, ev.y);
           break;
+        case Kind::kRequire: {
+          const std::string value = rex::cvar::GetFlagByName(ev.text);
+          if (std::strtod(value.c_str(), nullptr) >= double(ev.x)) {
+            REXSYS_INFO("input_script: t={} ms (line {}): {} = {}, as required", now, ev.line, ev.text,
+                        value);
+          } else {
+            REXSYS_ERROR("input_script: t={} ms (line {}): REQUIRED {} >= {}, it is '{}': this run is "
+                         "not in its scene, ended",
+                         now, ev.line, ev.text, ev.x, value);
+            snaps.push_back(kFailMarker);
+          }
+          break;
+        }
         case Kind::kQuit:
           REXSYS_INFO("input_script: t={} ms (line {}): quit", now, ev.line);
           snaps.push_back(kQuitMarker);  // after any snap of the same tick
