@@ -92,9 +92,9 @@ REXCVAR_DEFINE_BOOL(vblank_from_display, false, "GPU",
 
 REXCVAR_DEFINE_BOOL(vblank_from_display_steady, true, "GPU",
                     "vblank_from_display: follow the display only once its refreshes have matched the game's rate "
-                    "within 1 % for 30 frames, and until they are 2.5 % off. Off: any single measurement within "
-                    "2.5 % decides, which on a variable refresh display (117 Hz measured) switches back and forth "
-                    "several times a second and drops frames")
+                    "within 1 % for 30 frames, through up to 10 odd measurements, and after a lock that didn't last "
+                    "only after twice as many frames. Off: any single measurement within 2.5 % decides, which on a "
+                    "variable refresh display switches back and forth several times a second and drops frames")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_INT32(vblank_from_display_offset_us, 500, "GPU",
                      "vblank_from_display: where in the compositor's refresh the guest vblank goes, "
@@ -343,7 +343,15 @@ X_STATUS GraphicsSystem::SetupGuestGpu(runtime::FunctionDispatcher* function_dis
         // early in a refresh and shown on the same refresh boundary, for exactly N refreshes.
         const bool display_lock_allowed = !rex::thread::IsRunningUnderWine();
         bool display_locked = false;
-        uint32_t display_matches = 0;  // frames in a row, vblank_from_display_steady
+        // vblank_from_display_steady: a variable refresh display follows the game, so following it feeds
+        // back. A lock has to be earned, survives single odd measurements, and one that doesn't last
+        // makes the next one wait longer.
+        uint32_t display_matches = 0;           // frames in a row
+        uint32_t display_matches_needed = 30;   // doubles up to a minute's worth
+        uint32_t display_misses = 0;            // odd measurements in a row while locked
+        uint32_t display_locked_frames = 0;
+        uint32_t display_divider = 0;           // the lock's, kept over odd measurements
+        double display_good_period = 0.0;
         uint32_t logged_divider = ~0u;
         std::chrono::steady_clock::time_point timer_resolution_checked{};
         double worst_sleep_ms = 0.0;
@@ -432,16 +440,31 @@ X_STATUS GraphicsSystem::SetupGuestGpu(runtime::FunctionDispatcher* function_dis
             const double n = std::round(double(vsync_interval_host_ticks) / display_period);
             const double off = std::abs(n * display_period - double(vsync_interval_host_ticks)) /
                                double(vsync_interval_host_ticks);
-            if (n >= 1.0 && n <= 8.0 && off < 0.025) {
-              divider = uint32_t(n);
-              if (REXCVAR_GET(vblank_from_display_steady) && !display_locked) {
-                display_matches = off < 0.01 ? display_matches + 1 : 0;
-                if (display_matches < 30) {
-                  divider = 0;
-                }
+            const bool usable = n >= 1.0 && n <= 8.0 && off < 0.025;
+            if (!REXCVAR_GET(vblank_from_display_steady)) {
+              divider = usable ? uint32_t(n) : 0;
+            } else if (display_locked) {
+              if (usable && uint32_t(n) == display_divider) {
+                display_misses = 0;
+                display_good_period = display_period;
+                divider = display_divider;
+              } else if (display_divider && ++display_misses <= 10) {
+                display_period = display_good_period;
+                divider = display_divider;
+              }
+              ++display_locked_frames;
+              if (divider && display_locked_frames == 600) {
+                display_matches_needed = 30;
+              } else if (!divider && display_locked_frames < 600) {
+                display_matches_needed = std::min(display_matches_needed * 2, 3600u);
               }
             } else {
-              display_matches = 0;
+              display_matches = usable && off < 0.01 ? display_matches + 1 : 0;
+              if (display_matches >= display_matches_needed) {
+                divider = display_divider = uint32_t(n);
+                display_good_period = display_period;
+                display_matches = display_misses = display_locked_frames = 0;
+              }
             }
             // A variable refresh rate display follows the game: below its top rate there is no
             // fixed refresh to lock to.
