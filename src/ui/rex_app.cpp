@@ -854,9 +854,14 @@ bool ReXApp::SetupPresentation() {
     window_->SetFullscreen(true);
   }
   rex::cvar::RegisterChangeCallback("fullscreen", [this](std::string_view, std::string_view value) {
-    if (window_) {
-      window_->SetFullscreen(rex::string::from_string<bool>(value, false));
-    }
+    // In the UI thread, whoever sets it: on Windows the switch waits for that thread, which hung the
+    // game when an input script (it holds the input lock) set it while a menu was polling the pad.
+    const bool on = rex::string::from_string<bool>(value, false);
+    app_context().CallInUIThread([this, on] {
+      if (window_) {
+        window_->SetFullscreen(on);
+      }
+    });
   });
   window_->Open();
 
