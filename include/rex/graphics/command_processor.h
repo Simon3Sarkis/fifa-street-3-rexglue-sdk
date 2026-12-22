@@ -13,6 +13,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <optional>
 #include <deque>
 #include <cstring>
 #include <functional>
@@ -96,6 +97,23 @@ class CommandProcessor {
     WaitStat kind;
     std::chrono::steady_clock::time_point start;
   };
+  // The parts of a draw, for log_hitch_ms only: six clock reads a draw otherwise. The draw count is always kept.
+  static inline bool draw_wait_stats_ = false;
+  struct DrawWaitStat {
+    explicit DrawWaitStat(WaitStat k) {
+      if (draw_wait_stats_) {
+        stat.emplace(k);
+      } else {
+        ++wait_stat_n_[uint32_t(k)];
+      }
+    }
+    std::optional<ScopedWaitStat> stat;
+  };
+  // debug_log_frame_timing: the longest single packet of each type in the frame (not WAIT_REG_MEM or indirect
+  // buffers), to find where the thread is held up outside the wait stats.
+  static inline bool packet_times_ = false;
+  static inline uint32_t packet_longest_us_[128] = {};
+  static std::string TakeLongestPackets();
   static void AddWaitStat(WaitStat kind, uint64_t us) {
     wait_stat_us_[uint32_t(kind)] += us;
     ++wait_stat_n_[uint32_t(kind)];

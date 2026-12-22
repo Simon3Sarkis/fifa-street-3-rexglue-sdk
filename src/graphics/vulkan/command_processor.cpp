@@ -32,6 +32,7 @@
 
 #include <SPIRV/GlslangToSpv.h>
 #include <glslang/Public/ShaderLang.h>
+#include <rex/graphics/util/bit_scan.h>
 #include <rex/thread.h>
 #include <rex/assert.h>
 #include <rex/chrono/clock.h>
@@ -1669,11 +1670,11 @@ bool VulkanCommandProcessor::SetupContext() {
     VkMemoryAllocateInfo gamma_ramp_host_visible_buffer_memory_allocate_info;
     // Prefer a host-uncached (because it's write-only) memory type, but try a
     // host-cached host-visible device-local one as well.
-    if (rex::bit_scan_forward(
+    if (rex::graphics::ScanLowestBit(
             gamma_ramp_host_visible_buffer_memory_types &
                 ~vulkan_device->memory_types().host_cached,
             &(gamma_ramp_host_visible_buffer_memory_allocate_info.memoryTypeIndex)) ||
-        rex::bit_scan_forward(
+        rex::graphics::ScanLowestBit(
             gamma_ramp_host_visible_buffer_memory_types,
             &(gamma_ramp_host_visible_buffer_memory_allocate_info.memoryTypeIndex))) {
       VkMemoryAllocateInfo* gamma_ramp_host_visible_buffer_memory_allocate_info_last =
@@ -2960,7 +2961,7 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontb
       REXGPU_INFO(
           "[frame cpu] {} interval_us={} wait_reg_mem_us={} no_commands_us={} gpu_fence_us={} "
           "swap_us={} submit_us={} thread_cpu_us={} draws={} copies={} texture_loads={} "
-          "upload_kb={} pipelines={} vblank_phase_us={}",
+          "upload_kb={} pipelines={} vblank_phase_us={} longest_packets={}",
           frame_current_,
           std::chrono::duration_cast<std::chrono::microseconds>(now - last_swap).count(),
           delta[uint32_t(WaitStat::kWaitRegMem)], delta[uint32_t(WaitStat::kIdleNoCommands)],
@@ -2971,8 +2972,10 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontb
           frame_work_.pipelines_created.exchange(0),
           (std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count() -
            graphics_system_->last_vblank_steady_ns()) /
-              1000);
+              1000,
+          TakeLongestPackets());
     }
+    packet_times_ = true;
     last_thread_cpu_us = thread_cpu_us;
     last_swap = now;
   }
@@ -4896,7 +4899,7 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
   if (pipeline_cache_) {
     pipeline_cache_->FlushPreparedShaders();
   }
-  ScopedWaitStat draw_stat(WaitStat::kDraw);
+  DrawWaitStat draw_stat(WaitStat::kDraw);
 #if XE_GPU_FINE_GRAINED_DRAW_SCOPES
   SCOPE_profile_cpu_f("gpu");
 #endif  // XE_GPU_FINE_GRAINED_DRAW_SCOPES
@@ -5261,10 +5264,10 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
     }
     // Translate the shaders now to obtain the sampler bindings.
     vertex_shader_translation = static_cast<VulkanShader::VulkanTranslation*>(
-        vertex_shader_host->GetOrCreateTranslation(vertex_shader_modification.value));
+        vertex_shader_host->GetDrawTranslation(vertex_shader_modification.value));
     pixel_shader_translation =
         pixel_shader ? static_cast<VulkanShader::VulkanTranslation*>(
-                           pixel_shader->GetOrCreateTranslation(pixel_shader_modification.value))
+                           pixel_shader->GetDrawTranslation(pixel_shader_modification.value))
                      : nullptr;
     if (!pipeline_cache_->EnsureShadersTranslated(vertex_shader_translation,
                                                   pixel_shader_translation)) {
@@ -5499,7 +5502,7 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
   }
   {
     rex::perf::ScopedCounterTimer stage_timer(rex::perf::CounterId::kDrawStageTextureUs);
-    ScopedWaitStat textures_stat(WaitStat::kDrawTextures);
+    DrawWaitStat textures_stat(WaitStat::kDrawTextures);
     texture_cache_->RequestTextures(used_texture_mask);
   }
   // With the samplers reused and the texture cache's binding views unchanged,
@@ -5543,7 +5546,7 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
   void* pipeline_handle = nullptr;
   {
     rex::perf::ScopedCounterTimer stage_timer(rex::perf::CounterId::kDrawStagePipelineUs);
-    ScopedWaitStat pipeline_stat(WaitStat::kDrawPipeline);
+    DrawWaitStat pipeline_stat(WaitStat::kDrawPipeline);
     if (!pipeline_cache_->ConfigurePipeline(vertex_shader_translation, pixel_shader_translation,
                                             primitive_processing_result, normalized_depth_control,
                                             normalized_color_mask,
@@ -5771,7 +5774,7 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
     for (uint32_t i = 0; i < rex::countof(constant_map_vertex.vertex_fetch_bitmap); ++i) {
       uint32_t vfetch_bits_remaining = constant_map_vertex.vertex_fetch_bitmap[i];
       uint32_t j;
-      while (rex::bit_scan_forward(vfetch_bits_remaining, &j)) {
+      while (rex::graphics::ScanLowestBit(vfetch_bits_remaining, &j)) {
         vfetch_bits_remaining &= ~(uint32_t(1) << j);
         uint32_t vfetch_index = i * 32 + j;
         uint64_t vfetch_bit = uint64_t(1) << (vfetch_index & 63);
@@ -5925,7 +5928,7 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
         for (uint32_t i = 0; i < rex::countof(map.vertex_fetch_bitmap); ++i) {
           uint32_t bits = map.vertex_fetch_bitmap[i];
           uint32_t j;
-          while (rex::bit_scan_forward(bits, &j)) {
+          while (rex::graphics::ScanLowestBit(bits, &j)) {
             bits &= ~(uint32_t(1) << j);
             xenos::xe_gpu_vertex_fetch_t vfetch = regs.GetVertexFetch(i * 32 + j);
             add_range(draw_shared_reads_, uint64_t(vfetch.address) << 2,
@@ -6007,7 +6010,7 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
       uint32_t fetch_bits = fingerprint_constant_map.vertex_fetch_bitmap[i];
       uint32_t bit;
       while (fingerprint_fetch_count < rex::perf::DrawFingerprint::kVertexFetchCount &&
-             rex::bit_scan_forward(fetch_bits, &bit)) {
+             rex::graphics::ScanLowestBit(fetch_bits, &bit)) {
         fetch_bits &= ~(uint32_t(1) << bit);
         xenos::xe_gpu_vertex_fetch_t fetch = regs.GetVertexFetch(i * 32 + bit);
         draw_fingerprint.vertex_fetch_address[fingerprint_fetch_count] = fetch.address << 2;
@@ -6097,8 +6100,9 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
     shared_memory_->RangeWrittenByGpu(0, SharedMemory::kBufferSize);
   }
 
-  if (IsReadbackMemexportEnabled(REXCVAR_GET(vulkan_readback_memexport)) &&
-      !memexport_ranges_.empty()) {
+  // The ranges first: the setting is looked up by name, which is too slow for every draw.
+  if (!memexport_ranges_.empty() &&
+      IsReadbackMemexportEnabled(REXCVAR_GET(vulkan_readback_memexport))) {
     uint32_t memexport_total_size = 0;
     for (const draw_util::MemExportRange& memexport_range : memexport_ranges_) {
       memexport_total_size += memexport_range.size_bytes;
@@ -6994,7 +6998,7 @@ bool VulkanCommandProcessor::IssueCopy_ReadbackResolvePath() {
     }
 
     uint32_t pixel_size_log2;
-    if (!rex::bit_scan_forward(bits_per_pixel >> 3, &pixel_size_log2)) {
+    if (!rex::graphics::ScanLowestBit(bits_per_pixel >> 3, &pixel_size_log2)) {
       return true;
     }
     uint32_t tile_size_1x = 32 * 32 * (uint32_t(1) << pixel_size_log2);
@@ -9593,7 +9597,7 @@ void VulkanCommandProcessor::UpdateSystemConstantValues(
     float* user_clip_plane_write_ptr = system_constants_.user_clip_planes[0];
     uint32_t user_clip_planes_remaining = pa_cl_clip_cntl.ucp_ena;
     uint32_t user_clip_plane_index;
-    while (rex::bit_scan_forward(user_clip_planes_remaining, &user_clip_plane_index)) {
+    while (rex::graphics::ScanLowestBit(user_clip_planes_remaining, &user_clip_plane_index)) {
       user_clip_planes_remaining &= ~(UINT32_C(1) << user_clip_plane_index);
       const void* user_clip_plane_regs =
           &regs[XE_GPU_REG_PA_CL_UCP_0_X + user_clip_plane_index * 4];
@@ -9689,7 +9693,7 @@ void VulkanCommandProcessor::UpdateSystemConstantValues(
   {
     uint32_t textures_remaining = used_texture_mask;
     uint32_t texture_index;
-    while (rex::bit_scan_forward(textures_remaining, &texture_index)) {
+    while (rex::graphics::ScanLowestBit(textures_remaining, &texture_index)) {
       textures_remaining &= ~(UINT32_C(1) << texture_index);
       uint32_t& texture_signs_uint = system_constants_.texture_swizzled_signs[texture_index >> 2];
       uint32_t texture_signs_shift = 8 * (texture_index & 3);
@@ -9709,7 +9713,7 @@ void VulkanCommandProcessor::UpdateSystemConstantValues(
   if (!GetVulkanDevice()->properties().imageViewFormatSwizzle) {
     uint32_t textures_remaining = used_texture_mask;
     uint32_t texture_index;
-    while (rex::bit_scan_forward(textures_remaining, &texture_index)) {
+    while (rex::graphics::ScanLowestBit(textures_remaining, &texture_index)) {
       textures_remaining &= ~(UINT32_C(1) << texture_index);
       uint32_t& texture_swizzles_uint = system_constants_.texture_swizzles[texture_index >> 1];
       uint32_t texture_swizzle_shift = 12 * (texture_index & 1);
@@ -9984,18 +9988,8 @@ bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
         return false;
       }
       buffer_info.range = VkDeviceSize(float_constants_size);
-      for (uint32_t i = 0; i < 4; ++i) {
-        uint64_t float_constant_map_entry = current_float_constant_map_vertex_[i];
-        uint32_t float_constant_index;
-        while (rex::bit_scan_forward(float_constant_map_entry, &float_constant_index)) {
-          float_constant_map_entry &= ~(1ull << float_constant_index);
-          std::memcpy(
-              mapping,
-              &regs[XE_GPU_REG_SHADER_CONSTANT_000_X + (i << 8) + (float_constant_index << 2)],
-              sizeof(float) * 4);
-          mapping += sizeof(float) * 4;
-        }
-      }
+      PackFloatConstants(mapping, current_float_constant_map_vertex_,
+                         &regs[XE_GPU_REG_SHADER_CONSTANT_000_X]);
       current_constant_buffers_up_to_date_ |= UINT32_C(1)
                                               << SpirvShaderTranslator::kConstantBufferFloatVertex;
     }
@@ -10013,18 +10007,8 @@ bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
         return false;
       }
       buffer_info.range = VkDeviceSize(float_constants_size);
-      for (uint32_t i = 0; i < 4; ++i) {
-        uint64_t float_constant_map_entry = current_float_constant_map_pixel_[i];
-        uint32_t float_constant_index;
-        while (rex::bit_scan_forward(float_constant_map_entry, &float_constant_index)) {
-          float_constant_map_entry &= ~(1ull << float_constant_index);
-          std::memcpy(
-              mapping,
-              &regs[XE_GPU_REG_SHADER_CONSTANT_256_X + (i << 8) + (float_constant_index << 2)],
-              sizeof(float) * 4);
-          mapping += sizeof(float) * 4;
-        }
-      }
+      PackFloatConstants(mapping, current_float_constant_map_pixel_,
+                         &regs[XE_GPU_REG_SHADER_CONSTANT_256_X]);
       current_constant_buffers_up_to_date_ |= UINT32_C(1)
                                               << SpirvShaderTranslator::kConstantBufferFloatPixel;
     }
@@ -10414,7 +10398,7 @@ bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
   uint32_t descriptor_sets_remaining =
       descriptor_sets_needed & ~current_graphics_descriptor_sets_bound_up_to_date_;
   uint32_t descriptor_set_index;
-  while (rex::bit_scan_forward(descriptor_sets_remaining, &descriptor_set_index)) {
+  while (rex::graphics::ScanLowestBit(descriptor_sets_remaining, &descriptor_set_index)) {
     uint32_t descriptor_set_mask_tzcnt =
         rex::tzcnt(~(descriptor_sets_remaining | ((UINT32_C(1) << descriptor_set_index) - 1)));
     deferred_command_buffer_.CmdVkBindDescriptorSets(

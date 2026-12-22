@@ -17,6 +17,7 @@
 #include <unordered_set>
 #include <utility>
 
+#include <rex/graphics/util/bit_scan.h>
 #include <rex/assert.h>
 #include <rex/cvar.h>
 #include <rex/graphics/flags.h>
@@ -525,13 +526,13 @@ bool RenderTargetCache::Update(bool is_rasterization_done,
   // Direct3D 10, where if the shader declares an output, it's assumed to be
   // always written (or with an undefined value otherwise).
   rts_remaining = depth_and_color_rts_used_bits & ~(uint32_t(1));
-  while (rex::bit_scan_forward(rts_remaining, &rt_index)) {
+  while (rex::graphics::ScanLowestBit(rts_remaining, &rt_index)) {
     rts_remaining &= ~(uint32_t(1) << rt_index);
     uint32_t edram_base = edram_bases[rt_index];
     uint32_t rts_other_remaining =
         depth_and_color_rts_used_bits & (~((uint32_t(1) << (rt_index + 1)) - 1) | uint32_t(1));
     uint32_t rt_other_index;
-    while (rex::bit_scan_forward(rts_other_remaining, &rt_other_index)) {
+    while (rex::graphics::ScanLowestBit(rts_other_remaining, &rt_other_index)) {
       rts_other_remaining &= ~(uint32_t(1) << rt_other_index);
       if (edram_bases[rt_other_index] == edram_base) {
         depth_and_color_rts_used_bits &= ~(uint32_t(1) << rt_other_index);
@@ -595,7 +596,7 @@ bool RenderTargetCache::Update(bool is_rasterization_done,
   std::pair<uint32_t, uint32_t> edram_bases_sorted[1 + xenos::kMaxColorRenderTargets];
   uint32_t edram_bases_sorted_count = 0;
   rts_remaining = depth_and_color_rts_used_bits;
-  while (rex::bit_scan_forward(rts_remaining, &rt_index)) {
+  while (rex::graphics::ScanLowestBit(rts_remaining, &rt_index)) {
     rts_remaining &= ~(uint32_t(1) << rt_index);
     edram_bases_sorted[edram_bases_sorted_count++] =
         std::make_pair(edram_bases[rt_index], rt_index);

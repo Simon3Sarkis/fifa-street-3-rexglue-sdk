@@ -19,6 +19,7 @@
 #include <string_view>
 #include <utility>
 
+#include <rex/graphics/util/bit_scan.h>
 #include <rex/assert.h>
 #include <rex/cvar.h>
 #include <rex/logging.h>
@@ -683,7 +684,7 @@ bool SharedMemory::RequestRanges(const std::pair<uint32_t, uint32_t>* ranges, si
           uint32_t block_page;
           if (range_start == UINT32_MAX) {
             // Check if need to open a new range.
-            if (!rex::bit_scan_forward(~block_valid, &block_page)) {
+            if (!rex::graphics::ScanLowestBit(~block_valid, &block_page)) {
               break;
             }
             range_start = (i << 6) + block_page;
@@ -694,7 +695,7 @@ bool SharedMemory::RequestRanges(const std::pair<uint32_t, uint32_t>* ranges, si
             if (i == (range_start >> 6)) {
               block_valid_from_start &= ~((uint64_t(1) << (range_start & 63)) - 1);
             }
-            if (!rex::bit_scan_forward(block_valid_from_start, &block_page)) {
+            if (!rex::graphics::ScanLowestBit(block_valid_from_start, &block_page)) {
               break;
             }
             append_upload_range(range_start, (i << 6) + block_page - range_start);
@@ -777,7 +778,7 @@ bool SharedMemory::RequestRange(uint32_t start, uint32_t length) {
       while (true) {
         uint32_t block_page;
         if (range_start == UINT32_MAX) {
-          if (!rex::bit_scan_forward(~block_valid, &block_page)) {
+          if (!rex::graphics::ScanLowestBit(~block_valid, &block_page)) {
             break;
           }
           range_start = (i << 6) + block_page;
@@ -786,7 +787,7 @@ bool SharedMemory::RequestRange(uint32_t start, uint32_t length) {
           if (i == (range_start >> 6)) {
             block_valid_from_start &= ~((uint64_t(1) << (range_start & 63)) - 1);
           }
-          if (!rex::bit_scan_forward(block_valid_from_start, &block_page)) {
+          if (!rex::graphics::ScanLowestBit(block_valid_from_start, &block_page)) {
             break;
           }
           append_upload_range(range_start, (i << 6) + block_page - range_start);

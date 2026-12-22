@@ -95,7 +95,7 @@ REXCVAR_DEFINE_BOOL(frame_rate_even, false, "Display",
 
 REXCVAR_DEFINE_BOOL(frame_rate_unlocked, false, "Display",
                     "No frame rate limit: the guest swap cap (guest_swap_limit_hz) is off and the guest "
-                    "vblank runs at 240 Hz, its highest rate. Real frames only. For games that keep "
+                    "vblank comes when a frame waits for it (vblank_on_demand). Real frames only. For games that keep "
                     "their speed at any frame rate")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 

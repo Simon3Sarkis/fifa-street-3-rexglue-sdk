@@ -16,6 +16,7 @@
 #include <string_view>
 #include <utility>
 
+#include <rex/graphics/util/bit_scan.h>
 #include <rex/assert.h>
 #include <rex/bit.h>
 #include <rex/logging.h>
@@ -878,7 +879,7 @@ void VulkanTextureCache::RequestTextures(uint32_t used_texture_mask) {
   if (REXCVAR_GET(gpu_3d_to_2d_texture)) {
     uint32_t textures_3d = used_texture_mask;
     uint32_t index_3d;
-    while (rex::bit_scan_forward(textures_3d, &index_3d)) {
+    while (rex::graphics::ScanLowestBit(textures_3d, &index_3d)) {
       textures_3d &= ~(uint32_t(1) << index_3d);
       const TextureBinding* binding = GetValidTextureBinding(index_3d);
       if (!binding || binding->key.dimension != xenos::DataDimension::k3D) {
@@ -903,7 +904,7 @@ void VulkanTextureCache::RequestTextures(uint32_t used_texture_mask) {
                        new_layout);
   uint32_t textures_remaining = used_texture_mask;
   uint32_t index;
-  while (rex::bit_scan_forward(textures_remaining, &index)) {
+  while (rex::graphics::ScanLowestBit(textures_remaining, &index)) {
     textures_remaining &= ~(uint32_t(1) << index);
     const TextureBinding* binding = GetValidTextureBinding(index);
     if (!binding) {
@@ -2666,7 +2667,7 @@ bool VulkanTextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture,
 void VulkanTextureCache::UpdateTextureBindingsImpl(uint32_t fetch_constant_mask) {
   uint32_t bindings_remaining = fetch_constant_mask;
   uint32_t binding_index;
-  while (rex::bit_scan_forward(bindings_remaining, &binding_index)) {
+  while (rex::graphics::ScanLowestBit(bindings_remaining, &binding_index)) {
     bindings_remaining &= ~(UINT32_C(1) << binding_index);
     VulkanTextureBinding& vulkan_binding = vulkan_texture_bindings_[binding_index];
     vulkan_binding.Reset();
@@ -2861,8 +2862,13 @@ VkImageView VulkanTextureCache::VulkanTexture::GetView(bool is_signed, uint32_t 
   view_key.is_array = uint32_t(is_array);
 
   // Try to find an existing view.
+  if (last_view_ != VK_NULL_HANDLE && last_view_key_ == view_key) {
+    return last_view_;
+  }
   auto it = views_.find(view_key);
   if (it != views_.end()) {
+    last_view_key_ = view_key;
+    last_view_ = it->second;
     vulkan_texture_cache.DebugLogTeamProfileBackgroundGpuEvent("view-reuse", UINT32_MAX, *this,
                                                               is_signed, host_swizzle, it->second);
     return it->second;
@@ -3088,11 +3094,11 @@ bool VulkanTextureCache::InitializeScaledResolveBuffer() {
           VK_SUCCESS) {
     VkMemoryRequirements memory_requirements;
     dfn.vkGetBufferMemoryRequirements(device, scaled_resolve_buffer_, &memory_requirements);
-    if (rex::bit_scan_forward(
+    if (rex::graphics::ScanLowestBit(
             memory_requirements.memoryTypeBits & vulkan_device->memory_types().device_local,
             &scaled_resolve_buffer_memory_type_)) {
       uint32_t alignment_log2;
-      rex::bit_scan_forward(std::max(memory_requirements.alignment, VkDeviceSize(1)),
+      rex::graphics::ScanLowestBit(std::max(memory_requirements.alignment, VkDeviceSize(1)),
                             &alignment_log2);
       uint32_t size_log2 = rex::log2_ceil(scaled_resolve_buffer_size_);
       uint32_t preferred_log2 = std::max(uint32_t(0), size_log2 - uint32_t(10));
