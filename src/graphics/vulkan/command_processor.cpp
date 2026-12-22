@@ -2975,7 +2975,8 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontb
               1000,
           TakeLongestPackets());
     }
-    packet_times_ = true;
+    // Two clock reads a packet, 5 to 10 % of this thread on a Steam Deck: only with log_hitch_ms.
+    packet_times_ = draw_wait_stats_;
     last_thread_cpu_us = thread_cpu_us;
     last_swap = now;
   }
@@ -4544,7 +4545,8 @@ void VulkanCommandProcessor::OnPrimaryBufferEnd() {
 
 Shader* VulkanCommandProcessor::LoadShader(xenos::ShaderType shader_type, uint32_t guest_address,
                                            const uint32_t* host_address, uint32_t dword_count) {
-  VulkanShader* shader = pipeline_cache_->LoadShader(shader_type, host_address, dword_count);
+  VulkanShader* shader =
+      pipeline_cache_->LoadShader(shader_type, guest_address, host_address, dword_count);
   if (shader) {
     pipeline_cache_->PrepareLoadedShaderInBackground(*shader);
   }

@@ -662,6 +662,15 @@ class TextureCache {
   uint64_t current_submission_time_ = 0;
 
   std::unordered_map<TextureKey, std::unique_ptr<Texture>, TextureKey::Hasher> textures_;
+  // The textures asked for last, by a quick hash of the key (their keys are in them): draws alternate between a few
+  // hundred. Emptied when a texture is destroyed.
+  std::array<Texture*, 1024> recent_textures_{};
+  static size_t RecentTextureIndex(const TextureKey& key) {
+    uint64_t words[2] = {};
+    static_assert(sizeof(TextureKey) <= sizeof(words));
+    std::memcpy(words, &key, sizeof(key));
+    return size_t(((words[0] ^ (words[1] << 17)) * UINT64_C(0x9E3779B97F4A7C15)) >> (64 - 10));
+  }
 
   uint64_t textures_total_host_memory_usage_ = 0;
 
