@@ -237,6 +237,17 @@ class DeferredCommandBuffer {
                 regions, sizeof(VkBufferImageCopy) * region_count);
   }
 
+  void CmdVkCopyImage(VkImage src_image, VkImageLayout src_image_layout, VkImage dst_image,
+                      VkImageLayout dst_image_layout, const VkImageCopy& region) {
+    auto& args = *reinterpret_cast<ArgsVkCopyImage*>(
+        WriteCommand(Command::kVkCopyImage, sizeof(ArgsVkCopyImage)));
+    args.src_image = src_image;
+    args.src_image_layout = src_image_layout;
+    args.dst_image = dst_image;
+    args.dst_image_layout = dst_image_layout;
+    args.region = region;
+  }
+
   VkBufferImageCopy* CmdCopyImageToBufferEmplace(VkImage src_image, VkImageLayout src_image_layout,
                                                  VkBuffer dst_buffer, uint32_t region_count) {
     const size_t header_size =
@@ -486,6 +497,7 @@ class DeferredCommandBuffer {
     kVkClearDepthStencilImage,
     kVkCopyBuffer,
     kVkCopyBufferToImage,
+    kVkCopyImage,
     kVkCopyImageToBuffer,
     kVkCopyQueryPoolResults,
     kVkDispatch,
@@ -618,6 +630,14 @@ class DeferredCommandBuffer {
     uint32_t region_count;
     // Followed by aligned VkBufferImageCopy[].
     static_assert(alignof(VkBufferImageCopy) <= alignof(uintmax_t));
+  };
+
+  struct ArgsVkCopyImage {
+    VkImage src_image;
+    VkImageLayout src_image_layout;
+    VkImage dst_image;
+    VkImageLayout dst_image_layout;
+    VkImageCopy region;
   };
 
   struct ArgsVkCopyImageToBuffer {

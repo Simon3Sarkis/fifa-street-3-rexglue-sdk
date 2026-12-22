@@ -1117,6 +1117,16 @@ void VulkanRenderTargetCache::Shutdown(bool from_destructor) {
   }
   framebuffers_.clear();
 
+  // The stand-ins of merged bands, not owned by the common part.
+  merged_rows_ = 0;
+  for (const std::unique_ptr<RenderTarget>& render_target : merged_render_targets_) {
+    deferred_clear_render_targets_.erase(
+        std::remove(deferred_clear_render_targets_.begin(), deferred_clear_render_targets_.end(),
+                    static_cast<VulkanRenderTarget*>(render_target.get())),
+        deferred_clear_render_targets_.end());
+  }
+  merged_render_targets_.clear();
+
   last_update_render_pass_ = VK_NULL_HANDLE;
   for (const auto& render_pass_pair : render_passes_) {
     if (render_pass_pair.second != VK_NULL_HANDLE) {
@@ -1163,6 +1173,16 @@ void VulkanRenderTargetCache::ClearCache() {
     dfn.vkDestroyFramebuffer(device, framebuffer_pair.second.framebuffer, nullptr);
   }
   framebuffers_.clear();
+
+  // The stand-ins of merged bands, not owned by the common part.
+  merged_rows_ = 0;
+  for (const std::unique_ptr<RenderTarget>& render_target : merged_render_targets_) {
+    deferred_clear_render_targets_.erase(
+        std::remove(deferred_clear_render_targets_.begin(), deferred_clear_render_targets_.end(),
+                    static_cast<VulkanRenderTarget*>(render_target.get())),
+        deferred_clear_render_targets_.end());
+  }
+  merged_render_targets_.clear();
 
   last_update_render_pass_ = VK_NULL_HANDLE;
   for (const auto& render_pass_pair : render_passes_) {
@@ -1271,6 +1291,10 @@ bool VulkanRenderTargetCache::Resolve(const memory::Memory& memory,
           }
         }
         if (!direct_resolved) {
+          if (merged_rows_) {
+            // The dump reads the usual render targets.
+            EndMergedBands(true, merged_row_offset_, merged_band_rows_);
+          }
           // Dump the current contents of the render targets owning the affected
           // range to edram_buffer_.
           uint32_t dump_base;
@@ -1489,6 +1513,13 @@ bool VulkanRenderTargetCache::Resolve(const memory::Memory& memory,
           clear_values[0] = resolve_info.rb_depth_clear;
           clear_values[1] =
               resolve_info.rb_color_clear | (uint64_t(resolve_info.rb_color_clear_lo) << 32);
+          for (uint32_t i = 0; i < 2; ++i) {
+            if (clear_render_targets[i] &&
+                clear_render_targets[i]->key().msaa_samples == xenos::MsaaSamples::k4X) {
+              msaa4x_clear_values_[i] = clear_values[i];
+              msaa4x_clear_values_known_[i] = true;
+            }
+          }
           if (REXCVAR_GET(vulkan_deferred_resolve_clears) && clear_transfers_[0].empty() &&
               clear_transfers_[1].empty()) {
             // Defer the clears to the next render pass binding these render
@@ -1598,9 +1629,17 @@ bool VulkanRenderTargetCache::Update(bool is_rasterization_done,
       RenderTarget* const* depth_and_color_render_targets =
           last_update_accumulated_render_targets();
 
+      // Before the transfers: if the merge of the bands ends here, they may read what goes back.
+      const bool merged =
+          merged_rows_ && ReplaceWithMergedRenderTargets(depth_and_color_render_targets);
+
       PerformTransfersAndResolveClears(1 + xenos::kMaxColorRenderTargets,
                                        depth_and_color_render_targets, last_update_transfers(), nullptr,
                                        nullptr, last_update_overwritten_rectangles());
+
+      if (merged) {
+        depth_and_color_render_targets = merged_last_update_;
+      }
 
       if (depth_and_color_render_targets[0]) {
         render_pass_key.depth_and_color_used |= 1 << 0;
@@ -1714,12 +1753,161 @@ bool VulkanRenderTargetCache::Update(bool is_rasterization_done,
   return true;
 }
 
+bool VulkanRenderTargetCache::CanMergeBands() const {
+  // The stand-ins can only be resolved by the direct path.
+  return GetPath() == Path::kHostRenderTargets && !IsDrawResolutionScaled() &&
+         REXCVAR_GET(direct_host_resolve) && REXCVAR_GET(vulkan_direct_resolve_msaa4x) &&
+         msaa4x_clear_values_known_[0] && msaa4x_clear_values_known_[1];
+}
+
+void VulkanRenderTargetCache::BeginMergedBands(uint32_t total_rows, uint32_t band_rows) {
+  assert_zero(merged_rows_);
+  merged_rows_ = rex::align(total_rows, uint32_t(xenos::kEdramTileHeightSamples));
+  merged_band_rows_ = band_rows;
+  merged_row_offset_ = 0;
+  std::memset(merged_usual_, 0, sizeof(merged_usual_));
+  std::memset(merged_stand_in_, 0, sizeof(merged_stand_in_));
+  std::memset(merged_last_update_, 0, sizeof(merged_last_update_));
+}
+
+bool VulkanRenderTargetCache::ReplaceWithMergedRenderTargets(RenderTarget* const* render_targets) {
+  bool fits = !render_targets[2] && !render_targets[3] && !render_targets[4];
+  for (uint32_t i = 0; i < 2 && fits; ++i) {
+    RenderTarget* const usual = render_targets[i];
+    if (!usual) {
+      continue;
+    }
+    if (usual->key().msaa_samples != xenos::MsaaSamples::k4X ||
+        (merged_usual_[i] && merged_usual_[i] != usual)) {
+      fits = false;
+      break;
+    }
+    if (merged_usual_[i]) {
+      continue;
+    }
+    VulkanRenderTarget* stand_in = nullptr;
+    for (const std::unique_ptr<RenderTarget>& render_target : merged_render_targets_) {
+      auto* const candidate = static_cast<VulkanRenderTarget*>(render_target.get());
+      if (candidate->key() == usual->key() && candidate->merged_rows() == merged_rows_) {
+        stand_in = candidate;
+        break;
+      }
+    }
+    if (!stand_in) {
+      create_merged_rows_ = merged_rows_;
+      stand_in = static_cast<VulkanRenderTarget*>(CreateRenderTarget(usual->key()));
+      create_merged_rows_ = 0;
+      if (!stand_in) {
+        fits = false;
+        break;
+      }
+      stand_in->SetMergedRows(merged_rows_);
+      merged_render_targets_.emplace_back(stand_in);
+      REXGPU_INFO("VulkanRenderTargetCache: {} rows high stand-in for {}", merged_rows_,
+                  usual->key().GetDebugName());
+    }
+    merged_usual_[i] = usual;
+    merged_stand_in_[i] = stand_in;
+    // Every band but the first begins as the resolve of the one before it has left it.
+    Transfer::Rectangle rectangle;
+    rectangle.x_pixels = 0;
+    rectangle.y_pixels = 0;
+    rectangle.width_pixels = usual->key().GetWidth();
+    rectangle.height_pixels = merged_rows_;
+    DeferResolveClear(*stand_in, rectangle, msaa4x_clear_values_[i]);
+  }
+  if (!fits) {
+    EndMergedBands(true, 0, merged_band_rows_);
+    return false;
+  }
+  std::memset(merged_last_update_, 0, sizeof(merged_last_update_));
+  for (uint32_t i = 0; i < 2; ++i) {
+    if (render_targets[i]) {
+      merged_last_update_[i] = merged_stand_in_[i];
+    }
+  }
+  return true;
+}
+
+VulkanRenderTargetCache::VulkanRenderTarget* VulkanRenderTargetCache::GetMergedSource(
+    const RenderTarget* render_target) const {
+  if (merged_rows_) {
+    for (uint32_t i = 0; i < 2; ++i) {
+      if (merged_usual_[i] && merged_usual_[i] == render_target) {
+        return merged_stand_in_[i];
+      }
+    }
+  }
+  return nullptr;
+}
+
+void VulkanRenderTargetCache::EndMergedBands(bool flush, uint32_t row_offset, uint32_t rows) {
+  if (!merged_rows_) {
+    return;
+  }
+  if (flush) {
+    bool any = false;
+    for (uint32_t i = 0; i < 2; ++i) {
+      if (!merged_usual_[i]) {
+        continue;
+      }
+      FlushDeferredResolveClears(*merged_stand_in_[i]);
+      FlushDeferredResolveClears(*static_cast<VulkanRenderTarget*>(merged_usual_[i]));
+      const VkImageAspectFlags aspects =
+          i ? VK_IMAGE_ASPECT_COLOR_BIT : (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT);
+      auto transition = [&](VulkanRenderTarget& render_target, VkAccessFlags access_mask,
+                            VkImageLayout layout) {
+        command_processor_.PushImageMemoryBarrier(
+            render_target.image(), ui::vulkan::util::InitializeSubresourceRange(aspects),
+            render_target.current_stage_mask(), VK_PIPELINE_STAGE_TRANSFER_BIT,
+            render_target.current_access_mask(), access_mask, render_target.current_layout(), layout);
+        render_target.SetUsage(VK_PIPELINE_STAGE_TRANSFER_BIT, access_mask, layout);
+      };
+      transition(*merged_stand_in_[i], VK_ACCESS_TRANSFER_READ_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+      transition(*static_cast<VulkanRenderTarget*>(merged_usual_[i]), VK_ACCESS_TRANSFER_WRITE_BIT,
+                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+      any = true;
+    }
+    if (any) {
+      command_processor_.BeginGpuTimestampedRegion(rex::perf::DrawBucket::kRtTransfer);
+      command_processor_.SubmitBarriers(true);
+      for (uint32_t i = 0; i < 2; ++i) {
+        if (!merged_usual_[i]) {
+          continue;
+        }
+        RenderTargetKey key = merged_usual_[i]->key();
+        VkImageCopy region = {};
+        region.srcSubresource.aspectMask =
+            i ? VK_IMAGE_ASPECT_COLOR_BIT : (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT);
+        region.srcSubresource.layerCount = 1;
+        region.srcOffset.y = int32_t(row_offset);
+        region.dstSubresource = region.srcSubresource;
+        region.extent.width = key.GetWidth();
+        region.extent.height =
+            std::min({rows, merged_rows_ - std::min(row_offset, merged_rows_),
+                      GetRenderTargetHeight(key.pitch_tiles_at_32bpp, key.msaa_samples)});
+        region.extent.depth = 1;
+        if (!region.extent.height) {
+          continue;
+        }
+        command_processor_.deferred_command_buffer().CmdVkCopyImage(
+            merged_stand_in_[i]->image(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            static_cast<VulkanRenderTarget*>(merged_usual_[i])->image(),
+            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, region);
+      }
+    }
+  }
+  merged_rows_ = 0;
+  std::memset(merged_usual_, 0, sizeof(merged_usual_));
+  std::memset(merged_stand_in_, 0, sizeof(merged_stand_in_));
+}
+
 void VulkanRenderTargetCache::GetLastUpdateRenderingAttachments(
     VkRenderingAttachmentInfo* color_attachments, uint32_t* color_attachment_count_out,
     VkRenderingAttachmentInfo* depth_attachment,
     VkRenderingAttachmentInfo* stencil_attachment) const {
   RenderPassKey key = last_update_render_pass_key_;
-  RenderTarget* const* rts = last_update_accumulated_render_targets();
+  RenderTarget* const* rts = LastUpdateHostRenderTargets();
 
   std::memset(depth_attachment, 0, sizeof(VkRenderingAttachmentInfo));
   std::memset(stencil_attachment, 0, sizeof(VkRenderingAttachmentInfo));
@@ -2072,7 +2260,9 @@ RenderTargetCache::RenderTarget* VulkanRenderTargetCache::CreateRenderTarget(Ren
   image_create_info.imageType = VK_IMAGE_TYPE_2D;
   image_create_info.extent.width = key.GetWidth() * draw_resolution_scale_x();
   image_create_info.extent.height =
-      GetRenderTargetHeight(key.pitch_tiles_at_32bpp, key.msaa_samples) * draw_resolution_scale_y();
+      (create_merged_rows_ ? create_merged_rows_
+                           : GetRenderTargetHeight(key.pitch_tiles_at_32bpp, key.msaa_samples)) *
+      draw_resolution_scale_y();
   image_create_info.extent.depth = 1;
   image_create_info.mipLevels = 1;
   image_create_info.arrayLayers = 1;
@@ -2084,6 +2274,10 @@ RenderTargetCache::RenderTarget* VulkanRenderTargetCache::CreateRenderTarget(Ren
   image_create_info.tiling = VK_IMAGE_TILING_OPTIMAL;
   // TRANSFER_DST is for whole-image resolve clears via the transfer engine.
   image_create_info.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+  if (create_merged_rows_) {
+    // Its rows may have to go back to the usual render target.
+    image_create_info.usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+  }
   image_create_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
   image_create_info.queueFamilyIndexCount = 0;
   image_create_info.pQueueFamilyIndices = nullptr;
@@ -2427,6 +2621,14 @@ VulkanRenderTargetCache::GetHostRenderTargetsFramebuffer(
   if (render_pass_key.depth_and_color_used & (1 << 4)) {
     key.color_3_base_tiles = depth_and_color_render_targets[4]->key().base_tiles;
   }
+  for (uint32_t i = 0; i < 1 + xenos::kMaxColorRenderTargets; ++i) {
+    if ((render_pass_key.depth_and_color_used & (uint32_t(1) << i)) &&
+        depth_and_color_render_targets[i]) {
+      key.merged_rows = static_cast<const VulkanRenderTarget*>(depth_and_color_render_targets[i])
+                            ->merged_rows();
+      break;
+    }
+  }
   auto it = framebuffers_.find(key);
   if (it != framebuffers_.end()) {
     return &it->second;
@@ -2471,7 +2673,9 @@ VulkanRenderTargetCache::GetHostRenderTargetsFramebuffer(
   if (pitch_tiles_at_32bpp) {
     host_extent.width =
         RenderTargetKey::GetWidth(pitch_tiles_at_32bpp, render_pass_key.msaa_samples);
-    host_extent.height = GetRenderTargetHeight(pitch_tiles_at_32bpp, render_pass_key.msaa_samples);
+    host_extent.height = key.merged_rows
+                             ? uint32_t(key.merged_rows)
+                             : GetRenderTargetHeight(pitch_tiles_at_32bpp, render_pass_key.msaa_samples);
   } else {
     assert_zero(render_pass_key.depth_and_color_used);
     // Still needed for occlusion queries.
@@ -6745,7 +6949,9 @@ bool VulkanRenderTargetCache::TryResolveCopyDirectly(
   // Transition the source render targets for compute shader reads (like
   // DumpRenderTargets does) and the destination for compute shader writes.
   for (const ResolveCopyDumpRectangle& rectangle : dump_rectangles_) {
-    auto& vulkan_rt = *static_cast<VulkanRenderTarget*>(rectangle.render_target);
+    VulkanRenderTarget* const merged_source = GetMergedSource(rectangle.render_target);
+    auto& vulkan_rt =
+        merged_source ? *merged_source : *static_cast<VulkanRenderTarget*>(rectangle.render_target);
     command_processor_.PushImageMemoryBarrier(
         vulkan_rt.image(),
         ui::vulkan::util::InitializeSubresourceRange(
@@ -6778,7 +6984,9 @@ bool VulkanRenderTargetCache::TryResolveCopyDirectly(
   VkDescriptorSet last_source_descriptor_set = VK_NULL_HANDLE;
   VkPipeline last_pipeline = VK_NULL_HANDLE;
   for (const ResolveCopyDumpRectangle& rectangle : dump_rectangles_) {
-    auto& vulkan_rt = *static_cast<VulkanRenderTarget*>(rectangle.render_target);
+    VulkanRenderTarget* const merged_source = GetMergedSource(rectangle.render_target);
+    auto& vulkan_rt =
+        merged_source ? *merged_source : *static_cast<VulkanRenderTarget*>(rectangle.render_target);
     RenderTargetKey rt_key = vulkan_rt.key();
     VkPipeline rect_pipeline = is_msaa4x
                                    ? GetDirectResolveMsaa4xPipeline(is_depth_copy)
@@ -6801,6 +7009,14 @@ bool VulkanRenderTargetCache::TryResolveCopyDirectly(
     }
     push_constants.source_base_tiles = rt_key.base_tiles;
     push_constants.source_pitch_tiles = rt_key.GetPitchTiles();
+    if (merged_source) {
+      // The band's rows start further down in the stand-in: as if it began that much earlier in the EDRAM (the shader
+      // only takes the difference to the tile's address, modulo 2^32).
+      push_constants.source_base_tiles -=
+          merged_row_offset_ /
+          (xenos::kEdramTileHeightSamples >> uint32_t(rt_key.msaa_samples >= xenos::MsaaSamples::k2X)) *
+          rt_key.GetPitchTiles();
+    }
     push_constants.source_format_case =
         is_depth_copy && rt_key.GetDepthFormat() == xenos::DepthRenderTargetFormat::kD24FS8
             ? (depth_float24_round() ? 2 : 1)
@@ -7119,7 +7335,7 @@ void VulkanRenderTargetCache::FlushDeferredResolveClearsIntoEnteredRenderPass(
     return;
   }
   RenderPassKey render_pass_key = last_update_render_pass_key_;
-  RenderTarget* const* render_targets = last_update_accumulated_render_targets();
+  RenderTarget* const* render_targets = LastUpdateHostRenderTargets();
   DeferredCommandBuffer& command_buffer = command_processor_.deferred_command_buffer();
   for (uint32_t i = 0; i < 1 + xenos::kMaxColorRenderTargets; ++i) {
     if (!(render_pass_key.depth_and_color_used & (uint32_t(1) << i)) || !render_targets[i]) {

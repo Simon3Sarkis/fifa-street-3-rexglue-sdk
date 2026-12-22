@@ -131,6 +131,16 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
   // deferred).
   void FlushDeferredResolveClearsIntoEnteredRenderPass(const VkExtent2D& render_area_extent);
 
+  // Drawing the bands of a predicated tiling scene at once (vulkan_merge_bands, see BandMerge). From
+  // BeginMergedBands on, Update binds stand-ins of total_rows for the 4x MSAA depth and color render
+  // targets instead of the usual ones, and resolves read them from SetMergedBandOffset's row on.
+  bool CanMergeBands() const;
+  void BeginMergedBands(uint32_t total_rows, uint32_t band_rows);
+  void SetMergedBandOffset(uint32_t row_offset) { merged_row_offset_ = row_offset; }
+  // With flush, copies the band's rows back to the usual render targets.
+  void EndMergedBands(bool flush, uint32_t row_offset, uint32_t rows);
+  bool merging_bands() const { return merged_rows_ != 0; }
+
   // Using R16G16[B16A16]_SNORM, which are -1...1, not the needed -32...32.
   // Persistent data doesn't depend on this, so can be overriden by per-game
   // configuration.
@@ -385,6 +395,10 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
     };
     std::vector<DeferredClear>& deferred_clears() { return deferred_clears_; }
 
+    // Not 0 for a stand-in of merged bands: its height in pixels.
+    uint32_t merged_rows() const { return merged_rows_; }
+    void SetMergedRows(uint32_t rows) { merged_rows_ = rows; }
+
    private:
     VulkanRenderTargetCache& render_target_cache_;
 
@@ -411,6 +425,7 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
     uint32_t temporary_sort_index_ = 0;
 
     std::vector<DeferredClear> deferred_clears_;
+    uint32_t merged_rows_ = 0;
   };
 
   struct FramebufferKey {
@@ -426,6 +441,8 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
     uint32_t color_2_base_tiles : xenos::kEdramBaseTilesBits;  // 54
 
     uint32_t color_3_base_tiles : xenos::kEdramBaseTilesBits;  // 75
+    // Height of the stand-ins of merged bands, 0 for the usual render targets.
+    uint32_t merged_rows : 13;  // 88
 
     // Including all the padding, for a stable hash.
     FramebufferKey() { Reset(); }
@@ -876,6 +893,16 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
   VkClearColorValue GetResolveClearColorValue(RenderTargetKey key, uint64_t clear_value,
                                               bool through_transfer_view) const;
 
+  // The render targets last_update_framebuffer_ was made for.
+  RenderTarget* const* LastUpdateHostRenderTargets() const {
+    return merged_rows_ ? merged_last_update_ : last_update_accumulated_render_targets();
+  }
+  // Replaces the usual render targets of this update with their stand-ins. Ends the merge (keeping the
+  // contents) and returns false if the draw needs others than the ones the merge has begun with.
+  bool ReplaceWithMergedRenderTargets(RenderTarget* const* render_targets);
+  // The stand-in of a render target being merged, or nullptr.
+  VulkanRenderTarget* GetMergedSource(const RenderTarget* render_target) const;
+
   // Writes contents of host render targets within rectangles from
   // ResolveInfo::GetCopyEdramTileSpan to edram_buffer_.
   bool DumpRenderTargets(uint32_t dump_base, uint32_t dump_row_length_used, uint32_t dump_rows,
@@ -967,6 +994,21 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
   VkPipeline resolve_fsi_clear_32bpp_pipeline_ = VK_NULL_HANDLE;
   VkPipeline resolve_fsi_clear_64bpp_pipeline_ = VK_NULL_HANDLE;
   bool last_resolve_force_readback_ = false;
+
+  // Merged bands: the height now being drawn to (0 = no merge), the first band's height, and the first
+  // row of the band being resolved.
+  uint32_t merged_rows_ = 0;
+  uint32_t merged_band_rows_ = 0;
+  uint32_t merged_row_offset_ = 0;
+  // Depth, color: the usual render target, its stand-in.
+  RenderTarget* merged_usual_[2] = {};
+  VulkanRenderTarget* merged_stand_in_[2] = {};
+  RenderTarget* merged_last_update_[1 + xenos::kMaxColorRenderTargets] = {};
+  std::vector<std::unique_ptr<RenderTarget>> merged_render_targets_;
+  uint32_t create_merged_rows_ = 0;
+  // Clear values of the last 4x MSAA resolves that cleared: depth, color.
+  uint64_t msaa4x_clear_values_[2] = {};
+  bool msaa4x_clear_values_known_[2] = {};
 };
 
 }  // namespace rex::graphics::vulkan

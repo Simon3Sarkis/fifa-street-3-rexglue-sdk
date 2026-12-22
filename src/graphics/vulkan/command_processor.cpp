@@ -22,6 +22,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <map>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -260,6 +261,19 @@ REXCVAR_DEFINE_INT32(vulkan_gpu_timestamp_trace_frames, 0, "GPU/Vulkan",
 REXCVAR_DEFINE_BOOL(vulkan_dynamic_rendering, true, "GPU/Vulkan",
                     "Use VK_KHR_dynamic_rendering for Vulkan GPU emulation when supported by the "
                     "device (falls back to render passes otherwise)")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(vulkan_merge_bands, false, "GPU/Vulkan",
+                    "At 1x internal resolution, draw a 4x MSAA scene that the game draws once per band of the picture "
+                    "(predicated tiling) only once, into render targets of the whole height (needs "
+                    "vulkan_direct_resolve_msaa4x; scenes whose bands differ are drawn the usual way)")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_INT32(debug_log_bands, 0, "GPU/Debug",
+                     "Log this many 4x MSAA scenes as vulkan_merge_bands sees them (bands, draws, why they can't be "
+                     "merged)")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_INT32(debug_compare_bands, 0, "GPU/Debug",
+                     "For this many draws of the first band of 4x MSAA scenes, keep all registers, and log which "
+                     "differ at the same draw of the later bands")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_BOOL(vulkan_skip_inert_no_pixel_draws, false, "GPU/Vulkan",
                     "Skip Vulkan no-pixel-shader draws that have no color, depth, stencil or "
@@ -2921,6 +2935,7 @@ void VulkanCommandProcessor::OnGammaRampPWLValueWritten() {
 void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbuffer_width,
                                        uint32_t frontbuffer_height) {
   SCOPE_profile_cpu_f("gpu");
+  BandMergeAtSwap();
   vertex_buffers_in_sync_[0] = 0;
   vertex_buffers_in_sync_[1] = 0;
   if (REXCVAR_GET(debug_log_draws_remaining) > 0) {
@@ -4892,6 +4907,165 @@ void VulkanCommandProcessor::LogUiExtents(const Shader& vertex_shader, uint32_t 
               r[XE_GPU_REG_RB_SURFACE_INFO] & 0x3FFF);
 }
 
+namespace {
+bool BandsWatched() {
+  return REXCVAR_GET(vulkan_merge_bands) || REXCVAR_GET(debug_log_bands) > 0 ||
+         REXCVAR_GET(debug_compare_bands) > 0;
+}
+}  // namespace
+
+void VulkanCommandProcessor::BandMergeEnded(const BandMerge::Ended& ended) {
+  if (ended.merged && render_target_cache_->merging_bands()) {
+    if (ended.flush && !BeginSubmission(true)) {
+      render_target_cache_->EndMergedBands(false, 0, 0);
+    } else {
+      render_target_cache_->EndMergedBands(ended.flush, ended.row_offset, ended.rows);
+    }
+  }
+  if (int32_t remaining = REXCVAR_GET(debug_log_bands); remaining > 0) {
+    REXCVAR_SET(debug_log_bands, remaining - 1);
+    REXGPU_INFO(
+        "[bands] frame={} bands={} draws={} merged={} flush={} state={} at={} ended by={} last band cleared "
+        "depth={} color={} | merged {} scenes, skipped {} draws, failed {}",
+        band_merge_.frame(), band_merge_.last_bands(), band_merge_.last_draws(), ended.merged, ended.flush,
+        BandMerge::ReasonName(band_merge_.last_reason()), band_merge_.last_position(),
+        BandMerge::ReasonName(band_merge_.last_end()), band_merge_.last_cleared_depth(),
+        band_merge_.last_cleared_color(), band_merge_.merged_scenes(), band_merge_.skipped_draws(),
+        band_merge_.failed_scenes());
+  }
+}
+
+bool VulkanCommandProcessor::BandMergeBeforeDraw(xenos::PrimitiveType prim_type, uint32_t index_count,
+                                                 const IndexBufferInfo* index_buffer_info) {
+  const RegisterFile& regs = *register_file_;
+  const auto surface_info = regs.Get<reg::RB_SURFACE_INFO>();
+  const bool may_begin = surface_info.msaa_samples == xenos::MsaaSamples::k4X &&
+                         surface_info.surface_pitch && BandsWatched();
+  if (!band_merge_.active() && !may_begin) {
+    return true;
+  }
+  BandMerge::Key key;
+  key.surface = surface_info.value;
+  key.color = regs[XE_GPU_REG_RB_COLOR_INFO];
+  key.depth = regs[XE_GPU_REG_RB_DEPTH_INFO];
+  const int32_t offset_y = regs.Get<reg::PA_SC_WINDOW_OFFSET>().window_y_offset;
+  draw_util::Scissor scissor;
+  draw_util::GetScissor(regs, scissor);
+  const uint64_t parts[] = {
+      active_vertex_shader() ? active_vertex_shader()->ucode_data_hash() : 0,
+      active_pixel_shader() ? active_pixel_shader()->ucode_data_hash() : 0,
+      index_buffer_info ? index_buffer_info->guest_base : 0,
+      uint64_t(prim_type) << 32 | index_count,
+  };
+  uint64_t id = 0;
+  for (uint64_t part : parts) {
+    id = (id ^ part) * UINT64_C(0x9E3779B97F4A7C15);
+    id ^= id >> 29;
+  }
+  BandMerge::Ended ended;
+  const BandMerge::Action action = band_merge_.OnDraw(
+      key, uint32_t(std::max(-offset_y, 0)), scissor.offset[1] + scissor.extent[1], id, may_begin,
+      REXCVAR_GET(vulkan_merge_bands) && render_target_cache_->CanMergeBands(), ended);
+  if (ended.any) {
+    BandMergeEnded(ended);
+  }
+  if (REXCVAR_GET(debug_compare_bands) > 0) {
+    BandCompareRegisters(id);
+  }
+  if (action == BandMerge::Action::kBegin) {
+    render_target_cache_->BeginMergedBands(band_merge_.total_rows(), band_merge_.band_rows());
+  }
+  return action != BandMerge::Action::kSkip;
+}
+
+void VulkanCommandProcessor::BandCompareRegisters(uint64_t id) {
+  // Which registers does the game change from band to band? All of them are kept at every draw of the first band.
+  struct Difference {
+    uint32_t count = 0;
+    uint32_t first_draw = 0;
+    uint32_t first = 0, second = 0;
+  };
+  static std::vector<std::vector<uint32_t>> kept;
+  static std::vector<uint64_t> kept_ids;
+  static std::map<uint32_t, Difference> differences;
+  static size_t compared = 0;
+  if (!band_merge_.active()) {
+    return;
+  }
+  const uint32_t* const values = register_file_->values;
+  if (!band_merge_.band()) {
+    if (band_merge_.position() == 1) {
+      kept.clear();
+      kept_ids.clear();
+      differences.clear();
+      compared = 0;
+    }
+    if (kept.size() < size_t(REXCVAR_GET(debug_compare_bands))) {
+      kept.emplace_back(values, values + RegisterFile::kRegisterCount);
+      kept_ids.push_back(id);
+    }
+    return;
+  }
+  const size_t position = band_merge_.position() - 1;
+  if (position >= kept.size() || kept_ids[position] != id) {
+    return;
+  }
+  ++compared;
+  for (uint32_t i = 0; i < RegisterFile::kRegisterCount; ++i) {
+    if (kept[position][i] != values[i]) {
+      Difference& difference = differences[i];
+      if (!difference.count++) {
+        difference.first_draw = uint32_t(position);
+        difference.first = kept[position][i];
+        difference.second = values[i];
+      }
+    }
+  }
+  if (position + 1 == kept.size()) {
+    for (const auto& [index, difference] : differences) {
+      const RegisterInfo* info = RegisterFile::GetRegisterInfo(index);
+      REXGPU_INFO("[band registers] band {}: {:04X} {} differs at {} of {} draws, first at {}: {:08X} -> {:08X}",
+                  band_merge_.band(), index, info ? info->name : "?", difference.count, compared,
+                  difference.first_draw, difference.first, difference.second);
+    }
+    REXGPU_INFO("[band registers] band {}: {} draws compared, {} registers differ", band_merge_.band(),
+                compared, differences.size());
+    differences.clear();
+    compared = 0;
+    if (band_merge_.band() >= 2) {
+      REXCVAR_SET(debug_compare_bands, 0);
+      kept.clear();
+    }
+  }
+}
+
+void VulkanCommandProcessor::BandMergeBeforeCopy() {
+  if (!band_merge_.active()) {
+    return;
+  }
+  const RegisterFile& regs = *register_file_;
+  const auto copy_control = regs.Get<reg::RB_COPY_CONTROL>();
+  const uint32_t row_offset =
+      uint32_t(std::max(-int32_t(regs.Get<reg::PA_SC_WINDOW_OFFSET>().window_y_offset), 0));
+  BandMerge::Ended ended;
+  const bool merged =
+      band_merge_.OnCopy(regs[XE_GPU_REG_RB_SURFACE_INFO], row_offset, copy_control.depth_clear_enable,
+                         copy_control.color_clear_enable && copy_control.copy_src_select < 4, ended);
+  if (ended.any) {
+    BandMergeEnded(ended);
+  } else if (merged) {
+    render_target_cache_->SetMergedBandOffset(row_offset);
+  }
+}
+
+void VulkanCommandProcessor::BandMergeAtSwap() {
+  BandMerge::Ended ended;
+  band_merge_.OnSwap(ended);
+  if (ended.any) {
+    BandMergeEnded(ended);
+  }
+}
+
 bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t index_count,
                                        IndexBufferInfo* index_buffer_info,
                                        bool major_mode_explicit) {
@@ -4985,11 +5159,20 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
       }
       return true;
     }
+    BandMergeBeforeCopy();
     uint32_t gpu_timestamp_start =
         BeginGpuTimestampedDraw(rex::perf::DrawBucket::kCopyResolve);
     bool copy_result = IssueCopy();
     EndGpuTimestampedDraw(gpu_timestamp_start);
+    if (band_merge_.merging() && !render_target_cache_->merging_bands()) {
+      band_merge_.HostFailed();
+    }
     return copy_result;
+  }
+
+  if (!BandMergeBeforeDraw(prim_type, index_count, index_buffer_info)) {
+    // Drawn with the first band.
+    return true;
   }
 
   bool surface_pitch_is_zero = regs.Get<reg::RB_SURFACE_INFO>().surface_pitch == 0;
@@ -5539,6 +5722,9 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
     if (!render_target_cache_->Update(is_rasterization_done, normalized_depth_control,
                                       normalized_color_mask, *vertex_shader)) {
       return draw_fail("render_target_update");
+    }
+    if (band_merge_.merging() && !render_target_cache_->merging_bands()) {
+      band_merge_.HostFailed();
     }
   }
 
@@ -9076,6 +9262,9 @@ void VulkanCommandProcessor::UpdateDynamicState(const draw_util::ViewportInfo& v
   // Scissor.
   draw_util::Scissor scissor;
   draw_util::GetScissor(regs, scissor);
+  if (band_merge_.merging() && scissor.offset[1] + scissor.extent[1] >= band_merge_.band_rows()) {
+    scissor.extent[1] = band_merge_.total_rows() - scissor.offset[1];
+  }
   scissor.offset[0] *= draw_resolution_scale_x;
   scissor.offset[1] *= draw_resolution_scale_y;
   scissor.extent[0] *= draw_resolution_scale_x;

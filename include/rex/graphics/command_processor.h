@@ -317,6 +317,11 @@ class CommandProcessor {
   uint32_t primary_buffer_size_ = 0;
   uint32_t current_packet_ptr_ = 0;
 
+  // Of the indirect buffer being executed, with the ones in it: type 3 packets, one bit for each opcode.
+  uint64_t executed_opcodes_[2] = {};
+  uint32_t executed_draw_packets_ = 0;
+  uint32_t indirect_buffer_depth_ = 0;
+
   uint32_t read_ptr_index_ = 0;
   uint32_t read_ptr_update_freq_ = 0;
   uint32_t read_ptr_writeback_ptr_ = 0;

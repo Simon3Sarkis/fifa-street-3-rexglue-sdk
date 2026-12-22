@@ -54,6 +54,10 @@
 #include <rex/thread.h>
 #include <rex/ui/renderdoc_api.h>
 
+REXCVAR_DEFINE_INT32(debug_log_indirect_buffers, 0, "GPU/Debug",
+                     "Log this many indirect buffers when they have been executed: address, size, draws, window offset, "
+                     "bins and the packets in them")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_BOOL(debug_log_wait_reg_mem, false, "GPU",
                     "Every 5 s, log the WAIT_REG_MEM packets seen (target, compare function, reference)");
 REXCVAR_DEFINE_BOOL(vsync, false, "GPU", "Enable vertical sync");
@@ -875,6 +879,11 @@ void CommandProcessor::ExecuteIndirectBuffer(uint32_t ptr, uint32_t count) {
   SCOPE_profile_cpu_f("gpu");
   PROFILE_SCOPE_COUNTER(kCpuIndirectBufferUs);
 
+  const uint64_t outer_opcodes[2] = {executed_opcodes_[0], executed_opcodes_[1]};
+  const uint32_t draws_before = executed_draw_packets_;
+  executed_opcodes_[0] = executed_opcodes_[1] = 0;
+  ++indirect_buffer_depth_;
+
   // Execute commands!
   memory::RingBuffer reader(memory_->TranslatePhysical(ptr), count * sizeof(uint32_t));
   reader.set_write_offset(count * sizeof(uint32_t));
@@ -886,6 +895,23 @@ void CommandProcessor::ExecuteIndirectBuffer(uint32_t ptr, uint32_t count) {
       break;
     }
   } while (reader.read_count());
+
+  if (int32_t remaining = REXCVAR_GET(debug_log_indirect_buffers); remaining > 0) {
+    REXCVAR_SET(debug_log_indirect_buffers, remaining - 1);
+    std::string opcodes;
+    for (uint32_t i = 0; i < 128; ++i) {
+      if (executed_opcodes_[i >> 6] >> (i & 63) & 1) {
+        opcodes += fmt::format(" {:02X}", i);
+      }
+    }
+    REXGPU_INFO("[ib] {}{:08X} {} dwords, {} draws, window offset {:08X}, mode {}, bins {:X}/{:X}, opcodes{}",
+                std::string(indirect_buffer_depth_ * 2, ' '), ptr, count, executed_draw_packets_ - draws_before,
+                register_file_->values[XE_GPU_REG_PA_SC_WINDOW_OFFSET],
+                register_file_->values[XE_GPU_REG_RB_MODECONTROL] & 7, bin_mask_, bin_select_, opcodes);
+  }
+  --indirect_buffer_depth_;
+  executed_opcodes_[0] |= outer_opcodes[0];
+  executed_opcodes_[1] |= outer_opcodes[1];
 }
 
 void CommandProcessor::ExecutePacket(uint32_t ptr, uint32_t count) {
@@ -1012,6 +1038,8 @@ bool CommandProcessor::ExecutePacketType3(memory::RingBuffer* reader, uint32_t p
       return true;
     }
   }
+
+  executed_opcodes_[opcode >> 6] |= uint64_t(1) << (opcode & 63);
 
   struct PacketTime {
     explicit PacketTime(uint32_t op)
@@ -1865,6 +1893,7 @@ bool CommandProcessor::ExecutePacketType3Draw(memory::RingBuffer* reader, uint32
   // when true, render conditionally based on query result
   // uint32_t viz_use = viz_query_condition & 0x100;
 
+  ++executed_draw_packets_;
   assert_not_zero(count_remaining);
   if (!count_remaining) {
     REXGPU_ERROR("{}: Packet too small, can't read VGT_DRAW_INITIATOR", opcode_name);

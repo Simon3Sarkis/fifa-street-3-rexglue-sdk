@@ -32,6 +32,7 @@
 #include <rex/graphics/pipeline/shader/spirv_translator.h>
 #include <rex/graphics/registers.h>
 #include <rex/graphics/util/draw.h>
+#include <rex/graphics/vulkan/band_merge.h>
 #include <rex/graphics/vulkan/deferred_command_buffer.h>
 #include <rex/graphics/vulkan/graphics_system.h>
 #include <rex/graphics/vulkan/pipeline_cache.h>
@@ -902,6 +903,15 @@ class VulkanCommandProcessor : public CommandProcessor {
     uint32_t host_index = UINT32_MAX;
     bool valid = false;
   } active_occlusion_query_;
+
+  // vulkan_merge_bands. Returns false for a draw to skip.
+  bool BandMergeBeforeDraw(xenos::PrimitiveType prim_type, uint32_t index_count,
+                           const IndexBufferInfo* index_buffer_info);
+  void BandMergeBeforeCopy();
+  void BandMergeAtSwap();
+  void BandMergeEnded(const BandMerge::Ended& ended);
+  void BandCompareRegisters(uint64_t id);
+  BandMerge band_merge_;
   // MoltenVK maps timestamp queries to Metal counter sample buffers with a
   // small per-pool limit, so keep the per-frame query budget modest there.
 #if REX_PLATFORM_MAC
