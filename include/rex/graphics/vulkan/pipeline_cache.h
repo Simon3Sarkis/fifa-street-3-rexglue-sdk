@@ -295,6 +295,9 @@ class VulkanPipelineCache {
     xenos::StencilOp stencil_back_depth_fail_op : 3;     // 6
     xenos::CompareFunction stencil_back_compare_op : 3;  // 9
     uint32_t sample_rate_shading : 1;                    // 10
+    // Fills the second 32 bits: MSVC pads here by itself, GCC and Clang on Linux don't, and the stored descriptions
+    // (and their hashes) have to be the same on both.
+    uint32_t : 19;
 
     // Filled only for the attachments present in the render pass object.
     PipelineRenderTarget render_targets[xenos::kMaxColorRenderTargets];
@@ -326,6 +329,7 @@ class VulkanPipelineCache {
       }
     };
   });
+  static_assert(sizeof(PipelineDescription) == 60, "stored on disk: the same on every platform");
   REXPACKEDSTRUCT(PipelineStoredDescription, {
     uint64_t description_hash;
     PipelineDescription description;

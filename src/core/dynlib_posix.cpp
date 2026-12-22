@@ -5,6 +5,8 @@ static_assert(REX_PLATFORM_LINUX || REX_PLATFORM_MAC, "This file is POSIX-only")
 
 #include <dlfcn.h>
 
+#include <string>
+
 namespace rex::platform {
 
 DynamicLibrary::~DynamicLibrary() {
@@ -28,6 +30,11 @@ bool DynamicLibrary::Load(const std::filesystem::path& path, SymbolResolution mo
   Close();
   int flags = (mode == SymbolResolution::kImmediate) ? RTLD_NOW : RTLD_LAZY;
   handle_ = dlopen(path.c_str(), flags);
+  if (!handle_ && !path.has_parent_path() && !path.has_extension()) {
+    // A bare library name, as in the generated module registry ("game_MODULE"): Windows adds ".dll" to it by itself.
+    const std::string file_name = "lib" + path.string() + ".so";
+    handle_ = dlopen(file_name.c_str(), flags);
+  }
   return handle_ != nullptr;
 }
 
