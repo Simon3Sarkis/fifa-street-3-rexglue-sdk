@@ -37,6 +37,9 @@ REXCVAR_DEFINE_BOOL(mnk_invert_y, false, "Input",
 REXCVAR_DEFINE_BOOL(mnk_mouse_to_stick, true, "Input",
                     "Mouse look moves the right stick. Off for games whose camera takes the mouse "
                     "movement itself (native mouse aim through rex::input::mnk::TakeMouseLook)");
+REXCVAR_DEFINE_BOOL(mnk_click_aim, true, "Input",
+                    "Direct mouse aim: the frame a left click is played in turns only as far as the mouse had "
+                    "moved when the button went down; the rest of the movement goes to the next frame");
 REXCVAR_DEFINE_BOOL(input_hide_cursor_with_pad, true, "Input",
                     "Hide the mouse cursor while a controller is in use; moving the mouse or pressing a "
                     "key brings it back");
@@ -168,6 +171,14 @@ std::mutex g_look_mutex;
 float g_look_dx = 0.0f;
 float g_look_dy = 0.0f;
 std::atomic<bool> g_mouse_captured{false};
+// Direct mouse aim (TakeMouseLookDirect): until when the game's camera has the mouse, and where the look stood
+// at the last left click (guarded by g_look_mutex).
+constexpr uint64_t kLookClaimMs = 250;
+std::atomic<uint64_t> g_look_claimed_until{0};
+enum class ClickMark { kNone, kDown, kPlayed };  // kPlayed: a pad state with the click has been read
+ClickMark g_click_mark = ClickMark::kNone;
+float g_click_dx = 0.0f;
+float g_click_dy = 0.0f;
 
 uint64_t NowMs() {
   return uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -191,6 +202,36 @@ bool TakeMouseLook(float* dx, float* dy) {
   g_injected_look_dx = g_injected_look_dy = 0.0f;
   return captured || injected;
 }
+
+bool TakeMouseLookDirect(float* dx, float* dy) {
+  const uint64_t now = NowMs();
+  const bool resumed = g_look_claimed_until.exchange(now + kLookClaimMs, std::memory_order_relaxed) < now;
+  {
+    std::lock_guard lock(g_look_mutex);
+    if (resumed) {
+      // Movement from before the camera had the mouse (a menu, a cutscene) must not turn it now.
+      g_look_dx = g_look_dy = 0.0f;
+      g_click_mark = ClickMark::kNone;
+    }
+    if (g_click_mark != ClickMark::kNone && REXCVAR_GET(mnk_click_aim) &&
+        g_mouse_captured.load(std::memory_order_relaxed)) {
+      *dx = g_click_dx + g_injected_look_dx;
+      *dy = g_click_dy + g_injected_look_dy;
+      g_look_dx -= g_click_dx;
+      g_look_dy -= g_click_dy;
+      g_click_dx = g_click_dy = 0.0f;
+      g_injected_look_dx = g_injected_look_dy = 0.0f;
+      if (g_click_mark == ClickMark::kPlayed) {
+        g_click_mark = ClickMark::kNone;
+      }
+      return true;
+    }
+    g_click_mark = ClickMark::kNone;
+  }
+  return TakeMouseLook(dx, dy);
+}
+
+bool IsMouseLookDirect() { return NowMs() <= g_look_claimed_until.load(std::memory_order_relaxed); }
 
 void InjectMouseLook(float dx, float dy) {
   std::lock_guard lock(g_look_mutex);
@@ -447,7 +488,8 @@ X_RESULT MnkInputDriver::GetDeviceState(DeviceId id, X_INPUT_STATE* out_state) {
   if (IsBindPressed(key_down_, REXCVAR_GET(keybind_rstick_down)))
     ry -= INT16_MAX;
 
-  if (REXCVAR_GET(mnk_mouse) && REXCVAR_GET(mnk_mouse_to_stick) && IsMouseLookActive()) {
+  if (REXCVAR_GET(mnk_mouse) && REXCVAR_GET(mnk_mouse_to_stick) && IsMouseLookActive() &&
+      !IsMouseLookDirect()) {
     double sensitivity = REXCVAR_GET(mnk_sensitivity);
     constexpr double kBaseScale = 200.0;
     rx += static_cast<int32_t>(double(mouse_dx_) * sensitivity * kBaseScale);
@@ -458,6 +500,12 @@ X_RESULT MnkInputDriver::GetDeviceState(DeviceId id, X_INPUT_STATE* out_state) {
   // into one frame as a camera snap.
   mouse_dx_ = 0.0f;
   mouse_dy_ = 0.0f;
+  {
+    std::lock_guard look_lock(g_look_mutex);
+    if (g_click_mark == ClickMark::kDown) {
+      g_click_mark = ClickMark::kPlayed;
+    }
+  }
 
   auto clamp16 = [](int32_t v) -> int16_t {
     return static_cast<int16_t>(std::clamp(v, (int32_t)INT16_MIN, (int32_t)INT16_MAX));
@@ -681,6 +729,14 @@ void MnkInputDriver::OnMouseDown(rex::ui::MouseEvent& e) {
   switch (e.button()) {
     case rex::ui::MouseEvent::Button::kLeft:
       SetKeyState(static_cast<uint16_t>(VirtualKey::kLButton), true);
+      if (mouse_captured_) {
+        std::lock_guard look_lock(g_look_mutex);
+        if (g_click_mark == ClickMark::kNone) {
+          g_click_mark = ClickMark::kDown;
+          g_click_dx = g_look_dx;
+          g_click_dy = g_look_dy;
+        }
+      }
       break;
     case rex::ui::MouseEvent::Button::kRight:
       SetKeyState(static_cast<uint16_t>(VirtualKey::kRButton), true);
