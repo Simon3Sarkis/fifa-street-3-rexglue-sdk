@@ -90,6 +90,12 @@ REXCVAR_DEFINE_BOOL(vblank_from_display, false, "GPU",
                     "so each frame stays on screen the same number of refreshes. Timer otherwise "
                     "and under Wine / Proton");
 
+REXCVAR_DEFINE_BOOL(vblank_from_display_steady, true, "GPU",
+                    "vblank_from_display: follow the display only once its refreshes have matched the game's rate "
+                    "within 1 % for 30 frames, and until they are 2.5 % off. Off: any single measurement within "
+                    "2.5 % decides, which on a variable refresh display (117 Hz measured) switches back and forth "
+                    "several times a second and drops frames")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_INT32(vblank_from_display_offset_us, 500, "GPU",
                      "vblank_from_display: where in the compositor's refresh the guest vblank goes, "
                      "in microseconds after its vblank")
@@ -337,6 +343,7 @@ X_STATUS GraphicsSystem::SetupGuestGpu(runtime::FunctionDispatcher* function_dis
         // early in a refresh and shown on the same refresh boundary, for exactly N refreshes.
         const bool display_lock_allowed = !rex::thread::IsRunningUnderWine();
         bool display_locked = false;
+        uint32_t display_matches = 0;  // frames in a row, vblank_from_display_steady
         uint32_t logged_divider = ~0u;
         std::chrono::steady_clock::time_point timer_resolution_checked{};
         double worst_sleep_ms = 0.0;
@@ -423,10 +430,18 @@ X_STATUS GraphicsSystem::SetupGuestGpu(runtime::FunctionDispatcher* function_dis
           if (display_lock_allowed && REXCVAR_GET(vblank_from_display) && REXCVAR_GET(vsync) &&
               GetCompositorVblank(display_last, display_period)) {
             const double n = std::round(double(vsync_interval_host_ticks) / display_period);
-            if (n >= 1.0 && n <= 8.0 &&
-                std::abs(n * display_period - double(vsync_interval_host_ticks)) <
-                    0.025 * double(vsync_interval_host_ticks)) {
+            const double off = std::abs(n * display_period - double(vsync_interval_host_ticks)) /
+                               double(vsync_interval_host_ticks);
+            if (n >= 1.0 && n <= 8.0 && off < 0.025) {
               divider = uint32_t(n);
+              if (REXCVAR_GET(vblank_from_display_steady) && !display_locked) {
+                display_matches = off < 0.01 ? display_matches + 1 : 0;
+                if (display_matches < 30) {
+                  divider = 0;
+                }
+              }
+            } else {
+              display_matches = 0;
             }
             // A variable refresh rate display follows the game: below its top rate there is no
             // fixed refresh to lock to.
@@ -479,6 +494,9 @@ X_STATUS GraphicsSystem::SetupGuestGpu(runtime::FunctionDispatcher* function_dis
             next_frame_host_tick += uint64_t(interval);
             next_frame_time = chrono::Clock::QueryGuestTickCount() + vsync_interval_ticks;
             continue;
+          }
+          if (display_locked) {
+            display_matches = 0;
           }
           display_locked = false;
 #endif
