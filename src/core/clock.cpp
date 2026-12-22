@@ -21,6 +21,11 @@
 REXCVAR_DEFINE_BOOL(clock_no_scaling, false, "Clock",
                     "Disable clock scaling (inverted: false = scaling enabled)");
 
+REXCVAR_DEFINE_DOUBLE(clock_test_speed, 1.0, "Clock",
+                      "Testing only: guest time runs this many times as fast (1 = right). For test scripts "
+                      "that skip through a loading or a cutscene; never while anything is measured")
+    .range(0.1, 16.0);
+
 REXCVAR_DEFINE_BOOL(clock_source_raw, false, "Clock", "Use raw clock source without scaling");
 
 namespace rex::chrono {
@@ -85,6 +90,9 @@ uint64_t UpdateGuestClock() {
     }
     uint64_t guest_tick_delta =
         host_tick_delta * guest_tick_ratio_.first / guest_tick_ratio_.second;
+    if (const double speed = REXCVAR_GET(clock_test_speed); speed != 1.0) {
+      guest_tick_delta = uint64_t(double(guest_tick_delta) * speed);
+    }
     last_guest_tick_count_ += guest_tick_delta;
     return last_guest_tick_count_;
   } else {

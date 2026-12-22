@@ -33,6 +33,8 @@
  *   require name [min]    ends the run at once with exit code 3 unless that setting's value is at least
  *                         min (default 1): a run that isn't in the scene it tests (a missed menu)
  *                         proves nothing and must not look like one that passed
+ *   waitset name min ms   holds the script like waitpixel until that setting's value is at least min;
+ *                         after ms the run ends as with require
  *   quit                  flushes the log and exits the process (exit code 0)
  */
 #pragma once

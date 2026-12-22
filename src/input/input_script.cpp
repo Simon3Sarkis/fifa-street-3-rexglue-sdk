@@ -207,6 +207,13 @@ std::unique_ptr<InputScript> InputScript::Load(const std::filesystem::path& path
       ev.rgb[1] = uint8_t(std::clamp(g, 0, 255));
       ev.rgb[2] = uint8_t(std::clamp(b, 0, 255));
       ev.end_ms = time;
+    } else if (cmd == "WAITSET") {
+      ev.kind = Kind::kWait;
+      if (!(ss >> ev.text >> ev.x >> ev.timeout_ms) || ev.timeout_ms <= 0) {
+        bad("waitset needs a setting's name, a value and a time-out in ms");
+        continue;
+      }
+      ev.end_ms = time;
     } else if (cmd == "REQUIRE") {
       ev.kind = Kind::kRequire;
       if (!(ss >> ev.text)) {
@@ -325,6 +332,28 @@ uint32_t InputScript::ApplyLocked(uint32_t user_index, X_INPUT_GAMEPAD& pad,
   auto run_wait = [&](int index) {
     const Event& w = events_[index];
     const int64_t waited = real - wait_begin_ms_;
+    if (!w.text.empty()) {
+      // waitset: a setting instead of a pixel.
+      const std::string value = rex::cvar::GetFlagByName(w.text);
+      const bool reached = std::strtod(value.c_str(), nullptr) >= double(w.x);
+      if (!reached && waited < w.timeout_ms) {
+        offset_ms_ = real - w.start_ms;
+        now = w.start_ms;
+        limit = size_t(index);
+        return true;
+      }
+      if (reached) {
+        REXSYS_INFO("input_script: t={} ms (line {}): {} = {} after {} ms", real, w.line, w.text,
+                    value, waited);
+      } else {
+        REXSYS_ERROR("input_script: t={} ms (line {}): REQUIRED {} >= {} within {} ms, it is '{}': "
+                     "this run is not in its scene, ended",
+                     real, w.line, w.text, w.x, w.timeout_ms, value);
+        snaps.push_back(kFailMarker);
+      }
+      active_wait_ = -1;
+      return false;
+    }
     if (probe_matched_ || waited >= w.timeout_ms) {
       REXSYS_INFO("input_script: t={} ms (line {}): wait {} after {} ms ({} probes, {} failed, last {},{},{})",
                   real, w.line, probe_matched_ ? "matched" : "TIMED OUT", waited, probe_count_,
@@ -360,6 +389,14 @@ uint32_t InputScript::ApplyLocked(uint32_t user_index, X_INPUT_GAMEPAD& pad,
         last_probe_ms_ = 0;
         probe_matched_ = false;
         probe_count_ = probe_failed_ = 0;
+        if (!ev.text.empty()) {
+          REXSYS_INFO("input_script: t={} ms (line {}): wait for {} >= {} (up to {} ms)", real, ev.line,
+                      ev.text, ev.x, ev.timeout_ms);
+          if (run_wait(int(i))) {
+            break;
+          }
+          continue;
+        }
         REXSYS_INFO("input_script: t={} ms (line {}): {} for pixel {},{} ~ {},{},{} (tol {}, up to {} ms)",
                     real, ev.line, ev.period_ms ? "press-until" : "wait", ev.x, ev.y, ev.rgb[0],
                     ev.rgb[1], ev.rgb[2], ev.tolerance, ev.timeout_ms);
