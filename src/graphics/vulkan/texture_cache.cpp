@@ -70,6 +70,9 @@ REXCVAR_DEFINE_BOOL(vulkan_storage_image_texture_loads, false, "GPU/Vulkan",
                     "several times slower than device bandwidth on some hosts, but reported to "
                     "regress badly on others; off by default")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(vulkan_storage_image_texture_loads_unscaled, false, "GPU/Vulkan",
+                    "The same at 1x resolution: 32-bit color and 24-bit depth textures")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
 namespace rex::graphics::vulkan {
 
@@ -158,14 +161,37 @@ const VkClearColorValue kInvalidTextureFetchFallbackColor = {{0.0f, 0.0f, 0.0f, 
 // (only variables renamed and the source storage buffer reads replaced with
 // texelFetch from an RGBA32_UINT uniform texel buffer, which is an identical
 // uvec4 per element). The push constant block matches LoadConstants.
+// XeConvert of the storage-image-destination load shaders: what texture_load_32bpb, texture_load_depth_float and
+// texture_load_depth_unorm (scaled or not) do to four texels after the endian swap, from the shipped SPIR-V.
+const char kTextureLoadStorageDestConvertNone[] = R"(#version 450
+uvec4 XeConvert(uvec4 value) { return value; }
+)";
+const char kTextureLoadStorageDestConvertDepthFloat[] = R"(#version 450
+uvec4 XeConvert(uvec4 value) {
+  uvec4 depth = value >> 8u;
+  uvec4 mantissa = depth & 0xFFFFFu;
+  uvec4 exponent = depth >> 20u;
+  bvec4 denormal = equal(exponent, uvec4(0u));
+  uvec4 mantissa_msb = uvec4(findMSB(mantissa));
+  exponent = mix(exponent, mantissa_msb - 19u, denormal);
+  mantissa = mix(mantissa, (mantissa << (20u - mantissa_msb)) & 0xFFFFFu, denormal);
+  return mix(((exponent + 112u) << 23u) | (mantissa << 3u), uvec4(0u), equal(depth, uvec4(0u)));
+}
+)";
+const char kTextureLoadStorageDestConvertDepthUnorm[] = R"(#version 450
+uvec4 XeConvert(uvec4 value) {
+  uvec4 depth = value >> 8u;
+  return floatBitsToUint(vec4(depth + (depth >> 23u)) * 5.96046448e-08);
+}
+)";
 // Storage-image-destination port of texture_load_32bpb_scaled_cs: the same
-// transcription, but the destination is written directly to mip 0 of the
+// transcription, but the destination is written directly to one level of the
 // texture through an R32_UINT storage image view (one packed 32bpp texel per
 // store, byte-identical to the buffer path plus buffer-to-image copy), with
 // explicit bounds checks replacing the padded destination buffer pitch. Host
-// pitch and offset constants are ignored. 2D, single-level, single-layer
-// textures only.
-const char kTextureLoad32bpbScaledStorageDestShaderSource[] = R"(#version 450
+// pitch and offset constants are ignored. 2D, single-layer textures,
+// not the packed mip tail. At a 1x1 scale the addressing is texture_load_32bpb_cs's.
+const char kTextureLoad32bpbScaledStorageDestShaderSource[] = R"(
 layout(local_size_x = 4, local_size_y = 32, local_size_z = 1) in;
 layout(set = 1, binding = 0, std430) readonly buffer XeTextureLoadSource {
   uvec4 data[];
@@ -240,6 +266,7 @@ void main() {
   if (endian_swap_16) {
     value_0 = (value_0 << uvec4(16u)) | (value_0 >> uvec4(16u));
   }
+  value_0 = XeConvert(value_0);
   int dest_y = int(block_index.y);
   for (uint j = 0u; j < 4u; ++j) {
     uint dest_x = block_x + j;
@@ -267,6 +294,7 @@ void main() {
   if (endian_swap_16) {
     value_1 = (value_1 << uvec4(16u)) | (value_1 >> uvec4(16u));
   }
+  value_1 = XeConvert(value_1);
   for (uint j = 0u; j < 4u; ++j) {
     uint dest_x = block_x + 4u + j;
     if (dest_x < xe.size_blocks.x) {
@@ -1687,18 +1715,25 @@ VkPipeline VulkanTextureCache::GetLoadPipelineScaledStorageDest(LoadShaderIndex 
   }
   load_pipelines_scaled_storage_dest_attempted_[load_shader] = true;
 
-  const char* source = nullptr;
+  std::string source;
   switch (load_shader) {
     case kLoadShaderIndex32bpb:
-      source = kTextureLoad32bpbScaledStorageDestShaderSource;
+      source = kTextureLoadStorageDestConvertNone;
+      break;
+    case kLoadShaderIndexDepthFloat:
+      source = kTextureLoadStorageDestConvertDepthFloat;
+      break;
+    case kLoadShaderIndexDepthUnorm:
+      source = kTextureLoadStorageDestConvertDepthUnorm;
       break;
     default:
       return VK_NULL_HANDLE;
   }
+  source += kTextureLoad32bpbScaledStorageDestShaderSource;
 
   std::vector<uint32_t> spirv;
   std::string compile_error;
-  if (!command_processor_.CompileGlslToSpirv(VK_SHADER_STAGE_COMPUTE_BIT, source, spirv,
+  if (!command_processor_.CompileGlslToSpirv(VK_SHADER_STAGE_COMPUTE_BIT, source.c_str(), spirv,
                                              compile_error)) {
     REXGPU_WARN(
         "VulkanTextureCache: Failed to compile the storage-image load shader (index {}): {}",
@@ -2015,13 +2050,14 @@ bool VulkanTextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture,
 
   // Storage-image destination fast path: write the texture directly from the
   // load shader, skipping the copy buffer and the buffer-to-image copy (much
-  // slower than device bandwidth on some hosts). 2D single-layer single-level
+  // slower than device bandwidth on some hosts). 2D single-layer
   // tiled unpacked textures with 32-bit-class host formats only (no float
   // conversion pass).
   VkPipeline pipeline_storage_dest = VK_NULL_HANDLE;
   VkDescriptorSet descriptor_set_dest_storage = VK_NULL_HANDLE;
-  if (texture_key.scaled_resolve && texture_key.tiled && pipeline_float_convert == VK_NULL_HANDLE &&
-      REXCVAR_GET(vulkan_storage_image_texture_loads)) {
+  if (texture_key.tiled && pipeline_float_convert == VK_NULL_HANDLE &&
+      (texture_key.scaled_resolve ? REXCVAR_GET(vulkan_storage_image_texture_loads)
+                                  : REXCVAR_GET(vulkan_storage_image_texture_loads_unscaled))) {
     static int storage_dest_fallback_logs_remaining = 8;
     auto log_storage_fallback = [&](const char* reason) {
       if (storage_dest_fallback_logs_remaining > 0) {
@@ -2035,17 +2071,21 @@ bool VulkanTextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture,
     };
     if (!vulkan_texture.image_storage_capable()) {
       log_storage_fallback("image-not-storage-capable");
-    } else if (level_first != 0 || level_last != 0 || level_packed == 0) {
+    } else if (level_last >= level_packed || level_last >= VulkanTexture::kMaxStorageLevels) {
+      // The packed mip tail holds several levels at offsets of their own.
       log_storage_fallback("levels");
     } else if (array_size != 1) {
       log_storage_fallback("array");
     } else {
       pipeline_storage_dest = GetLoadPipelineScaledStorageDest(load_shader);
       if (pipeline_storage_dest != VK_NULL_HANDLE) {
-        descriptor_set_dest_storage = vulkan_texture.GetStorageDescriptorSet();
-        if (descriptor_set_dest_storage == VK_NULL_HANDLE) {
-          log_storage_fallback("storage-binding");
-          pipeline_storage_dest = VK_NULL_HANDLE;
+        for (uint32_t level = level_first; level <= level_last; ++level) {
+          descriptor_set_dest_storage = vulkan_texture.GetStorageDescriptorSet(level);
+          if (descriptor_set_dest_storage == VK_NULL_HANDLE) {
+            log_storage_fallback("storage-binding");
+            pipeline_storage_dest = VK_NULL_HANDLE;
+            break;
+          }
         }
       } else {
         log_storage_fallback("no-shader-variant");
@@ -2356,10 +2396,12 @@ bool VulkanTextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture,
       use_storage_dest ? pipeline_storage_dest
                        : (pipeline_texel != VK_NULL_HANDLE ? pipeline_texel : pipeline));
 
-  command_buffer.CmdVkBindDescriptorSets(VK_PIPELINE_BIND_POINT_COMPUTE,
-                                         active_load_pipeline_layout,
-                                         kLoadDescriptorSetIndexDestination, 1,
-                                         &descriptor_set_dest, 0, nullptr);
+  if (!use_storage_dest) {
+    command_buffer.CmdVkBindDescriptorSets(VK_PIPELINE_BIND_POINT_COMPUTE,
+                                           active_load_pipeline_layout,
+                                           kLoadDescriptorSetIndexDestination, 1,
+                                           &descriptor_set_dest, 0, nullptr);
+  }
 
   VkDescriptorSet descriptor_set_source_current = VK_NULL_HANDLE;
 
@@ -2376,6 +2418,14 @@ bool VulkanTextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture,
   for (uint32_t loop_level = loop_level_first; loop_level <= loop_level_last; ++loop_level) {
     bool is_base = loop_level == 0;
     uint32_t level = (level_packed == 0) ? 0 : loop_level;
+
+    if (use_storage_dest) {
+      descriptor_set_dest = vulkan_texture.GetStorageDescriptorSet(level);
+      command_buffer.CmdVkBindDescriptorSets(VK_PIPELINE_BIND_POINT_COMPUTE,
+                                             active_load_pipeline_layout,
+                                             kLoadDescriptorSetIndexDestination, 1,
+                                             &descriptor_set_dest, 0, nullptr);
+    }
 
     VkDescriptorSet descriptor_set_source =
         is_base ? descriptor_set_source_base : descriptor_set_source_mips;
@@ -2747,31 +2797,36 @@ VulkanTextureCache::VulkanTexture::~VulkanTexture() {
   if (image_view_3d_as_2d_signed_ != VK_NULL_HANDLE) {
     dfn.vkDestroyImageView(device, image_view_3d_as_2d_signed_, nullptr);
   }
-  if (storage_view_ != VK_NULL_HANDLE) {
-    dfn.vkDestroyImageView(device, storage_view_, nullptr);
-  }
-  if (storage_descriptor_set_index_ != SIZE_MAX) {
-    VulkanTextureCache& mutable_cache = const_cast<VulkanTextureCache&>(vulkan_texture_cache);
-    if (mutable_cache.load_dest_storage_descriptor_set_pool_) {
-      mutable_cache.load_dest_storage_descriptor_set_pool_->Free(storage_descriptor_set_index_);
+  for (StorageLevel& storage_level : storage_levels_) {
+    if (storage_level.view != VK_NULL_HANDLE) {
+      dfn.vkDestroyImageView(device, storage_level.view, nullptr);
+    }
+    if (storage_level.descriptor_set_index != SIZE_MAX) {
+      VulkanTextureCache& mutable_cache = const_cast<VulkanTextureCache&>(vulkan_texture_cache);
+      if (mutable_cache.load_dest_storage_descriptor_set_pool_) {
+        mutable_cache.load_dest_storage_descriptor_set_pool_->Free(
+            storage_level.descriptor_set_index);
+      }
     }
   }
   vmaDestroyImage(vulkan_texture_cache.vma_allocator_, image_, allocation_);
 }
 
-VkDescriptorSet VulkanTextureCache::VulkanTexture::GetStorageDescriptorSet() {
+VkDescriptorSet VulkanTextureCache::VulkanTexture::GetStorageDescriptorSet(uint32_t level) {
   VulkanTextureCache& vulkan_texture_cache =
       const_cast<VulkanTextureCache&>(static_cast<const VulkanTextureCache&>(texture_cache()));
-  if (!image_storage_capable_ || !vulkan_texture_cache.load_dest_storage_descriptor_set_pool_) {
+  if (level >= kMaxStorageLevels || !image_storage_capable_ ||
+      !vulkan_texture_cache.load_dest_storage_descriptor_set_pool_) {
     return VK_NULL_HANDLE;
   }
-  if (storage_binding_attempted_) {
-    return storage_descriptor_set_index_ != SIZE_MAX
+  StorageLevel& storage_level = storage_levels_[level];
+  if (storage_level.attempted) {
+    return storage_level.descriptor_set_index != SIZE_MAX
                ? vulkan_texture_cache.load_dest_storage_descriptor_set_pool_->Get(
-                     storage_descriptor_set_index_)
+                     storage_level.descriptor_set_index)
                : VK_NULL_HANDLE;
   }
-  storage_binding_attempted_ = true;
+  storage_level.attempted = true;
 
   const ui::vulkan::VulkanDevice* const vulkan_device =
       vulkan_texture_cache.command_processor_.GetVulkanDevice();
@@ -2790,23 +2845,23 @@ VkDescriptorSet VulkanTextureCache::VulkanTexture::GetStorageDescriptorSet() {
   view_create_info.components.b = VK_COMPONENT_SWIZZLE_IDENTITY;
   view_create_info.components.a = VK_COMPONENT_SWIZZLE_IDENTITY;
   view_create_info.subresourceRange =
-      ui::vulkan::util::InitializeSubresourceRange(VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1);
-  if (dfn.vkCreateImageView(device, &view_create_info, nullptr, &storage_view_) != VK_SUCCESS) {
-    storage_view_ = VK_NULL_HANDLE;
+      ui::vulkan::util::InitializeSubresourceRange(VK_IMAGE_ASPECT_COLOR_BIT, level, 1, 0, 1);
+  if (dfn.vkCreateImageView(device, &view_create_info, nullptr, &storage_level.view) != VK_SUCCESS) {
+    storage_level.view = VK_NULL_HANDLE;
     return VK_NULL_HANDLE;
   }
   size_t descriptor_set_index =
       vulkan_texture_cache.load_dest_storage_descriptor_set_pool_->Allocate();
   if (descriptor_set_index == SIZE_MAX) {
-    dfn.vkDestroyImageView(device, storage_view_, nullptr);
-    storage_view_ = VK_NULL_HANDLE;
+    dfn.vkDestroyImageView(device, storage_level.view, nullptr);
+    storage_level.view = VK_NULL_HANDLE;
     return VK_NULL_HANDLE;
   }
   VkDescriptorSet descriptor_set =
       vulkan_texture_cache.load_dest_storage_descriptor_set_pool_->Get(descriptor_set_index);
   VkDescriptorImageInfo image_info;
   image_info.sampler = VK_NULL_HANDLE;
-  image_info.imageView = storage_view_;
+  image_info.imageView = storage_level.view;
   image_info.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
   VkWriteDescriptorSet write_descriptor_set;
   write_descriptor_set.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
@@ -2820,7 +2875,7 @@ VkDescriptorSet VulkanTextureCache::VulkanTexture::GetStorageDescriptorSet() {
   write_descriptor_set.pBufferInfo = nullptr;
   write_descriptor_set.pTexelBufferView = nullptr;
   dfn.vkUpdateDescriptorSets(device, 1, &write_descriptor_set, 0, nullptr);
-  storage_descriptor_set_index_ = descriptor_set_index;
+  storage_level.descriptor_set_index = descriptor_set_index;
   return descriptor_set;
 }
 
