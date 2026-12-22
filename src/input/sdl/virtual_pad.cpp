@@ -18,7 +18,8 @@
 
 REXCVAR_DEFINE_STRING(hid_virtual_pad, "", "Input",
                       "Test only: add a pretend controller the input script drives and that logs "
-                      "what it is sent: xbox360, xboxone, dualsense, dualshock4, switchpro");
+                      "what it is sent: xbox360, xboxone, dualsense, dualshock4, switchpro. Set to "
+                      "unplugged during a run it goes away, set back it comes again");
 
 namespace rex::input::sdl {
 
@@ -40,6 +41,7 @@ constexpr PadKind kKinds[] = {
 };
 
 std::atomic<SDL_JoystickID> g_id{0};
+std::atomic<bool> g_unplugged{false};  // by the cvar, during a run
 // g_mutex guards g_joystick (held while calling into SDL); the callbacks, which SDL calls with its
 // own joystick lock held, only take g_log_mutex, so the two never wait on each other.
 std::mutex g_mutex;
@@ -153,9 +155,19 @@ bool AttachVirtualPadFromCvar() {
   return true;
 }
 
-bool VirtualPadActive() { return g_id.load() != 0; }
+bool VirtualPadActive() { return g_id.load() != 0 || g_unplugged.load(); }
 
 void SetVirtualPadState(const X_INPUT_GAMEPAD& pad) {
+  const bool unplug = REXCVAR_GET(hid_virtual_pad) == "unplugged";
+  if (unplug != g_unplugged.load()) {
+    if (unplug) {
+      g_unplugged = true;
+      DetachVirtualPad();
+      REXLOG_INFO("[vpad] unplugged");
+    } else if (AttachVirtualPadFromCvar()) {
+      g_unplugged = false;
+    }
+  }
   std::lock_guard lock(g_mutex);
   if (!g_joystick) {
     return;
