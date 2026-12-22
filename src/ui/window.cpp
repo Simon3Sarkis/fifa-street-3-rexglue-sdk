@@ -98,6 +98,11 @@ REXCVAR_DEFINE_BOOL(game_frame_rate_unlocked, false, "Display",
                     "Set by the game's port: it can run without a frame rate to hold, so the Frame "
                     "rate setting offers Unlocked");
 
+REXCVAR_DEFINE_DOUBLE(game_unlocked_guest_rate, 240.0, "Display",
+                      "Set by the game's port: the guest video mode's refresh rate in Hz while the frame rate is "
+                      "Unlocked (times vblank_rate_multiplier: the most often the game can update)")
+    .range(60.0, 240.0);
+
 REXCVAR_DEFINE_STRING(frame_rate, "", "Display",
                       "The frame rate in one setting, for this start: display (the display's own "
                       "rate), unlocked, or FPS from 24 to 240. Empty: as chosen in the settings "
@@ -153,6 +158,8 @@ namespace {
 bool g_frame_rate_automatic = false;  // UI thread
 }  // namespace
 
+double UnlockedGuestRate() { return REXCVAR_GET(game_unlocked_guest_rate); }
+
 bool FrameRateIsAutomatic() {
   return REXCVAR_GET(frame_rate_even) && !REXCVAR_GET(frame_rate_unlocked) && !REXCVAR_GET(frame_rate_match_display) &&
          (g_frame_rate_automatic || std::abs(REXCVAR_GET(video_mode_refresh_rate) - 60.0) < 0.5);
@@ -167,7 +174,7 @@ void ApplyFrameRateSetting() {
   const bool unlocked = value == "unlocked" && REXCVAR_GET(game_frame_rate_unlocked);
   double rate = 60.0;
   if (value == "unlocked") {
-    rate = kUnlockedGuestRate;
+    rate = UnlockedGuestRate();
     if (!unlocked) {
       REXLOG_WARN("frame_rate=unlocked: this game keeps a frame rate; using {:.0f} FPS", rate);
     }
@@ -188,7 +195,7 @@ void ApplyFrameRateSetting() {
 
 void ResolveFrameRateForDisplay() {
   if (REXCVAR_GET(frame_rate_unlocked)) {
-    REXCVAR_SET(video_mode_refresh_rate, kUnlockedGuestRate);
+    REXCVAR_SET(video_mode_refresh_rate, UnlockedGuestRate());
     REXLOG_INFO("Frame rate: unlocked");
     return;
   }

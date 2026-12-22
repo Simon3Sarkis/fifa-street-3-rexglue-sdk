@@ -89,7 +89,7 @@ constexpr int kUnlockedFrameRate = 100000;  // sorts last
 
 // video_mode_refresh_rate for a choice of the Frame rate row.
 double GuestRateFor(int frame_rate) {
-  return frame_rate == kUnlockedFrameRate ? kUnlockedGuestRate
+  return frame_rate == kUnlockedFrameRate ? UnlockedGuestRate()
                                           : (frame_rate > 0 ? double(frame_rate) : 60.0);
 }
 

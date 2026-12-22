@@ -51,7 +51,7 @@ double EvenFrameRateNear60(double display_hz);
 // unknown.
 double GameDisplayRefreshHz();
 // video_mode_refresh_rate while the frame rate is unlocked: the highest the guest video mode takes.
-inline constexpr double kUnlockedGuestRate = 240.0;
+double UnlockedGuestRate();  // game_unlocked_guest_rate
 // Once at the game's start: frame_rate (display, unlocked or a number), if set, into the settings
 // below, which the menus read and change.
 void ApplyFrameRateSetting();
