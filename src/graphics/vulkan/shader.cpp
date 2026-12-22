@@ -10,11 +10,21 @@
  */
 
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <vector>
 
+#include <fmt/format.h>
 #include <rex/assert.h>
+#include <rex/cvar.h>
 #include <rex/graphics/vulkan/shader.h>
 #include <rex/logging.h>
 #include <rex/ui/vulkan/provider.h>
+
+REXCVAR_DEFINE_STRING(debug_spirv_replace, "", "GPU/Debug",
+                      "Testing: a folder of <ucode hash>.spv files used instead of the port's translation "
+                      "of these shaders (every variant of the shader gets the same file)")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
 namespace rex::graphics::vulkan {
 
@@ -42,6 +52,20 @@ VkShaderModule VulkanShader::VulkanTranslation::GetOrCreateShaderModule() {
   shader_module_create_info.flags = 0;
   shader_module_create_info.codeSize = translated_binary().size();
   shader_module_create_info.pCode = reinterpret_cast<const uint32_t*>(translated_binary().data());
+  std::vector<char> replacement;
+  if (const std::string folder = REXCVAR_GET(debug_spirv_replace); !folder.empty()) {
+    const auto path =
+        std::filesystem::path(folder) / fmt::format("{:016X}.spv", shader().ucode_data_hash());
+    if (std::ifstream file(path, std::ios::binary); file) {
+      replacement.assign(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+      if (!replacement.empty() && replacement.size() % 4 == 0) {
+        shader_module_create_info.codeSize = replacement.size();
+        shader_module_create_info.pCode = reinterpret_cast<const uint32_t*>(replacement.data());
+        REXGPU_INFO("debug_spirv_replace: shader {:016X}/{:016X} from {} ({} bytes)",
+                    shader().ucode_data_hash(), modification(), path.string(), replacement.size());
+      }
+    }
+  }
   if (vulkan_device->functions().vkCreateShaderModule(vulkan_device->device(),
                                                       &shader_module_create_info, nullptr,
                                                       &shader_module_) != VK_SUCCESS) {

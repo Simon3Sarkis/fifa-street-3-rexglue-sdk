@@ -123,6 +123,13 @@ REXCVAR_DEFINE_BOOL(vulkan_offline_log, false, "GPU/Vulkan",
                     "playing")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
+REXCVAR_DEFINE_STRING(debug_offline_ps_mode, "", "GPU/Debug",
+                      "Testing vulkan_offline_pipelines: how the pipelines of one pixel shader are made, "
+                      "\"<ucode hash>:<mode>\". 1 = its library without optimisation, 2 = its library "
+                      "without link-time optimisation data, 3 = whole pipelines of the same translation, "
+                      "without libraries (compiled at the first draw)")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+
 REXCVAR_DECLARE(std::string, shader_build_progress_file);
 REXCVAR_DECLARE(int32_t, vulkan_pipeline_creation_threads);
 REXCVAR_DECLARE(bool, vulkan_dynamic_rendering);
@@ -359,6 +366,20 @@ void VulkanPipelineCache::FillOfflineDynamicState(const PipelineDescription& d) 
   }
 }
 
+// debug_offline_ps_mode: the mode of this pixel shader, 0 = as usual.
+static int DebugOfflinePsMode(uint64_t pixel_shader_hash) {
+  static const std::pair<uint64_t, int> wanted = [] {
+    const std::string text = REXCVAR_GET(debug_offline_ps_mode);
+    const size_t colon = text.find(':');
+    if (colon == std::string::npos) {
+      return std::pair<uint64_t, int>(0, 0);
+    }
+    return std::pair<uint64_t, int>(std::strtoull(text.c_str(), nullptr, 16),
+                                    std::atoi(text.c_str() + colon + 1));
+  }();
+  return pixel_shader_hash && pixel_shader_hash == wanted.first ? wanted.second : 0;
+}
+
 VulkanPipelineCache::PipelineDescription VulkanPipelineCache::GetOfflineLibraryKey(
     OfflineLibraryType type, const PipelineDescription& d) const {
   PipelineDescription key;
@@ -511,6 +532,17 @@ VkPipeline VulkanPipelineCache::GetOrCreateOfflineLibrary(
           sampler_count = pixel_shader.GetSamplerBindingsAfterTranslation().size();
         }
         ci.layout = GetOfflineLibraryLayout(false, texture_count, sampler_count);
+        if (const int mode = DebugOfflinePsMode(full_description.pixel_shader_hash)) {
+          if (mode == 1) {
+            ci.flags |= VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT;
+          } else if (mode == 2) {
+            ci.flags &= ~VkPipelineCreateFlags(
+                VK_PIPELINE_CREATE_RETAIN_LINK_TIME_OPTIMIZATION_INFO_BIT_EXT);
+          }
+          REXGPU_INFO("[offline] debug_offline_ps_mode {}: library of ps {:016X}/{:016X}", mode,
+                      full_description.pixel_shader_hash,
+                      full_description.pixel_shader_modification);
+        }
         break;
       }
       case OfflineLibraryType::kFragmentOutput:
@@ -575,6 +607,28 @@ bool VulkanPipelineCache::LinkOfflinePipeline(
   if (!TryGetPipelineCreationArgumentsForDescription(full_description, &pipeline,
                                                      creation_arguments)) {
     return false;
+  }
+  if (DebugOfflinePsMode(full_description.pixel_shader_hash) == 3) {
+    PipelineCreateState st;
+    if (!BuildPipelineCreateState(full_description, creation_arguments, VK_NULL_HANDLE, st)) {
+      return false;
+    }
+    const ui::vulkan::VulkanDevice* const device = command_processor_.GetVulkanDevice();
+    VkPipeline whole = VK_NULL_HANDLE;
+    const VkResult whole_result = device->functions().vkCreateGraphicsPipelines(
+        device->device(), driver_pipeline_cache_, 1, &st.pipeline_create_info, nullptr, &whole);
+    REXGPU_INFO("[offline] debug_offline_ps_mode 3: whole pipeline (vs {:016X}, ps {:016X}, rpk "
+                "{:08X}), result {}",
+                full_description.vertex_shader_hash, full_description.pixel_shader_hash,
+                full_description.render_pass_key.key, int32_t(whole_result));
+    if (whole_result != VK_SUCCESS) {
+      return false;
+    }
+    pipeline.second.pipeline.store(whole, std::memory_order_release);
+    pipeline.second.pipeline_layout.store(creation_arguments.pipeline_layout,
+                                          std::memory_order_release);
+    pipeline.second.is_placeholder.store(false, std::memory_order_release);
+    return true;
   }
   VkPipeline libraries[size_t(OfflineLibraryType::kCount)];
   for (size_t i = 0; i < size_t(OfflineLibraryType::kCount); ++i) {
