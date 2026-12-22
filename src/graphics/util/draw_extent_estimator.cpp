@@ -257,8 +257,10 @@ bool DrawExtentEstimator::EstimateRectangleListBounds(const Shader& vertex_shade
                                                       float& x1, float& y1) {
   const RegisterFile& regs = register_file_;
   auto vgt_draw_initiator = regs.Get<reg::VGT_DRAW_INITIATOR>();
-  if (vgt_draw_initiator.prim_type != xenos::PrimitiveType::kRectangleList ||
-      vgt_draw_initiator.num_indices != 3 ||
+  const bool strip = vgt_draw_initiator.prim_type == xenos::PrimitiveType::kTriangleStrip;
+  const uint32_t vertex_count = strip ? 4 : 3;
+  if ((!strip && vgt_draw_initiator.prim_type != xenos::PrimitiveType::kRectangleList) ||
+      vgt_draw_initiator.num_indices != vertex_count ||
       (vgt_draw_initiator.source_select != xenos::SourceSelect::kDMA &&
        vgt_draw_initiator.source_select != xenos::SourceSelect::kAutoIndex)) {
     return false;
@@ -272,7 +274,7 @@ bool DrawExtentEstimator::EstimateRectangleListBounds(const Shader& vertex_shade
   xenos::Endian index_endian = vgt_dma_size.swap_mode;
   const bool index_16 = vgt_draw_initiator.index_size == xenos::IndexFormat::kInt16;
   if (vgt_draw_initiator.source_select == xenos::SourceSelect::kDMA) {
-    if (vgt_dma_size.num_words < 3) {
+    if (vgt_dma_size.num_words < vertex_count) {
       return false;
     }
     uint32_t index_buffer_base = regs[XE_GPU_REG_VGT_DMA_BASE];
@@ -312,7 +314,8 @@ bool DrawExtentEstimator::EstimateRectangleListBounds(const Shader& vertex_shade
   PositionYExportSink sink;
   shader_interpreter_.SetExportSink(&sink);
   bool ok = true;
-  for (uint32_t i = 0; i < 3 && ok; ++i) {
+  float vertices[4][2];
+  for (uint32_t i = 0; i < vertex_count && ok; ++i) {
     uint32_t vertex_index = i;
     if (index_buffer) {
       vertex_index = index_16 ? uint32_t(reinterpret_cast<const uint16_t*>(index_buffer)[i])
@@ -343,12 +346,25 @@ bool DrawExtentEstimator::EstimateRectangleListBounds(const Shader& vertex_shade
       ok = false;
       break;
     }
+    vertices[i][0] = x;
+    vertices[i][1] = y;
     x0 = std::min(x0, x);
     x1 = std::max(x1, x);
     y0 = std::min(y0, y);
     y1 = std::max(y1, y);
   }
   shader_interpreter_.SetExportSink(nullptr);
+  if (ok && strip) {
+    // Vertices 0 and 3, and 1 and 2, must be opposite corners: then the two triangles fill the rectangle.
+    auto corner = [&](uint32_t i) -> int {
+      constexpr float kNear = 1.0f / 64.0f;
+      const bool left = vertices[i][0] - x0 < kNear, right = x1 - vertices[i][0] < kNear;
+      const bool top = vertices[i][1] - y0 < kNear, bottom = y1 - vertices[i][1] < kNear;
+      return left != right && top != bottom ? int(right) + 2 * int(bottom) : -1;
+    };
+    const int c0 = corner(0), c1 = corner(1), c2 = corner(2), c3 = corner(3);
+    ok = c0 >= 0 && c1 >= 0 && c2 >= 0 && c3 >= 0 && c0 + c3 == 3 && c1 + c2 == 3 && c0 != c1 && c0 != c2;
+  }
   return ok;
 }
 

@@ -30,9 +30,10 @@
 #include <rex/math.h>
 
 REXCVAR_DEFINE_BOOL(rt_skip_overwritten_transfers, false, "GPU",
-                    "Host render targets: skip an ownership transfer (copy) when the draw that needs it is a "
-                    "clear that overwrites the whole copied range (a 3-vertex rectangle list, all colour channels "
-                    "without blending / depth and stencil always replaced, viewport and scissor over the range)");
+                    "Host render targets: an ownership transfer (copy) leaves out what the draw that needs it "
+                    "overwrites: a clear (3-vertex rectangle list) or an opaque quad (4-vertex strip), all colour "
+                    "channels without blending and tests / depth and stencil always replaced")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_INT32(log_rt_transfers, 0, "GPU",
                      "Debug: log this many render target ownership transfers (destination, tile range, "
                      "source), to see why the host render target path copies (0 = off)");
@@ -544,6 +545,7 @@ bool RenderTargetCache::Update(bool is_rasterization_done,
   if (!interlock_barrier_only) {
     for (size_t i = 0; i < rex::countof(last_update_transfers_); ++i) {
       last_update_transfers_[i].clear();
+      last_update_overwritten_[i] = {};
     }
   }
 
@@ -694,18 +696,15 @@ bool RenderTargetCache::Update(bool is_rasterization_done,
   for (uint32_t i = 0; i < edram_bases_sorted_count; ++i) {
     const std::pair<uint32_t, uint32_t>& rt_base_index = edram_bases_sorted[i];
     uint32_t rt_bit_index = rt_base_index.second;
+    Transfer::Rectangle& overwritten = last_update_overwritten_[rt_bit_index];
+    const bool overwrites =
+        !interlock_barrier_only && REXCVAR_GET(rt_skip_overwritten_transfers) &&
+        WouldOwnershipChangeRequireTransfers(rt_keys[rt_bit_index], 0, rt_lengths_tiles[i]) &&
+        GetOverwrittenRectangle(rt_bit_index, normalized_depth_control, normalized_color_mask, vertex_shader,
+                                overwritten);
     ChangeOwnership(rt_keys[rt_bit_index], 0, rt_lengths_tiles[i],
-                    interlock_barrier_only ? nullptr : &last_update_transfers_[rt_bit_index]);
-    if (!interlock_barrier_only && REXCVAR_GET(rt_skip_overwritten_transfers) &&
-        !last_update_transfers_[rt_bit_index].empty() &&
-        DrawOverwritesRange(rt_keys[rt_bit_index], rt_bit_index, last_update_transfers_[rt_bit_index],
-                            normalized_depth_control, normalized_color_mask, vertex_shader)) {
-      static uint32_t skipped = 0;
-      if ((++skipped & 1023) == 1) {
-        REXGPU_INFO("rt_skip_overwritten_transfers: {} copies skipped so far (slot {})", skipped, rt_bit_index);
-      }
-      last_update_transfers_[rt_bit_index].clear();
-    }
+                    interlock_barrier_only ? nullptr : &last_update_transfers_[rt_bit_index],
+                    overwrites ? &overwritten : nullptr);
     static int32_t transfers_logged = 0;
     if (!interlock_barrier_only && transfers_logged < REXCVAR_GET(log_rt_transfers) &&
         !last_update_transfers_[rt_bit_index].empty()) {
@@ -1283,22 +1282,41 @@ bool RenderTargetCache::WouldOwnershipChangeRequireTransfers(RenderTargetKey des
   return false;
 }
 
-bool RenderTargetCache::DrawOverwritesRange(RenderTargetKey key, uint32_t rt_bit_index,
-                                            const std::vector<Transfer>& transfers,
-                                            reg::RB_DEPTHCONTROL depth_control,
-                                            uint32_t color_mask, const Shader& vertex_shader) {
+bool RenderTargetCache::GetOverwrittenRectangle(uint32_t rt_bit_index, reg::RB_DEPTHCONTROL depth_control,
+                                                uint32_t color_mask, const Shader& vertex_shader,
+                                                Transfer::Rectangle& rectangle_out) {
   const RegisterFile& regs = register_file();
-  static int32_t rejects_logged = 0;
+  static int32_t logged = 0;
+  const bool log = logged < REXCVAR_GET(log_rt_transfers);
   auto Reject = [&](int reason) {
-    if (rejects_logged < REXCVAR_GET(log_rt_transfers)) {
-      ++rejects_logged;
-      REXGPU_INFO("rt_skip_overwritten_transfers: slot {} not skipped, check {}", rt_bit_index, reason);
+    if (log) {
+      ++logged;
+      REXGPU_INFO("rt_skip_overwritten_transfers: slot {} copied whole, check {}", rt_bit_index, reason);
     }
     return false;
   };
   auto initiator = regs.Get<reg::VGT_DRAW_INITIATOR>();
-  if (initiator.prim_type != xenos::PrimitiveType::kRectangleList || initiator.num_indices != 3) {
+  const bool strip = initiator.prim_type == xenos::PrimitiveType::kTriangleStrip && initiator.num_indices == 4;
+  if (!strip &&
+      (initiator.prim_type != xenos::PrimitiveType::kRectangleList || initiator.num_indices != 3)) {
     return Reject(1);
+  }
+  if (strip) {
+    auto mode = regs.Get<reg::PA_SU_SC_MODE_CNTL>();
+    if (mode.cull_front || mode.cull_back || mode.poly_mode == xenos::PolygonModeEnable::kDualMode) {
+      return Reject(9);
+    }
+  }
+  const bool depth_passes =
+      !depth_control.z_enable || depth_control.zfunc == xenos::CompareFunction::kAlways;
+  const bool stencil_passes =
+      !depth_control.stencil_enable || (depth_control.stencilfunc == xenos::CompareFunction::kAlways &&
+                                        (!depth_control.backface_enable ||
+                                         depth_control.stencilfunc_bf == xenos::CompareFunction::kAlways));
+  auto color_control = regs.Get<reg::RB_COLORCONTROL>();
+  if (!depth_passes || !stencil_passes || draw_may_discard_pixels_ || color_control.alpha_to_mask_enable ||
+      (color_control.alpha_test_enable && color_control.alpha_func != xenos::CompareFunction::kAlways)) {
+    return Reject(3);
   }
   if (rt_bit_index) {
     if (((color_mask >> (4 * (rt_bit_index - 1))) & 0xF) != 0xF ||
@@ -1306,53 +1324,40 @@ bool RenderTargetCache::DrawOverwritesRange(RenderTargetKey key, uint32_t rt_bit
             0x00010001) {
       return Reject(2);
     }
-    if (regs.Get<reg::RB_COLORCONTROL>().alpha_test_enable) {
-      return Reject(3);
-    }
-  } else {
-    if (!depth_control.z_enable || !depth_control.z_write_enable ||
-        depth_control.zfunc != xenos::CompareFunction::kAlways || !depth_control.stencil_enable ||
-        depth_control.stencilfunc != xenos::CompareFunction::kAlways ||
-        depth_control.stencilzpass != xenos::StencilOp::kReplace ||
-        regs.Get<reg::RB_STENCILREFMASK>().stencilwritemask != 0xFF) {
-      return Reject(4);
-    }
+  } else if (!depth_control.z_enable || !depth_control.z_write_enable || !depth_control.stencil_enable ||
+             depth_control.stencilzpass != xenos::StencilOp::kReplace ||
+             (depth_control.backface_enable && strip) ||
+             regs.Get<reg::RB_STENCILREFMASK>().stencilwritemask != 0xFF) {
+    return Reject(4);
   }
-  // The range copied, in guest pixels of this render target.
-  const uint32_t msaa_x_log2 = uint32_t(key.msaa_samples >= xenos::MsaaSamples::k4X);
-  const uint32_t msaa_y_log2 = uint32_t(key.msaa_samples >= xenos::MsaaSamples::k2X);
-  const uint32_t pitch_tiles = key.GetPitchTiles();
-  if (!pitch_tiles) return Reject(5);
-  uint32_t start = UINT32_MAX, end = 0;
-  for (const Transfer& t : transfers) {
-    start = std::min(start, t.start_tiles);
-    end = std::max(end, t.end_tiles);
-  }
-  const uint32_t row_first = (start - key.base_tiles) / pitch_tiles;
-  const uint32_t row_end = (end - key.base_tiles + pitch_tiles - 1) / pitch_tiles;
-  const float need_x1 = float((key.pitch_tiles_at_32bpp * xenos::kEdramTileWidthSamples) >> msaa_x_log2);
-  const float need_y0 = float((row_first * xenos::kEdramTileHeightSamples) >> msaa_y_log2);
-  const float need_y1 = float((row_end * xenos::kEdramTileHeightSamples) >> msaa_y_log2);
-  // What the clear rectangle covers: its 3 vertices run on the CPU (the game's clears pass pixel
-  // positions with the viewport transform off).
-  float rx0, ry0, rx1, ry1;
-  if (!draw_extent_estimator_.EstimateRectangleListBounds(vertex_shader, rx0, ry0, rx1, ry1)) {
+  // The corners run on the CPU.
+  float x0, y0, x1, y1;
+  if (!draw_extent_estimator_.EstimateRectangleListBounds(vertex_shader, x0, y0, x1, y1)) {
     return Reject(6);
-  }
-  if (rx0 > 0.5f || rx1 < need_x1 - 0.5f || ry0 > need_y0 + 0.5f || ry1 < need_y1 - 0.5f) {
-    if (rejects_logged < REXCVAR_GET(log_rt_transfers)) {
-      REXGPU_INFO("rt_skip_overwritten_transfers: slot {} rect {},{}..{},{} need x 0..{} y {}..{}", rt_bit_index,
-                  rx0, ry0, rx1, ry1, need_x1, need_y0, need_y1);
-    }
-    return Reject(7);
   }
   draw_util::Scissor scissor;
   draw_util::GetScissor(regs, scissor);
-  if (scissor.offset[0] > 0 || scissor.offset[1] > uint32_t(need_y0) ||
-      float(scissor.offset[0] + scissor.extent[0]) < need_x1 ||
-      float(scissor.offset[1] + scissor.extent[1]) < need_y1) {
-    return Reject(8);
+  // Pixels whose centre is inside, then inwards to 8 pixels, the granularity of the transfers.
+  auto first = [](float edge, uint32_t offset) -> uint32_t {
+    const float pixel = std::clamp(std::ceil(edge - 0.5f - 1.0f / 64.0f), 0.0f, 16384.0f);
+    return (std::max(uint32_t(pixel), offset) + 7) & ~uint32_t(7);
+  };
+  auto last = [](float edge, uint32_t end) -> uint32_t {
+    const float pixel = std::clamp(std::ceil(edge - 0.5f - 1.0f / 64.0f), 0.0f, 16384.0f);
+    return std::min(uint32_t(pixel), end) & ~uint32_t(7);
+  };
+  const uint32_t left = first(x0, scissor.offset[0]), top = first(y0, scissor.offset[1]);
+  const uint32_t right = last(x1, scissor.offset[0] + scissor.extent[0]);
+  const uint32_t bottom = last(y1, scissor.offset[1] + scissor.extent[1]);
+  if (log) {
+    ++logged;
+    REXGPU_INFO("rt_skip_overwritten_transfers: slot {} {} draws {},{}..{},{}: not copied {},{}..{},{}", rt_bit_index,
+                strip ? "quad" : "clear", x0, y0, x1, y1, left, top, right, bottom);
   }
+  if (left >= right || top >= bottom) {
+    return false;
+  }
+  rectangle_out = {left, top, right - left, bottom - top};
   return true;
 }
 

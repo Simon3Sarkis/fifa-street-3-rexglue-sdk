@@ -51,6 +51,12 @@ REXCVAR_DEFINE_BOOL(vulkan_direct_resolve_fast32, false, "GPU/Vulkan",
                     "direct_host_resolve)")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
+REXCVAR_DEFINE_BOOL(vulkan_direct_resolve_msaa4x, false, "GPU/Vulkan",
+                    "At 1x internal resolution, resolve 4x MSAA 7e3 color (averaged or one sample, to 2_10_10_10) and "
+                    "float24 depth render targets with one compute dispatch that reads the host render target, "
+                    "instead of a dump to the EDRAM buffer and a copy (requires direct_host_resolve)")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
 REXCVAR_DEFINE_BOOL(vulkan_deferred_resolve_clears, false, "GPU/Vulkan",
                     "Defer resolve clears of host render targets and replay them inside the next "
                     "render pass binding the render target, instead of a dedicated render pass "
@@ -646,6 +652,16 @@ bool VulkanRenderTargetCache::Initialize(uint32_t shared_memory_binding_count) {
                                         &direct_resolve_pipeline_layout_color_);
   create_direct_resolve_pipeline_layout(descriptor_set_layout_sampled_image_x2_,
                                         &direct_resolve_pipeline_layout_depth_);
+  // Built now rather than in the first frame that resolves this way (at 1x only, the only scale they work at).
+  if (!draw_resolution_scaled) {
+    for (bool is_depth : {false, true}) {
+      if (REXCVAR_GET(vulkan_direct_resolve_fast32)) {
+        GetDirectResolveFast32Pipeline(is_depth, xenos::MsaaSamples::k1X);
+        GetDirectResolveFast32Pipeline(is_depth, xenos::MsaaSamples::k4X);
+      }
+      if (REXCVAR_GET(vulkan_direct_resolve_msaa4x)) GetDirectResolveMsaa4xPipeline(is_depth);
+    }
+  }
 
   // Resolve copy pipelines.
   for (size_t i = 0; i < size_t(draw_util::ResolveCopyShaderIndex::kCount); ++i) {
@@ -1052,6 +1068,9 @@ void VulkanRenderTargetCache::Shutdown(bool from_destructor) {
                                              direct_resolve_fast32_pipelines_[i][j]);
       direct_resolve_fast32_pipelines_attempted_[i][j] = false;
     }
+    ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyPipeline, device,
+                                           direct_resolve_msaa4x_pipelines_[i]);
+    direct_resolve_msaa4x_pipelines_attempted_[i] = false;
   }
   ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyPipelineLayout, device,
                                          direct_resolve_pipeline_layout_depth_);
@@ -1580,7 +1599,8 @@ bool VulkanRenderTargetCache::Update(bool is_rasterization_done,
           last_update_accumulated_render_targets();
 
       PerformTransfersAndResolveClears(1 + xenos::kMaxColorRenderTargets,
-                                       depth_and_color_render_targets, last_update_transfers());
+                                       depth_and_color_render_targets, last_update_transfers(), nullptr,
+                                       nullptr, last_update_overwritten_rectangles());
 
       if (depth_and_color_render_targets[0]) {
         render_pass_key.depth_and_color_used |= 1 << 0;
@@ -4737,8 +4757,14 @@ void VulkanRenderTargetCache::PerformTransfersAndResolveClears(
     uint32_t render_target_count, RenderTarget* const* render_targets,
     const std::vector<Transfer>* render_target_transfers,
     const uint64_t* render_target_resolve_clear_values,
-    const Transfer::Rectangle* resolve_clear_rectangle) {
+    const Transfer::Rectangle* resolve_clear_rectangle,
+    const Transfer::Rectangle* overwritten_rectangles) {
   assert_true(GetPath() == Path::kHostRenderTargets);
+  // What a render target's transfers leave out: what is about to be cleared or overwritten.
+  auto cutout = [&](uint32_t rt) -> const Transfer::Rectangle* {
+    if (resolve_clear_rectangle) return resolve_clear_rectangle;
+    return overwritten_rectangles && overwritten_rectangles[rt].width_pixels ? &overwritten_rectangles[rt] : nullptr;
+  };
 
   const ui::vulkan::VulkanDevice* const vulkan_device = command_processor_.GetVulkanDevice();
   uint64_t current_submission = command_processor_.GetCurrentSubmission();
@@ -4867,7 +4893,7 @@ void VulkanRenderTargetCache::PerformTransfersAndResolveClears(
       Transfer::Rectangle transfer_rectangles[Transfer::kMaxRectanglesWithCutout];
       uint32_t transfer_rectangle_count = transfer.GetRectangles(
           dest_rt_key.base_tiles, dest_rt_key.pitch_tiles_at_32bpp, dest_rt_key.msaa_samples, false,
-          transfer_rectangles, resolve_clear_rectangle);
+          transfer_rectangles, cutout(i));
       assert_not_zero(transfer_rectangle_count);
       HostDepthStoreRectangleConstant host_depth_store_rectangle_constant;
       for (uint32_t j = 0; j < transfer_rectangle_count; ++j) {
@@ -5126,7 +5152,7 @@ void VulkanRenderTargetCache::PerformTransfersAndResolveClears(
                                                : TransferMode::kColorToStencilBit;
             stencil_clear_rectangle_count += transfer.GetRectangles(
                 dest_rt_key.base_tiles, dest_pitch_tiles, dest_rt_key.msaa_samples, dest_is_64bpp,
-                nullptr, resolve_clear_rectangle);
+                nullptr, cutout(i));
           } else {
             if (dest_rt_key.is_depth) {
               if (host_depth_source_vulkan_rt) {
@@ -5212,7 +5238,7 @@ void VulkanRenderTargetCache::PerformTransfersAndResolveClears(
           Transfer::Rectangle transfer_stencil_clear_rectangles[Transfer::kMaxRectanglesWithCutout];
           uint32_t transfer_stencil_clear_rectangle_count = transfer.GetRectangles(
               dest_rt_key.base_tiles, dest_pitch_tiles, dest_rt_key.msaa_samples, dest_is_64bpp,
-              transfer_stencil_clear_rectangles, resolve_clear_rectangle);
+              transfer_stencil_clear_rectangles, cutout(i));
           for (uint32_t j = 0; j < transfer_stencil_clear_rectangle_count; ++j) {
             const Transfer::Rectangle& stencil_clear_rectangle =
                 transfer_stencil_clear_rectangles[j];
@@ -5260,7 +5286,7 @@ void VulkanRenderTargetCache::PerformTransfersAndResolveClears(
         auto it_merged_first = it, it_merged_last = it;
         uint32_t transfer_rectangle_count = transfer_invocation_first.transfer.GetRectangles(
             dest_rt_key.base_tiles, dest_pitch_tiles, dest_rt_key.msaa_samples, dest_is_64bpp,
-            nullptr, resolve_clear_rectangle);
+            nullptr, cutout(i));
         for (auto it_merge = std::next(it_merged_first);
              it_merge != current_transfer_invocations_.cend(); ++it_merge) {
           if (!transfer_invocation_first.CanBeMergedIntoOneDraw(*it_merge)) {
@@ -5268,7 +5294,7 @@ void VulkanRenderTargetCache::PerformTransfersAndResolveClears(
           }
           transfer_rectangle_count += it_merge->transfer.GetRectangles(
               dest_rt_key.base_tiles, dest_pitch_tiles, dest_rt_key.msaa_samples, dest_is_64bpp,
-              nullptr, resolve_clear_rectangle);
+              nullptr, cutout(i));
           it_merged_last = it_merge;
         }
         assert_not_zero(transfer_rectangle_count);
@@ -5307,7 +5333,7 @@ void VulkanRenderTargetCache::PerformTransfersAndResolveClears(
           Transfer::Rectangle transfer_invocation_rectangles[Transfer::kMaxRectanglesWithCutout];
           uint32_t transfer_invocation_rectangle_count = it_merged->transfer.GetRectangles(
               dest_rt_key.base_tiles, dest_pitch_tiles, dest_rt_key.msaa_samples, dest_is_64bpp,
-              transfer_invocation_rectangles, resolve_clear_rectangle);
+              transfer_invocation_rectangles, cutout(i));
           assert_not_zero(transfer_invocation_rectangle_count);
           for (uint32_t j = 0; j < transfer_invocation_rectangle_count; ++j) {
             const Transfer::Rectangle& transfer_rectangle = transfer_invocation_rectangles[j];
@@ -6207,9 +6233,8 @@ void main() {
 }
 )";
 
-// Depth variant of the direct fast 32bpp resolve: packs the guest D24S8 dword
-// from the host depth and stencil views (only valid when the host depth
-// format is a native 24-bit unorm, so the bits match the guest exactly).
+// Depth variant of the direct fast 32bpp resolve: packs the guest D24S8 or D24FS8
+// dword from the host depth and stencil views as the render target dump does it.
 const char kDirectResolveFast32DepthShaderSource[] = R"(#version 450
 #extension GL_EXT_samplerless_texture_functions : require
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
@@ -6240,6 +6265,14 @@ int XeTiledOffset32bpp(int x, int y, int pitch) {
   int offset_part = macro_part + ((micro_part & ~0xF) << 1) + (micro_part & 0xF) + ((y & 1) << 4);
   return ((offset_part & ~0x1FF) << 3) + ((y & 16) << 7) + ((offset_part & 0x1C0) << 2) +
          (((((y & 8) >> 2) + (x >> 3)) & 3) << 6) + (offset_part & 0x3F);
+}
+
+// SpirvShaderTranslator::PreClampedDepthTo20e4, remapped from [0, 0.5].
+uint XeDepthTo20e4(float depth) {
+  uint f = floatBitsToUint(depth);
+  uint biased = f < 0x38000000u ? ((f & 0x7FFFFFu) | 0x800000u) >> min(112u - (f >> 23u), 24u) : f - 0x37800000u;
+  if (xe.source_format_case == 2u) biased += 3u + ((biased >> 3u) & 1u);
+  return (biased >> 3u) & 0xFFFFFFu;
 }
 
 void main() {
@@ -6278,7 +6311,9 @@ void main() {
   float depth = texelFetch(xe_resolve_source, rt_pixel, 0).r;
   uint stencil_value = texelFetch(xe_resolve_source_stencil, rt_pixel, 0).r & 0xFFu;
 #endif
-  uint texel = (uint(round(clamp(depth, 0.0, 1.0) * 16777215.0)) << 8u) | stencil_value;
+  depth = clamp(depth, 0.0, 1.0);
+  uint depth24 = xe.source_format_case != 0u ? XeDepthTo20e4(depth) : uint(roundEven(depth * 16777215.0));
+  uint texel = (depth24 << 8u) | stencil_value;
   uint dest_endian = xe.dest_info & 7u;
   if (dest_endian == 1u) {
     texel = ((texel & 0x00FF00FFu) << 8u) | ((texel & 0xFF00FF00u) >> 8u);
@@ -6298,7 +6333,153 @@ void main() {
 }
 )";
 
+// 4x MSAA sources, one thread per destination pixel: 7e3 color averaged like the full 32bpp resolve copy shader does it
+// (the same bits), or one sample of float24 depth. The stock depth copy reads the pixels 20 to 23 of each 40-pixel tile
+// column pair one sample row too low (the swapped halves of depth tiles); this one doesn't.
+const char kDirectResolveMsaa4xShaderSource[] = R"(#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+layout(push_constant) uniform XePushConstants {
+  uint edram_info;
+  uint coordinate_info;
+  uint dest_info;
+  uint dest_coordinate_info;
+  uint dest_base;
+  uint source_base_tiles;
+  uint source_pitch_tiles;
+  uint dispatch_first_tile;
+  uint height_pixels;
+  uint source_format_case;
+} xe;
+layout(set = 0, binding = 0) writeonly buffer XeResolveDest { uint xe_resolve_dest[]; };
+layout(set = 1, binding = 0) uniform texture2DMS xe_resolve_source;
+#if XE_DEPTH
+layout(set = 1, binding = 1) uniform utexture2DMS xe_resolve_source_stencil;
+#endif
+
+int XeTiledOffset32bpp(int x, int y, int pitch) {
+  int macro_part = ((x >> 5) + (y >> 5) * (pitch >> 5)) << 9;
+  int micro_part = ((x & 7) + ((y & 0xE) << 2)) << 2;
+  int offset_part = macro_part + ((micro_part & ~0xF) << 1) + (micro_part & 0xF) + ((y & 1) << 4);
+  return ((offset_part & ~0x1FF) << 3) + ((y & 16) << 7) + ((offset_part & 0x1C0) << 2) +
+         (((((y & 8) >> 2) + (x >> 3)) & 3) << 6) + (offset_part & 0x3F);
+}
+
+#if XE_DEPTH
+// SpirvShaderTranslator::PreClampedDepthTo20e4, remapped from [0, 0.5].
+uint XeDepthTo20e4(float depth) {
+  uint f = floatBitsToUint(depth);
+  uint biased = f < 0x38000000u ? ((f & 0x7FFFFFu) | 0x800000u) >> min(112u - (f >> 23u), 24u) : f - 0x37800000u;
+  if (xe.source_format_case == 2u) biased += 3u + ((biased >> 3u) & 1u);
+  return (biased >> 3u) & 0xFFFFFFu;
+}
+#else
+// SpirvShaderTranslator::UnclampedFloat32To7e3 and back: the 10-bit float the render target holds on the console.
+vec3 XeThrough7e3(vec3 color) {
+  uvec3 f = floatBitsToUint(mix(clamp(color, vec3(0.0), vec3(31.875)), vec3(0.0), isnan(color)));
+  uvec3 denormal = ((f & 0x7FFFFFu) | 0x800000u) >> min(uvec3(125u) - (f >> 23u), uvec3(24u));
+  uvec3 biased = mix(f - 0x3E000000u, denormal, lessThan(f, uvec3(0x3E800000u)));
+  uvec3 f10 = ((biased + 0x7FFFu + ((biased >> 16u) & 1u)) >> 16u) & 0x3FFu;
+  // Normal: exponent bias 3 to 127; denormal: mantissa / 512.
+  return mix(uintBitsToFloat((f10 + (124u << 7u)) << 16u), vec3(f10) * (1.0 / 512.0), lessThan(f10, uvec3(0x80u)));
+}
+
+vec4 XeSample(ivec2 pixel, int host_sample) {
+  vec4 color = texelFetch(xe_resolve_source, pixel, host_sample);
+  color.a = isnan(color.a) ? 0.0 : clamp(color.a, 0.0, 1.0);
+  return vec4(XeThrough7e3(color.rgb), float(uint(color.a * 3.0 + 0.5)) * uintBitsToFloat(0x3EAAAAABu));
+}
+#endif
+
+void main() {
+  // One thread per pixel: a tile is 40x8 pixels at 4x MSAA.
+  uint px = gl_GlobalInvocationID.x;
+  uint py = gl_GlobalInvocationID.y;
+  uint region_pitch_tiles = xe.edram_info & 1023u;
+  uint region_base_tiles = (xe.edram_info >> 13u) & 2047u;
+  uint global_tile = xe.dispatch_first_tile + (py >> 3u) * region_pitch_tiles + px / 40u;
+  uint intratile_x = px % 40u;
+  uint intratile_y = py & 7u;
+  uint region_tile = global_tile - region_base_tiles;
+  uvec2 region_pixel = uvec2((region_tile % region_pitch_tiles) * 40u + intratile_x,
+                             (region_tile / region_pitch_tiles) * 8u + intratile_y);
+  ivec2 dest_pixel = ivec2(region_pixel) - ivec2(int((xe.coordinate_info & 15u) << 3u),
+                                                 int(((xe.coordinate_info >> 4u) & 1u) << 3u));
+  uint width_pixels = ((xe.coordinate_info >> 5u) & 2047u) << 3u;
+  if (dest_pixel.x < 0 || dest_pixel.y < 0 || uint(dest_pixel.x) >= width_pixels ||
+      uint(dest_pixel.y) >= xe.height_pixels) {
+    return;
+  }
+  uint rt_tile = global_tile - xe.source_base_tiles;
+  ivec2 rt_pixel = ivec2(int((rt_tile % xe.source_pitch_tiles) * 40u + intratile_x),
+                         int((rt_tile / xe.source_pitch_tiles) * 8u + intratile_y));
+  // Guest samples 0 to 3 are (0, 0), (0, 1), (1, 0), (1, 1); the host sample index is x | (y << 1).
+  uint sample_select = xe.dest_coordinate_info >> 28u & 7u;
+  uint first = sample_select <= 3u ? sample_select : (sample_select == 5u ? 2u : 0u);
+  int first_host = int((first >> 1u) | ((first & 1u) << 1u));
+  uint texel;
+#if XE_DEPTH
+  texel = (XeDepthTo20e4(clamp(texelFetch(xe_resolve_source, rt_pixel, first_host).r, 0.0, 1.0)) << 8u) |
+          (texelFetch(xe_resolve_source_stencil, rt_pixel, first_host).r & 0xFFu);
+#else
+  // dest_info: exponent bias (6 bits, signed) at 16.
+  float factor = uintBitsToFloat(uint(((int(xe.dest_info) << 10) >> 26 << 23) + 0x3F800000));
+  vec4 color = XeSample(rt_pixel, first_host);
+  if (sample_select >= 4u) {
+    factor *= 0.5;
+    color += XeSample(rt_pixel, first_host | 2);
+    if (sample_select >= 6u) {
+      factor *= 0.5;
+      color += XeSample(rt_pixel, 1);
+      color += XeSample(rt_pixel, 3);
+    }
+  }
+  color *= factor;
+  if (((xe.dest_info >> 24u) & 1u) != 0u) color = color.bgra;
+  uvec4 packed_color = uvec4(clamp(color, vec4(0.0), vec4(1.0)) * vec4(1023.0, 1023.0, 1023.0, 3.0) + 0.5);
+  texel = packed_color.r | (packed_color.g << 10u) | (packed_color.b << 20u) | (packed_color.a << 30u);
+#endif
+  uint dest_endian = xe.dest_info & 7u;
+  if (dest_endian == 1u || dest_endian == 2u) {
+    texel = ((texel & 0x00FF00FFu) << 8u) | ((texel & 0xFF00FF00u) >> 8u);
+  }
+  if (dest_endian == 2u || dest_endian == 3u) {
+    texel = (texel << 16u) | (texel >> 16u);
+  }
+  int dest_pitch = int((xe.dest_coordinate_info & 1023u) << 5u);
+  ivec2 dest_tiled_pixel = dest_pixel + ivec2(int(((xe.dest_coordinate_info >> 20u) & 15u) << 3u),
+                                              int(((xe.dest_coordinate_info >> 24u) & 15u) << 3u));
+  uint dest_address = xe.dest_base + uint(XeTiledOffset32bpp(dest_tiled_pixel.x, dest_tiled_pixel.y, dest_pitch));
+  xe_resolve_dest[dest_address >> 2u] = texel;
+}
+)";
+
 }  // namespace
+
+VkPipeline VulkanRenderTargetCache::GetDirectResolveMsaa4xPipeline(bool is_depth) {
+  VkPipeline& pipeline = direct_resolve_msaa4x_pipelines_[is_depth ? 1 : 0];
+  bool& attempted = direct_resolve_msaa4x_pipelines_attempted_[is_depth ? 1 : 0];
+  VkPipelineLayout pipeline_layout =
+      is_depth ? direct_resolve_pipeline_layout_depth_ : direct_resolve_pipeline_layout_color_;
+  if (attempted || pipeline_layout == VK_NULL_HANDLE) {
+    return pipeline;
+  }
+  attempted = true;
+  std::string source = kDirectResolveMsaa4xShaderSource;
+  source.insert(source.find('\n') + 1, is_depth ? "#define XE_DEPTH 1\n" : "#define XE_DEPTH 0\n");
+  std::vector<uint32_t> spirv;
+  std::string compile_error;
+  if (!command_processor_.CompileGlslToSpirv(VK_SHADER_STAGE_COMPUTE_BIT, source, spirv, compile_error)) {
+    REXGPU_WARN("VulkanRenderTargetCache: Failed to compile the direct 4x MSAA resolve shader (depth={}): {}", is_depth,
+                compile_error);
+    return VK_NULL_HANDLE;
+  }
+  pipeline = ui::vulkan::util::CreateComputePipeline(command_processor_.GetVulkanDevice(), pipeline_layout, spirv.data(),
+                                                     sizeof(uint32_t) * spirv.size());
+  REXGPU_INFO("VulkanRenderTargetCache: Direct 4x MSAA resolve pipeline {} (depth={})",
+              pipeline != VK_NULL_HANDLE ? "created" : "failed", is_depth);
+  return pipeline;
+}
 
 VkPipeline VulkanRenderTargetCache::GetDirectResolveFast32Pipeline(
     bool is_depth, xenos::MsaaSamples source_msaa_samples) {
@@ -6384,32 +6565,48 @@ bool VulkanRenderTargetCache::TryResolveCopyDirectly(
         uint32_t(resolve_info.copy_dest_coordinate_info.copy_sample_select),
         resolve_info.copy_dest_extent_start, resolve_info.copy_dest_extent_length);
   };
-  if (direct_resolve_pipeline_layout_color_ == VK_NULL_HANDLE ||
-      !REXCVAR_GET(vulkan_direct_resolve_fast32)) {
+  const bool allow_fast32 = REXCVAR_GET(vulkan_direct_resolve_fast32);
+  const bool allow_msaa4x = REXCVAR_GET(vulkan_direct_resolve_msaa4x);
+  if (direct_resolve_pipeline_layout_color_ == VK_NULL_HANDLE || (!allow_fast32 && !allow_msaa4x)) {
     log_fallback(direct_resolve_pipeline_layout_color_ == VK_NULL_HANDLE ? "no-pipeline-layout"
                                                                          : "cvar-disabled");
     return false;
   }
   // Narrow prototype: raw (fast) copies of single-sampled 32bpp color or
-  // unorm24 depth render targets to a non-array destination at 1x resolution
+  // 24-bit depth render targets to a non-array destination at 1x resolution
   // scale. Everything else falls back to the dump -> EDRAM buffer -> copy
   // path.
   const bool is_depth_copy = resolve_info.IsCopyingDepth();
   const draw_util::ResolveEdramInfo& source_edram_info =
       is_depth_copy ? resolve_info.depth_edram_info : resolve_info.color_edram_info;
-  if (copy_shader != draw_util::ResolveCopyShaderIndex::kFast32bpp1x2xMSAA ||
-      draw_resolution_scaled || resolve_info.copy_dest_info.copy_dest_array != 0 ||
-      source_edram_info.msaa_samples != xenos::MsaaSamples::k1X) {
+  // 4x MSAA (vulkan_direct_resolve_msaa4x): float24 depth, one sample; 7e3 color to 2_10_10_10.
+  bool is_msaa4x = false;
+  if (allow_msaa4x && !draw_resolution_scaled && resolve_info.copy_dest_info.copy_dest_array == 0 &&
+      source_edram_info.msaa_samples == xenos::MsaaSamples::k4X) {
+    if (is_depth_copy) {
+      is_msaa4x = copy_shader == draw_util::ResolveCopyShaderIndex::kFast32bpp4xMSAA &&
+                  xenos::DepthRenderTargetFormat(source_edram_info.format) ==
+                      xenos::DepthRenderTargetFormat::kD24FS8 &&
+                  xenos::IsSingleCopySampleSelected(
+                      resolve_info.copy_dest_coordinate_info.copy_sample_select) &&
+                  !resolve_info.copy_dest_info.copy_dest_swap;
+    } else {
+      const auto source_format = xenos::ColorRenderTargetFormat(source_edram_info.format);
+      const auto dest_format = xenos::ColorFormat(resolve_info.copy_dest_info.copy_dest_format);
+      is_msaa4x = copy_shader == draw_util::ResolveCopyShaderIndex::kFull32bpp &&
+                  (source_format == xenos::ColorRenderTargetFormat::k_2_10_10_10_FLOAT ||
+                   source_format == xenos::ColorRenderTargetFormat::k_2_10_10_10_FLOAT_AS_16_16_16_16) &&
+                  (dest_format == xenos::ColorFormat::k_2_10_10_10 ||
+                   dest_format == xenos::ColorFormat::k_2_10_10_10_AS_16_16_16_16);
+    }
+  }
+  if (!is_msaa4x &&
+      (!allow_fast32 || copy_shader != draw_util::ResolveCopyShaderIndex::kFast32bpp1x2xMSAA ||
+       draw_resolution_scaled || resolve_info.copy_dest_info.copy_dest_array != 0 ||
+       source_edram_info.msaa_samples != xenos::MsaaSamples::k1X)) {
     log_fallback("narrow-case-gates");
     return false;
   }
-  if (is_depth_copy && !depth_unorm24_vulkan_format_supported()) {
-    // With a float32 host depth format the bits don't match the guest unorm24
-    // encoding directly.
-    log_fallback("depth-host-encoding");
-    return false;
-  }
-
   uint32_t dump_base;
   uint32_t dump_row_length_used;
   uint32_t dump_rows;
@@ -6444,6 +6641,18 @@ bool VulkanRenderTargetCache::TryResolveCopyDirectly(
       log_fallback("rect-kind-or-64bpp");
       return false;
     }
+    if (is_msaa4x) {
+      const bool same_kind =
+          is_depth_copy
+              ? rt_key.GetDepthFormat() == xenos::DepthRenderTargetFormat::kD24FS8
+              : (rt_key.GetColorFormat() == xenos::ColorRenderTargetFormat::k_2_10_10_10_FLOAT ||
+                 rt_key.GetColorFormat() == xenos::ColorRenderTargetFormat::k_2_10_10_10_FLOAT_AS_16_16_16_16);
+      if (rt_key.msaa_samples != xenos::MsaaSamples::k4X || !same_kind) {
+        log_fallback("rect-not-msaa4x");
+        return false;
+      }
+      continue;
+    }
     // Single-sampled and 4x MSAA owners are read directly; native 2x MSAA
     // through the two-sample shader variant. 2x-emulated-as-4x isn't handled
     // (different sample placement).
@@ -6452,8 +6661,14 @@ bool VulkanRenderTargetCache::TryResolveCopyDirectly(
       return false;
     }
     if (is_depth_copy) {
-      if (rt_key.GetDepthFormat() != xenos::DepthRenderTargetFormat::kD24S8) {
+      if (rt_key.GetDepthFormat() != xenos::DepthRenderTargetFormat(source_edram_info.format)) {
         log_fallback("rect-depth-format");
+        return false;
+      }
+      // Compared with the dump and the copy shader for single-sampled owners only.
+      if (rt_key.GetDepthFormat() == xenos::DepthRenderTargetFormat::kD24FS8 &&
+          rt_key.msaa_samples != xenos::MsaaSamples::k1X) {
+        log_fallback("rect-depth-msaa");
         return false;
       }
     } else {
@@ -6487,7 +6702,8 @@ bool VulkanRenderTargetCache::TryResolveCopyDirectly(
   for (const ResolveCopyDumpRectangle& rectangle : dump_rectangles_) {
     xenos::MsaaSamples rect_msaa_samples =
         static_cast<const VulkanRenderTarget*>(rectangle.render_target)->key().msaa_samples;
-    if (GetDirectResolveFast32Pipeline(is_depth_copy, rect_msaa_samples) == VK_NULL_HANDLE) {
+    if ((is_msaa4x ? GetDirectResolveMsaa4xPipeline(is_depth_copy)
+                   : GetDirectResolveFast32Pipeline(is_depth_copy, rect_msaa_samples)) == VK_NULL_HANDLE) {
       log_fallback("pipeline-unavailable");
       return false;
     }
@@ -6545,7 +6761,9 @@ bool VulkanRenderTargetCache::TryResolveCopyDirectly(
                     std::pair<uint32_t, uint32_t>(resolve_info.copy_dest_extent_start,
                                                   resolve_info.copy_dest_extent_length));
 
-  command_processor_.BeginGpuTimestampedRegion(rex::perf::DrawBucket::kCopyResolveFast32);
+  command_processor_.BeginGpuTimestampedRegion(is_msaa4x && !is_depth_copy
+                                                   ? rex::perf::DrawBucket::kCopyResolveFull32
+                                                   : rex::perf::DrawBucket::kCopyResolveFast32);
   DeferredCommandBuffer& command_buffer = command_processor_.deferred_command_buffer();
   bool dest_descriptor_set_bound = false;
   command_processor_.SubmitBarriers(true);
@@ -6562,7 +6780,9 @@ bool VulkanRenderTargetCache::TryResolveCopyDirectly(
   for (const ResolveCopyDumpRectangle& rectangle : dump_rectangles_) {
     auto& vulkan_rt = *static_cast<VulkanRenderTarget*>(rectangle.render_target);
     RenderTargetKey rt_key = vulkan_rt.key();
-    VkPipeline rect_pipeline = GetDirectResolveFast32Pipeline(is_depth_copy, rt_key.msaa_samples);
+    VkPipeline rect_pipeline = is_msaa4x
+                                   ? GetDirectResolveMsaa4xPipeline(is_depth_copy)
+                                   : GetDirectResolveFast32Pipeline(is_depth_copy, rt_key.msaa_samples);
     if (rect_pipeline != last_pipeline) {
       last_pipeline = rect_pipeline;
       command_processor_.BindExternalComputePipeline(rect_pipeline);
@@ -6581,7 +6801,10 @@ bool VulkanRenderTargetCache::TryResolveCopyDirectly(
     }
     push_constants.source_base_tiles = rt_key.base_tiles;
     push_constants.source_pitch_tiles = rt_key.GetPitchTiles();
-    push_constants.source_format_case = 0;
+    push_constants.source_format_case =
+        is_depth_copy && rt_key.GetDepthFormat() == xenos::DepthRenderTargetFormat::kD24FS8
+            ? (depth_float24_round() ? 2 : 1)
+            : 0;
     if (!is_depth_copy) {
       bool format_is_2_10_10_10 =
           rt_key.GetColorFormat() == xenos::ColorRenderTargetFormat::k_2_10_10_10 ||
@@ -6597,7 +6820,12 @@ bool VulkanRenderTargetCache::TryResolveCopyDirectly(
       command_buffer.CmdVkPushConstants(pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
                                         sizeof(push_constants), &push_constants);
       // 8x8 threads per group; a 32bpp tile is 80x16 single-sampled pixels, so
-      // a tile is covered by exactly 10x2 groups.
+      // a tile is covered by exactly 10x2 groups - or 5x1 with a thread per 4x MSAA pixel.
+      if (is_msaa4x) {
+        command_buffer.CmdVkDispatch(dispatch.width_tiles * (xenos::kEdramTileWidthSamples / 16),
+                                     dispatch.height_tiles * (xenos::kEdramTileHeightSamples / 16), 1);
+        continue;
+      }
       command_buffer.CmdVkDispatch(dispatch.width_tiles * (xenos::kEdramTileWidthSamples / 8),
                                    dispatch.height_tiles * (xenos::kEdramTileHeightSamples / 8),
                                    1);

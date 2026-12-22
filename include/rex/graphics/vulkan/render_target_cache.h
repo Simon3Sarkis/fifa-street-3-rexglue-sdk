@@ -831,7 +831,8 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
       uint32_t render_target_count, RenderTarget* const* render_targets,
       const std::vector<Transfer>* render_target_transfers,
       const uint64_t* render_target_resolve_clear_values = nullptr,
-      const Transfer::Rectangle* resolve_clear_rectangle = nullptr);
+      const Transfer::Rectangle* resolve_clear_rectangle = nullptr,
+      const Transfer::Rectangle* overwritten_rectangles = nullptr);
 
   VkPipeline GetDumpPipeline(DumpPipelineKey key);
   VkPipeline GetDirectResolvePipeline(DirectResolvePipelineKey key);
@@ -840,6 +841,8 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
   // raw resolve destination directly, skipping the EDRAM buffer round trip.
   // VK_NULL_HANDLE if unsupported or creation failed.
   VkPipeline GetDirectResolveFast32Pipeline(bool is_depth, xenos::MsaaSamples source_msaa_samples);
+  // The same for 4x MSAA 7e3 color and float24 depth (vulkan_direct_resolve_msaa4x).
+  VkPipeline GetDirectResolveMsaa4xPipeline(bool is_depth);
   // When this returns true, the destination has been fully written - the
   // caller must skip both the render target dump and the EDRAM buffer copy.
   bool TryResolveCopyDirectly(const draw_util::ResolveInfo& resolve_info,
@@ -928,6 +931,8 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
   // [is_depth][uint32_t(source MsaaSamples)].
   VkPipeline direct_resolve_fast32_pipelines_[2][3] = {};
   bool direct_resolve_fast32_pipelines_attempted_[2][3] = {};
+  VkPipeline direct_resolve_msaa4x_pipelines_[2] = {};
+  bool direct_resolve_msaa4x_pipelines_attempted_[2] = {};
 
   // Render targets that currently have deferred resolve clears pending.
   std::vector<VulkanRenderTarget*> deferred_clear_render_targets_;

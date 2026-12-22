@@ -171,6 +171,8 @@ class RenderTargetCache {
 
   virtual void BeginFrame();
 
+  // Whether the next draw's pixel shader may discard pixels (rt_skip_overwritten_transfers; true if not told).
+  void SetDrawMayDiscardPixels(bool may_discard) { draw_may_discard_pixels_ = may_discard; }
   virtual bool Update(bool is_rasterization_done, reg::RB_DEPTHCONTROL normalized_depth_control,
                       uint32_t normalized_color_mask, const Shader& vertex_shader);
 
@@ -496,6 +498,7 @@ class RenderTargetCache {
     assert_true(GetPath() == Path::kHostRenderTargets);
     return last_update_transfers_;
   }
+  const Transfer::Rectangle* last_update_overwritten_rectangles() const { return last_update_overwritten_; }
 
   HostDepthStoreRenderTargetConstant GetHostDepthStoreRenderTargetConstant(
       uint32_t pitch_tiles, bool msaa_2x_supported) const {
@@ -655,10 +658,10 @@ class RenderTargetCache {
                                             uint32_t length_tiles) const;
   // Updates ownership_ranges_, adds the transfers needed for the ownership
   // change to transfers_append_out if it's not null.
-  // rt_skip_overwritten_transfers: the current draw overwrites everything these transfers would copy.
-  bool DrawOverwritesRange(RenderTargetKey key, uint32_t rt_bit_index, const std::vector<Transfer>& transfers,
-                           reg::RB_DEPTHCONTROL depth_control, uint32_t color_mask,
-                           const Shader& vertex_shader);
+  // rt_skip_overwritten_transfers: the pixels of a render target the current draw overwrites whatever they hold
+  // (a clear or an opaque full-screen quad), rounded inwards to 8. False: none, or not known.
+  bool GetOverwrittenRectangle(uint32_t rt_bit_index, reg::RB_DEPTHCONTROL depth_control, uint32_t color_mask,
+                               const Shader& vertex_shader, Transfer::Rectangle& rectangle_out);
   void ChangeOwnership(RenderTargetKey dest, uint32_t start_tiles_base_relative,
                        uint32_t length_tiles, std::vector<Transfer>* transfers_append_out,
                        const Transfer::Rectangle* resolve_clear_cutout = nullptr);
@@ -698,6 +701,9 @@ class RenderTargetCache {
   // render targets. They are reordered so for one source, all transfers are
   // consecutive in the array.
   std::vector<Transfer> last_update_transfers_[1 + xenos::kMaxColorRenderTargets];
+  // Parts of the transfers above the draw itself overwrites, not to be copied (width 0: none).
+  Transfer::Rectangle last_update_overwritten_[1 + xenos::kMaxColorRenderTargets] = {};
+  bool draw_may_discard_pixels_ = true;
 };
 
 }  // namespace rex::graphics

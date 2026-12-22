@@ -30,7 +30,7 @@ class DrawExtentEstimator {
   // The shader must have its ucode analyzed.
   uint32_t EstimateVertexMaxY(const Shader& vertex_shader);
   uint32_t EstimateMaxY(bool try_to_estimate_vertex_max_y, const Shader& vertex_shader);
-  // A 3-vertex rectangle list: its bounds in guest pixels (window and half-pixel offsets included). False
+  // A 3-vertex rectangle list, or a 4-vertex triangle strip that is an upright rectangle: its bounds in guest pixels (window and half-pixel offsets included). False
   // when they cannot be found on the CPU.
   bool EstimateRectangleListBounds(const Shader& vertex_shader, float& x0, float& y0, float& x1, float& y1);
 
