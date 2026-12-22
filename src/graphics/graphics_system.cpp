@@ -57,6 +57,12 @@ REXCVAR_DEFINE_BOOL(vblank_on_demand, true, "GPU",
                     "(at most 1000 a second). Off: vblanks only 240 times a second, so a game that waits for "
                     "one each frame can only run at 240, 120, 80 or 60 FPS")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(vblank_waits_for_late_frames, false, "GPU",
+                    "At a fixed frame rate: a vblank no frame waits for yet comes when the frame does (at most one "
+                    "period late), and the next ones stay on the schedule. A frame 1 ms late costs 1 ms, not a whole "
+                    "period, and the average rate is kept. Off: vblanks on a fixed grid, as on the console. Takes "
+                    "the place of vblank_from_display; for hardware that only just reaches the frame rate")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_BOOL(vblank_host_clock_pacing, false, "GPU",
                     "Pace guest vblank from an absolute host-clock schedule instead of repeatedly "
                     "polling the guest clock")
@@ -415,6 +421,33 @@ X_STATUS GraphicsSystem::SetupGuestGpu(runtime::FunctionDispatcher* function_dis
             next_frame_host_tick = vblank_last_host_tick + vsync_interval_host_ticks;
             continue;
           }
+          if (REXCVAR_GET(vblank_waits_for_late_frames) && REXCVAR_GET(vsync)) {
+            const uint64_t due = next_frame_host_tick;
+            PreciseWaitUntilHostTick(due, host_tick_frequency);
+            {
+              const uint64_t now = chrono::Clock::QueryHostTickCount();
+              const uint64_t latest = due + vsync_interval_host_ticks;
+              std::unique_lock lock(vblank_request_mutex_);
+              if (now < latest) {
+                vblank_request_cond_.wait_for(
+                    lock, std::chrono::duration<double>(double(latest - now) / double(host_tick_frequency)),
+                    [this] { return vblank_requested_ || !vsync_worker_running_; });
+              }
+              vblank_requested_ = false;
+            }
+            MarkVblank();
+            // The schedule stays, so quicker frames make up for a late one; after a long stop it starts afresh.
+            const uint64_t now = chrono::Clock::QueryHostTickCount();
+            next_frame_host_tick = due + vsync_interval_host_ticks;
+            if (now > next_frame_host_tick + vsync_interval_host_ticks) {
+              next_frame_host_tick = now + vsync_interval_host_ticks;
+            }
+            next_frame_time = chrono::Clock::QueryGuestTickCount() + vsync_interval_ticks;
+#if REX_PLATFORM_WIN32
+            display_locked = false;
+#endif
+            continue;
+          }
 #if REX_PLATFORM_WIN32
           uint64_t display_last = 0;
           double display_period = 0.0;
@@ -704,7 +737,8 @@ void GraphicsSystem::DispatchInterruptCallback(uint32_t source, uint32_t cpu) {
 }
 
 void GraphicsSystem::RequestVblank() {
-  if (!REXCVAR_GET(frame_rate_unlocked) || !REXCVAR_GET(vblank_on_demand)) {
+  if (!REXCVAR_GET(vblank_waits_for_late_frames) &&
+      (!REXCVAR_GET(frame_rate_unlocked) || !REXCVAR_GET(vblank_on_demand))) {
     return;
   }
   {
