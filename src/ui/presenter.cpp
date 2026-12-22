@@ -21,6 +21,7 @@
 #include <rex/cvar.h>
 #include <rex/logging.h>
 #include <rex/platform.h>
+#include <rex/thread.h>
 #include <rex/ui/flags.h>
 #include <rex/ui/presenter.h>
 #include <rex/ui/window.h>
@@ -51,6 +52,11 @@ REXCVAR_DEFINE_BOOL(dxgi_ui_tick_limit, true, "UI/Presenter",
 REXCVAR_DEFINE_BOOL(host_present_from_non_ui_thread, true, "UI/Presenter",
                     "Allow presentation from non-UI thread");
 
+REXCVAR_DEFINE_BOOL(present_thread, false, "UI/Presenter",
+                    "Vulkan: finish each guest frame's output, paint it and present it on a thread of its own, "
+                    "so the GPU command thread goes on with the next frame. The next frame's swap waits for it. "
+                    "Off: on the GPU command thread")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_BOOL(presenter_strict_guest_output_backpressure, false, "UI/Presenter",
                     "Block guest output when it would replace an unpresented frame in the "
                     "presenter mailbox")
@@ -406,6 +412,8 @@ Presenter::~Presenter() {
   // it if needed.
   assert_false(is_executing_ui_drawers_);
 
+  StopPresentThread();
+
 #if REX_PLATFORM_WIN32
   if (dxgi_ui_tick_thread_.joinable()) {
     {
@@ -686,6 +694,8 @@ bool Presenter::RefreshGuestOutput(
     uint32_t frontbuffer_width, uint32_t frontbuffer_height, uint32_t display_aspect_ratio_x,
     uint32_t display_aspect_ratio_y,
     std::function<bool(GuestOutputRefreshContext& context)> refresher) {
+  // Everything from here to PresentRefreshedGuestOutput belongs to one thread at a time.
+  AwaitPresentThread();
   GuestOutputProperties& writable_properties =
       guest_output_properties_[guest_output_mailbox_writable_];
   writable_properties.frontbuffer_width = frontbuffer_width;
@@ -700,6 +710,7 @@ bool Presenter::RefreshGuestOutput(
       // If failed to refresh, don't send the currently writable image to the
       // mailbox as it may be in an undefined state. Don't disable the guest
       // output either though because the failure may be something transient.
+      FinishGuestOutputRefreshImpl();
       return false;
     }
     guest_output_active_last_refresh_ = true;
@@ -758,6 +769,62 @@ bool Presenter::RefreshGuestOutput(
       return false;
     }
     guest_output_active_last_refresh_ = false;
+  }
+
+  if (REXCVAR_GET(present_thread) && SupportsPresentThread()) {
+    if (!present_thread_.joinable()) {
+      present_thread_ = std::thread([this] { PresentThread(); });
+    }
+    {
+      std::lock_guard<std::mutex> lock(present_thread_mutex_);
+      present_thread_busy_ = true;
+      present_thread_refreshed_ = is_active;
+    }
+    present_thread_condition_.notify_all();
+  } else {
+    PresentRefreshedGuestOutput(is_active);
+  }
+  return is_active;
+}
+
+void Presenter::PresentThread() {
+  rex::thread::set_current_thread_name("GPU Present");
+  std::unique_lock<std::mutex> lock(present_thread_mutex_);
+  while (true) {
+    present_thread_condition_.wait(lock,
+                                   [this] { return present_thread_busy_ || present_thread_stop_; });
+    if (!present_thread_busy_) {
+      return;
+    }
+    const bool refreshed = present_thread_refreshed_;
+    lock.unlock();
+    PresentRefreshedGuestOutput(refreshed);
+    lock.lock();
+    present_thread_busy_ = false;
+    present_thread_condition_.notify_all();
+  }
+}
+
+void Presenter::AwaitPresentThread() {
+  std::unique_lock<std::mutex> lock(present_thread_mutex_);
+  present_thread_condition_.wait(lock, [this] { return !present_thread_busy_; });
+}
+
+void Presenter::StopPresentThread() {
+  if (!present_thread_.joinable()) {
+    return;
+  }
+  {
+    std::lock_guard<std::mutex> lock(present_thread_mutex_);
+    present_thread_stop_ = true;
+  }
+  present_thread_condition_.notify_all();
+  present_thread_.join();
+}
+
+void Presenter::PresentRefreshedGuestOutput(bool refreshed) {
+  if (refreshed) {
+    FinishGuestOutputRefreshImpl();
   }
 
   if (REXCVAR_GET(presenter_strict_guest_output_backpressure)) {
@@ -849,8 +916,6 @@ bool Presenter::RefreshGuestOutput(
       host_gpu_loss_callback_(false, false);
     }
   }
-
-  return is_active;
 }
 
 void Presenter::SetGuestFrameStatsEnabled(bool enabled) {

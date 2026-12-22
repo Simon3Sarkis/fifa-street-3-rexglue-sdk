@@ -790,6 +790,12 @@ class Presenter {
   virtual bool RefreshGuestOutputImpl(
       uint32_t mailbox_index, uint32_t frontbuffer_width, uint32_t frontbuffer_height,
       std::function<bool(GuestOutputRefreshContext& context)> refresher, bool& is_8bpc_out_ref) = 0;
+  // After RefreshGuestOutputImpl, before the image goes to the mailbox: anything that has to wait for the refresher's
+  // submission to reach the queue. On the present thread with present_thread.
+  virtual void FinishGuestOutputRefreshImpl() {}
+  virtual bool SupportsPresentThread() const { return false; }
+  // An implementation that supports the present thread stops it first thing in its destructor.
+  void StopPresentThread();
 
   // For guest output capturing (for debugging use thus - shouldn't be adding
   // any noise like dithering that's not present in the original image),
@@ -1059,6 +1065,17 @@ class Presenter {
   // accessible only by the guest output refreshing - it's the image that the
   // refresher may write to.
   uint32_t guest_output_mailbox_writable_ = 1;
+
+  // present_thread: the second half of RefreshGuestOutput. busy: the thread owns all that the refresh uses.
+  void PresentRefreshedGuestOutput(bool refreshed);
+  void PresentThread();
+  void AwaitPresentThread();
+  std::thread present_thread_;
+  std::mutex present_thread_mutex_;
+  std::condition_variable present_thread_condition_;
+  bool present_thread_busy_ = false;
+  bool present_thread_refreshed_ = false;
+  bool present_thread_stop_ = false;
   std::mutex guest_output_mailbox_producer_wait_mutex_;
   std::condition_variable guest_output_mailbox_producer_wait_condition_;
   // The guest output images may be consumed by two operations - painting, and

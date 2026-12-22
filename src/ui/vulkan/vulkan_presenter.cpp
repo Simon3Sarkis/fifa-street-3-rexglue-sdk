@@ -281,6 +281,7 @@ bool VulkanPresenter::PaintContext::Submission::Initialize() {
 }
 
 VulkanPresenter::~VulkanPresenter() {
+  StopPresentThread();
   // Destroy the swapchain after its images are not used for drawing anymore.
   // This is a confusing part in Vulkan, as vkQueuePresentKHR doesn't signal a
   // fence clearly indicating when it's safe to destroy a swapchain, so we
@@ -1223,6 +1224,10 @@ bool VulkanPresenter::RefreshGuestOutputImpl(
   // than to destroy the image while it's still in use.
   image_instance.last_refresher_submission =
       guest_output_image_refresher_submission_tracker_.GetCurrentSubmission();
+  return refresher_succeeded;
+}
+
+void VulkanPresenter::FinishGuestOutputRefreshImpl() {
   // No need to make the refresher signal the fence by itself - signal it here
   // instead to have more control:
   // "Fence signal operations that are defined by vkQueueSubmit additionally
@@ -1239,8 +1244,6 @@ bool VulkanPresenter::RefreshGuestOutputImpl(
       fence_acqusition.SubmissionSucceededSignalFailed();
     }
   }
-
-  return refresher_succeeded;
 }
 
 VkSwapchainKHR VulkanPresenter::PaintContext::CreateSwapchainForVulkanSurface(
