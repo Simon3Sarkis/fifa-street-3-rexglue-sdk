@@ -30,6 +30,9 @@
  *                         (from the presenter, so other windows can't cover it)
  *   set name value        changes a setting at that time (rex::cvar::SetFlagByName), e.g. to turn
  *                         a debug log on for the frames that matter
+ *   require name [min]    ends the run at once with exit code 3 unless that setting's value is at least
+ *                         min (default 1): a run that isn't in the scene it tests (a missed menu)
+ *                         proves nothing and must not look like one that passed
  *   quit                  flushes the log and exits the process (exit code 0)
  */
 #pragma once
@@ -68,7 +71,9 @@ class InputScript {
   void SetPixelProbe(PixelProbe probe) { pixel_probe_ = std::move(probe); }
 
  private:
-  enum class Kind { kButtons, kStick, kTrigger, kLog, kSet, kSnap, kWait, kQuit, kKey, kPointer };
+  enum class Kind {
+    kButtons, kStick, kTrigger, kLog, kSet, kSnap, kWait, kQuit, kKey, kPointer, kRequire
+  };
   struct Event {
     int64_t start_ms = 0;
     int64_t end_ms = 0;
